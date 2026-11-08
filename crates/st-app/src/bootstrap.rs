@@ -48,6 +48,7 @@ pub fn open(root: &Path, data: Option<DataDir>, player: Option<Arc<dyn Player>>)
     let _ = Controller::register_builtin(&host, &bookmarks, &local);
     let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig { audio_driver: NULL_AUDIO.load(Ordering::SeqCst).then(|| "null".to_string()), user_agent: Some(st_net::STREAM_UA.to_string()), ..EngineConfig::default() })));
     let disk = DiskCache::new(root);
-    let controller = Controller::new(Deps { host, player, settings, bookmarks, local, disk, files });
+    let mut controller = Controller::new(Deps { host, player, settings, bookmarks, local, disk, files });
+    controller.set_http(http.clone());
     App { controller, data, load_errors: errs, themes_dir: root.join("themes"), http }
 }

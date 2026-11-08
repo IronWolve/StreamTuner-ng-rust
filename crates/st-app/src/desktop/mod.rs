@@ -40,7 +40,7 @@ mod traymenu;
 mod viz_ui;
 mod wallpaper;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, ReloadAll, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -763,7 +763,7 @@ impl Render for RootView {
                         this.app.controller.retry();
                         cx.notify();
                     }))))
-                    .when(v.can_cancel, |d| d.child(Button::new("cancel").label("Cancel loading").small().on_click(cx.listener(|this, _e, _w, cx| {
+                    .when(v.can_cancel || v.reload_all, |d| d.child(Button::new("cancel").label(if v.can_cancel { "Cancel loading" } else { "Cancel reload all" }).small().on_click(cx.listener(|this, _e, _w, cx| {
                         this.app.controller.cancel_loading();
                         cx.notify();
                     }))))
@@ -908,6 +908,10 @@ impl Render for RootView {
                 this.app.controller.reload();
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ReloadAll, _w, cx| {
+                this.app.controller.reload_all();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &OpenOptions, w, cx| this.options_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, w, cx| {
                 this.search.update(cx, |s, cx| {
@@ -990,6 +994,7 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-n", AddStation, None),
             KeyBinding::new("ctrl-q", Quit, None),
             KeyBinding::new("f5", ReloadCurrent, None),
+            KeyBinding::new("shift-f5", ReloadAll, None),
             KeyBinding::new("ctrl-r", ReloadCurrent, None),
             KeyBinding::new("ctrl-,", OpenOptions, None),
             KeyBinding::new("ctrl-f", FocusSearch, None),

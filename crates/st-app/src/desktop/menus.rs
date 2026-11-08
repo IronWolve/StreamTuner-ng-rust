@@ -107,6 +107,10 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
                 t.app.controller.reload();
                 cx.notify();
             }));
+            menu = menu.item(item("Reload all   Shift+F5", &m2, |t, _w, cx| {
+                t.app.controller.reload_all();
+                cx.notify();
+            }));
             let mcol = m2.clone();
             menu = menu.submenu("Columns", window, cx, move |sub, _w, cx| columns_items(sub, &mcol, cx));
             menu = menu.item(check("Show album art", art, &m2, |t, _w, cx| {

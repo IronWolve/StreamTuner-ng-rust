@@ -21,7 +21,7 @@ use st_store::files::Files;
 use st_store::lists::{Bookmarks, LocalStations};
 use st_store::secrets::Secrets;
 use st_store::settings::Settings;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,6 +74,8 @@ pub struct View {
     pub notice: String,
     pub can_retry: bool,
     pub can_cancel: bool,
+    /// A Reload all run is under way (the Cancel button is shown for it).
+    pub reload_all: bool,
     pub status: StatusLine,
     pub search_text: String,
     pub search_scope: SearchScope,
@@ -114,6 +116,8 @@ enum Event {
     Transfer(transfer::TransferDone),
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
     BgDone { cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String },
+    /// A favorite's stream announced (or did not announce) its song.
+    SongFound { round: u64, url: String, title: Option<String> },
 }
 
 /// An all-sources search in progress (plan 5.7).
@@ -130,6 +134,32 @@ struct AllSearch {
 struct BgJob {
     cancel: CancelToken,
 }
+
+/// A "Reload all" run: the saved lists still to refresh, those queued or running, and the counts for the status line.
+struct ReloadAll {
+    /// (feed, category, refresh the feed's categories too)
+    queue: VecDeque<(String, String, bool)>,
+    waiting: HashSet<(String, String)>,
+    total: usize,
+    done: usize,
+    failed: usize,
+}
+
+/// Looking up the songs of the favorites: how many streams are asked, answered and had a song.
+#[derive(Default)]
+struct SongHunt {
+    round: u64,
+    /// Fetch the songs when the Favorites list has loaded (set by F5).
+    wanted: bool,
+    total: usize,
+    answered: usize,
+    found: usize,
+}
+
+/// Lists refreshed at the same time by a Reload all run.
+const RELOAD_ALL_PARALLEL: usize = 2;
+/// Favorites asked for their song at once by F5 (the first this many in the list).
+const SONG_HUNT_MAX: usize = 100;
 
 struct LoadHandle {
     token: Token,
@@ -185,6 +215,11 @@ pub struct Controller {
     status_expires: Option<Instant>,
     all: Option<AllSearch>,
     bg: HashMap<(String, String), BgJob>,
+    ra: Option<ReloadAll>,
+    http: Option<Arc<HttpService>>,
+    /// The song each favorite's stream last announced, shown in the Playing column of Favorites and History.
+    fav_songs: HashMap<String, String>,
+    hunt: SongHunt,
     epochs: HashMap<String, u64>,
     cache_gen: u64,
     bg_secs: u64,
@@ -271,6 +306,7 @@ impl Controller {
             notice: String::new(),
             can_retry: false,
             can_cancel: false,
+            reload_all: false,
             status: StatusLine::default(),
             search_text: String::new(),
             search_scope: SearchScope::ThisSource,
@@ -321,6 +357,10 @@ impl Controller {
             status_expires: None,
             all: None,
             bg: HashMap::new(),
+            ra: None,
+            http: None,
+            fav_songs: HashMap::new(),
+            hunt: SongHunt::default(),
             epochs: HashMap::new(),
             cache_gen: 0,
             bg_secs: 0,
@@ -777,6 +817,8 @@ impl Controller {
             self.view.notice.clear();
             self.set_status("Loading cancelled \u{2014} displayed stations remain usable", false, Some(3));
         }
+        // a Reload all run says so last: it covers the open list's load too
+        self.cancel_reload_all();
     }
 
     /// Reload (toolbar, F5): re-enable an auto-disabled service, keep the old rows, replace them only on success.
@@ -798,6 +840,7 @@ impl Controller {
         self.refresh_services();
         let direct = cid == FAVORITES || cid == LOCAL;
         if direct {
+            self.hunt.wanted = cid == FAVORITES && self.d.settings.get_bool("reload_favorites_song", true);
             if let Some(c) = cat {
                 self.select_category(&c);
             }
@@ -1059,13 +1102,20 @@ impl Controller {
         if cid == FAVORITES || cid == LOCAL || cat.is_empty() || self.view.in_search || self.view.rows.is_empty() {
             return;
         }
-        let Some(meta) = self.meta(&cid) else { return };
+        self.bg_refresh_pair(&cid, &cat, true);
+    }
+
+    /// Refresh one saved list in the background (`with_categories`: the feed's category list too). Returns false when
+    /// nothing was started: a derived view, the same key already in flight, or the key being loaded in the foreground.
+    fn bg_refresh_pair(&mut self, cid: &str, cat: &str, with_categories: bool) -> bool {
+        let (cid, cat) = (cid.to_string(), cat.to_string());
+        let Some(meta) = self.meta(&cid) else { return false };
         if meta.listeners_category.as_deref() == Some(cat.as_str()) {
-            return;
+            return false;
         }
         let key = (cid.clone(), cat.clone());
         if self.bg.contains_key(&key) || self.load.as_ref().is_some_and(|l| l.cid == cid && l.category == cat) {
-            return;
+            return false;
         }
         let epoch = *self.epochs.get(&cid).unwrap_or(&0);
         let cgen = self.cache_gen;
@@ -1078,20 +1128,23 @@ impl Controller {
             let done = |cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: &str| {
                 let _ = tx.send(Event::BgDone { cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, complete, error: error.to_string() });
             };
-            let mut call = Call::new(&cid, Method::RefreshCategories);
-            call.timeout = LOAD_TIMEOUT;
-            call.cancel = Some(cancel.clone());
-            let r = host.call(&call);
-            if cancel.is_cancelled() {
-                return done(None, Vec::new(), false, "Refresh cancelled");
+            let mut cats = None;
+            if with_categories {
+                let mut call = Call::new(&cid, Method::RefreshCategories);
+                call.timeout = LOAD_TIMEOUT;
+                call.cancel = Some(cancel.clone());
+                let r = host.call(&call);
+                if cancel.is_cancelled() {
+                    return done(None, Vec::new(), false, "Refresh cancelled");
+                }
+                if !r.ok() {
+                    return done(None, Vec::new(), false, &r.message);
+                }
+                cats = match r.data {
+                    Some(CallData::Categories(c)) if !c.is_empty() => Some(c),
+                    _ => None,
+                };
             }
-            if !r.ok() {
-                return done(None, Vec::new(), false, &r.message);
-            }
-            let cats = match r.data {
-                Some(CallData::Categories(c)) if !c.is_empty() => Some(c),
-                _ => None,
-            };
             let mut rows: Vec<Row> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             let (mut offset, mut limit, mut complete, mut error) = (0usize, ps.filter(|p| *p > 0), true, String::new());
@@ -1139,11 +1192,225 @@ impl Controller {
         };
         if self.work.submit(10, job).is_err() {
             self.bg.retain(|_, _| false);
+            return false;
         }
+        true
+    }
+
+    // ------------------------------------------------------------------ the songs of the favorites
+
+    /// The stream lookup needs the HTTP service the providers use.
+    pub fn set_http(&mut self, http: Arc<HttpService>) {
+        self.http = Some(http);
+    }
+
+    /// Put the songs found so far into Favorites rows.
+    fn overlay_songs(&self, rows: &mut [Row]) {
+        if self.fav_songs.is_empty() {
+            return;
+        }
+        for r in rows.iter_mut() {
+            if let Some(song) = self.fav_songs.get(&r.url) {
+                r.playing = song.clone();
+            }
+        }
+    }
+
+    /// F5 in Favorites (an option in Options, General; on by default): ask the stream of each listed favorite which song it is
+    /// announcing now. Only streams that carry titles in the stream (ICY) can answer; the rest keep their column empty.
+    fn start_song_hunt(&mut self) {
+        self.hunt.wanted = false;
+        let Some(http) = self.http.clone() else { return };
+        let mut seen: HashSet<String> = HashSet::new();
+        let urls: Vec<String> = self.view.rows.iter().filter(|r| r.url.starts_with("http") && seen.insert(r.url.clone())).take(SONG_HUNT_MAX).map(|r| r.url.clone()).collect();
+        if urls.is_empty() {
+            return;
+        }
+        self.hunt.round += 1;
+        let round = self.hunt.round;
+        self.hunt.total = urls.len();
+        self.hunt.answered = 0;
+        self.hunt.found = 0;
+        let mut refused = 0;
+        for url in urls {
+            let (tx, http) = (self.tx.clone(), http.clone());
+            let u2 = url.clone();
+            let job = move || {
+                let title = crate::songs::stream_title(&http, &u2);
+                let _ = tx.send(Event::SongFound { round, url: u2, title });
+            };
+            if self.io.submit(20, job).is_err() {
+                refused += 1;
+            }
+        }
+        self.hunt.total -= refused;
+        self.hunt_status();
+    }
+
+    fn hunt_status(&mut self) {
+        if self.view.current_service.as_deref() != Some(FAVORITES) {
+            return;
+        }
+        let h = &self.hunt;
+        let text = if h.answered >= h.total {
+            format!("Playing songs: {} of {} favorites announce a song now", n(h.found), n(h.total))
+        } else {
+            format!("Looking up what the favorites are playing\u{2026} {} of {}", n(h.answered), n(h.total))
+        };
+        let done = h.answered >= h.total;
+        self.set_status(&text, false, if done { Some(10) } else { None });
+    }
+
+    fn on_song_found(&mut self, round: u64, url: String, title: Option<String>) {
+        if round != self.hunt.round {
+            return;
+        }
+        self.hunt.answered += 1;
+        if let Some(t) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+            self.hunt.found += 1;
+            self.fav_songs.insert(url, t);
+        }
+        let finished = self.hunt.answered >= self.hunt.total;
+        if self.view.current_service.as_deref() == Some(FAVORITES) && (finished || self.hunt.answered % 10 == 0) && !self.fav_songs.is_empty() {
+            let mut rows = (*self.view.rows).clone();
+            self.overlay_songs(&mut rows);
+            if rows != *self.view.rows {
+                self.view.rows = Arc::new(rows);
+                self.view.rows_rev += 1;
+            }
+        }
+        if finished || self.hunt.answered % 5 == 0 {
+            self.hunt_status();
+        }
+    }
+
+    // ------------------------------------------------------------------ reload all
+
+    /// View → Reload all: the open list is reloaded the way F5 does it, then every saved list of every enabled feed is
+    /// fetched again in the background, two at a time, and each feed's categories with its first list. What is shown
+    /// stays usable throughout; Cancel stops the run.
+    pub fn reload_all(&mut self) {
+        if self.ra.is_some() {
+            self.set_status("Reload all is already running \u{2014} Cancel stops it", false, Some(4));
+            return;
+        }
+        let current = (self.view.current_service.clone(), self.view.current_category.clone());
+        let opened = current.0.is_some();
+        self.reload();
+        let mut queue: VecDeque<(String, String, bool)> = VecDeque::new();
+        let mut seen_feed: HashSet<String> = HashSet::new();
+        let mut pairs = self.d.disk.entries();
+        pairs.sort();
+        for (cid, cat) in pairs {
+            if cid == FAVORITES || cid == LOCAL || !self.d.host.is_enabled(&cid) || self.meta(&cid).is_none() {
+                continue;
+            }
+            if Some(&cid) == current.0.as_ref() && Some(&cat) == current.1.as_ref() {
+                continue;
+            }
+            let is_current_feed = Some(&cid) == current.0.as_ref();
+            if seen_feed.insert(cid.clone()) && !is_current_feed {
+                // an older answer must not land over this run, and what is in memory is old now
+                self.d.host.reenable_if_auto_disabled(&cid);
+                *self.epochs.entry(cid.clone()).or_insert(0) += 1;
+                for ((c, _), job) in self.bg.iter() {
+                    if *c == cid {
+                        job.cancel.cancel();
+                    }
+                }
+                self.bg.retain(|(c, _), _| *c != cid);
+                self.mem.mark_stale(&cid);
+                if let Some(e) = self.cat_mem.get_mut(&cid) {
+                    e.1 = Stamp::Stale;
+                }
+                queue.push_back((cid, cat, true));
+            } else {
+                queue.push_back((cid, cat, false));
+            }
+        }
+        if queue.is_empty() {
+            if !opened {
+                self.set_status("Nothing saved to reload yet \u{2014} open a feed first", false, Some(4));
+            }
+            return;
+        }
+        let waiting = queue.iter().map(|(c, k, _)| (c.clone(), k.clone())).collect();
+        let total = queue.len();
+        self.ra = Some(ReloadAll { queue, waiting, total, done: 0, failed: 0 });
+        self.view.reload_all = true;
+        self.pump_reload_all();
+    }
+
+    /// Start queued lists of a Reload all run until `RELOAD_ALL_PARALLEL` are in flight.
+    fn pump_reload_all(&mut self) {
+        loop {
+            if self.ra.is_none() || self.bg.len() >= RELOAD_ALL_PARALLEL {
+                break;
+            }
+            let Some((cid, cat, with_categories)) = self.ra.as_mut().and_then(|r| r.queue.pop_front()) else { break };
+            if !self.bg_refresh_pair(&cid, &cat, with_categories) {
+                if let Some(r) = self.ra.as_mut() {
+                    r.waiting.remove(&(cid, cat));
+                    r.done += 1;
+                }
+            }
+        }
+        self.ra_status();
+    }
+
+    /// One list of the run came back (or was skipped): count it, start the next, report.
+    fn ra_step(&mut self, key: &(String, String), failed: bool) {
+        let Some(r) = self.ra.as_mut() else { return };
+        if r.waiting.remove(key) {
+            r.done += 1;
+            if failed {
+                r.failed += 1;
+            }
+        }
+        self.pump_reload_all();
+    }
+
+    fn ra_status(&mut self) {
+        let Some(r) = &self.ra else { return };
+        if r.waiting.is_empty() && r.queue.is_empty() && self.load.is_none() {
+            let failed_any = r.failed > 0;
+            let text = if r.failed == 0 {
+                format!("Reload all finished \u{2014} {} lists refreshed", n(r.total))
+            } else {
+                format!("Reload all finished \u{2014} {} of {} lists refreshed, {} could not be (saved copies kept)", n(r.total - r.failed), n(r.total), n(r.failed))
+            };
+            self.ra = None;
+            self.view.reload_all = false;
+            self.set_status(&text, failed_any, Some(10));
+        } else {
+            let text = format!("Reload all: {} of {} lists done\u{2026}", n(r.done), n(r.total));
+            self.set_status(&text, false, None);
+        }
+    }
+
+    /// Stop a Reload all run: queued lists are dropped and the ones in flight are cancelled (saved copies stay).
+    fn cancel_reload_all(&mut self) {
+        let Some(r) = self.ra.take() else { return };
+        for ((c, k), job) in self.bg.iter() {
+            if r.waiting.contains(&(c.clone(), k.clone())) {
+                job.cancel.cancel();
+            }
+        }
+        self.view.reload_all = false;
+        self.set_status(&format!("Reload all cancelled \u{2014} {} of {} lists were done", n(r.done), n(r.total)), false, Some(6));
     }
 
     #[allow(clippy::too_many_arguments)]
     fn on_bg_done(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
+        let failed = !complete || rows.is_empty();
+        let key = (cid.clone(), cat.clone());
+        self.bg.remove(&key);
+        self.apply_bg_result(cid, cat, epoch, cgen, cats, rows, complete, error);
+        self.ra_step(&key, failed);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_bg_result(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
         self.bg.remove(&(cid.clone(), cat.clone()));
         if epoch != *self.epochs.get(&cid).unwrap_or(&0) || cgen != self.cache_gen {
             return;
@@ -1357,10 +1624,17 @@ impl Controller {
                     }
                 }
             }
-            Event::Page { token, cid, rows, status, message, errors, complete, last, retrying } => self.on_page(token, cid, rows, status, message, errors, complete, last, retrying),
+            Event::Page { token, cid, rows, status, message, errors, complete, last, retrying } => {
+                self.on_page(token, cid, rows, status, message, errors, complete, last, retrying);
+                if self.ra.is_some() && last {
+                    // a Reload all run ends after the open list has loaded, so its summary is the last word
+                    self.ra_status();
+                }
+            }
             Event::Transfer(done) => self.on_transfer(done),
             Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
             Event::BgDone { cid, cat, epoch, cgen, cats, rows, complete, error } => self.on_bg_done(cid, cat, epoch, cgen, cats, rows, complete, error),
+            Event::SongFound { round, url, title } => self.on_song_found(round, url, title),
             Event::Resolved { play_gen, row, result } => {
                 if play_gen != self.play_gen {
                     return;
@@ -1387,12 +1661,15 @@ impl Controller {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_page(&mut self, token: Token, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool) {
+    fn on_page(&mut self, token: Token, cid: String, mut rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool) {
         let Some(l) = &self.load else { return };
         if l.token.job != token.job || token.svc != self.svc_gen || token.view != self.view_gen {
             return;
         }
         let (retain, cacheable, category, search) = (l.retain, l.cacheable, l.category.clone(), l.search.clone());
+        if cid == FAVORITES {
+            self.overlay_songs(&mut rows);
+        }
         let title = self.title_of(&cid);
         self.refresh_services();
         if retrying {
@@ -1479,6 +1756,9 @@ impl Controller {
             }
         };
         self.set_status(&status_text, false, None);
+        if cid == FAVORITES && self.hunt.wanted {
+            self.start_song_hunt();
+        }
         if cacheable && cid != FAVORITES && cid != LOCAL && search.is_none() {
             self.mem.put(&cid, &category, final_rows.clone(), Stamp::At(Instant::now()));
             let disk = self.d.disk.clone();
