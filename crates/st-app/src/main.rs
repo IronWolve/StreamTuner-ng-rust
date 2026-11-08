@@ -77,6 +77,7 @@ fn main() -> ExitCode {
         }
     }
     st_app::bootstrap::set_null_audio(args.iter().any(|a| a == "--null-audio"));
+    st_app::desktop::set_tray_menu_demo(args.iter().any(|a| a == "--tray-menu-demo"));
     let selftest = args.iter().any(|a| a == "--selftest");
     for m in ["--network", "--gui-smoke", "--engine-check", "--selftest-report"] {
         if args.iter().any(|a| a == m) && !selftest {

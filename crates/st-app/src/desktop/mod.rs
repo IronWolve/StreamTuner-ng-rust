@@ -33,6 +33,7 @@ mod options;
 mod prefs;
 mod shutdown;
 mod sidebar;
+mod traymenu;
 mod viz_ui;
 mod wallpaper;
 
@@ -96,6 +97,8 @@ pub struct RootView {
     /// The window's own focus: shortcuts work from the first frame and after a menu or dialog closes.
     pub(crate) focus: FocusHandle,
     pub(crate) window_hidden: bool,
+    /// The open tray menu, if any.
+    pub(crate) tray_menu: Option<std::rc::Rc<traymenu::Session>>,
     icon_repaint_at: Option<std::time::Instant>,
     sort_seen: u64,
     art_url: String,
@@ -241,7 +244,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -375,6 +378,7 @@ impl RootView {
             UiEvent::Media(MediaKey::Next) => self.play_relative(1, cx),
             UiEvent::Media(MediaKey::Prev) => self.play_relative(-1, cx),
             UiEvent::Quit => self.quit_app(window, cx),
+            UiEvent::TrayMenu { x, y } => self.open_tray_menu(x, y, window, cx),
         }
         cx.notify();
     }
@@ -898,13 +902,17 @@ pub fn run(data: DataDir) -> ExitCode {
         apply_theme(&t, false, None, 14.0, cx);
         let bounds = shutdown::saved_bounds(&app.controller.deps().settings, cx).unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1060.0), px(660.0)), cx)));
         let opts = WindowOptions { window_bounds: Some(bounds), ..WindowOptions::default() };
-        gpui_kit::open_window(opts, cx, |window, cx| {
+        let (handle, root) = gpui_kit::open_window(opts, cx, |window, cx| {
             let view = cx.new(|cx| RootView::new(app, themes, theme_id, window, cx));
             let v = view.clone();
             window.on_window_should_close(cx, move |window, cx| v.update(cx, |this, cx| this.try_close(window, cx)));
             view
         })
         .expect("failed to open window");
+        if traymenu::demo() {
+            // development: show the tray menu once, as a click at this screen position would
+            let _ = handle.update(cx, |_, window, cx| root.update(cx, |this, cx| this.open_tray_menu(300, 260, window, cx)));
+        }
         cx.on_window_closed(|cx, _id| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -913,6 +921,11 @@ pub fn run(data: DataDir) -> ExitCode {
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// `--tray-menu-demo` (development): the tray menu opens once at start.
+pub fn set_tray_menu_demo(on: bool) {
+    traymenu::set_demo(on);
 }
 
 /// `--selftest`: headless checks; `--gui-smoke` adds one that opens the window on a fake player and closes it again.

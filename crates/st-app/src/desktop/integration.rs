@@ -21,7 +21,12 @@ pub(crate) enum UiEvent {
     Favorite(usize),
     Quit,
     Media(MediaKey),
+    /// A right-click on the tray icon, at this physical screen position: the app draws its own menu there.
+    TrayMenu { x: i32, y: i32 },
 }
+
+/// What the tray menu's popups hand to the window: picks made in a window the shell does not own.
+pub(crate) type Queue = std::sync::Arc<std::sync::Mutex<Vec<UiEvent>>>;
 
 /// Tray text and tooltip are cut to 60 characters: 57 and an ellipsis.
 pub(crate) fn clip60(s: &str) -> String {
@@ -46,14 +51,10 @@ mod sys {
     use global_hotkey::hotkey::{Code, HotKey};
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use std::collections::HashMap;
-    use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
     pub struct Platform {
         tray: Option<TrayIcon>,
-        now_playing: MenuItem,
-        favorites: Submenu,
-        none_yet: MenuItem,
         _hotkeys: Option<GlobalHotKeyManager>,
         keys: HashMap<u32, MediaKey>,
     }
@@ -65,23 +66,8 @@ mod sys {
 
     impl Platform {
         pub fn new(icon_key: &str, visible: bool) -> Platform {
-            let now_playing = MenuItem::with_id("np", "Stopped", false, None);
-            let favorites = Submenu::with_id("favs", "Favorites", true);
-            let none_yet = MenuItem::with_id("none", "(none yet)", false, None);
-            let _ = favorites.append(&none_yet);
-            let menu = Menu::new();
-            let _ = menu.append_items(&[
-                &now_playing,
-                &PredefinedMenuItem::separator(),
-                &MenuItem::with_id("playstop", "Play / Stop", true, None),
-                &MenuItem::with_id("stop", "Stop", true, None),
-                &PredefinedMenuItem::separator(),
-                &favorites,
-                &PredefinedMenuItem::separator(),
-                &MenuItem::with_id("showhide", "Show / Hide", true, None),
-                &MenuItem::with_id("quit", "Quit", true, None),
-            ]);
-            let mut b = TrayIconBuilder::new().with_menu(Box::new(menu)).with_menu_on_left_click(false).with_tooltip(st_core::identity::APP_NAME);
+            // no native menu: a right-click is reported and the app draws its own, in the theme's colours
+            let mut b = TrayIconBuilder::new().with_tooltip(st_core::identity::APP_NAME);
             if let Some(i) = icon(icon_key) {
                 b = b.with_icon(i);
             }
@@ -100,7 +86,7 @@ mod sys {
                     }
                 }
             }
-            Platform { tray, now_playing, favorites, none_yet, _hotkeys: hotkeys, keys }
+            Platform { tray, _hotkeys: hotkeys, keys }
         }
 
         pub fn has_tray(&self) -> bool {
@@ -121,20 +107,8 @@ mod sys {
 
         pub fn set_now_playing(&self, text: &str) {
             let t = clip60(text);
-            self.now_playing.set_text(&t);
             if let Some(tray) = &self.tray {
                 let _ = tray.set_tooltip(Some(if t.is_empty() { st_core::identity::APP_NAME.to_string() } else { t }));
-            }
-        }
-
-        pub fn set_favorites(&self, titles: &[String]) {
-            while self.favorites.remove_at(0).is_some() {}
-            if titles.is_empty() {
-                let _ = self.favorites.append(&self.none_yet);
-                return;
-            }
-            for (i, t) in titles.iter().enumerate() {
-                let _ = self.favorites.append(&MenuItem::with_id(format!("fav:{i}"), clip60(t), true, None));
             }
         }
 
@@ -143,20 +117,8 @@ mod sys {
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
                 match ev {
                     TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => out.push(UiEvent::ToggleWindow),
+                    TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, position, .. } => out.push(UiEvent::TrayMenu { x: position.x as i32, y: position.y as i32 }),
                     _ => {}
-                }
-            }
-            while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                match ev.id.0.as_str() {
-                    "playstop" => out.push(UiEvent::PlayStop),
-                    "stop" => out.push(UiEvent::Stop),
-                    "showhide" => out.push(UiEvent::ToggleWindow),
-                    "quit" => out.push(UiEvent::Quit),
-                    id => {
-                        if let Some(i) = id.strip_prefix("fav:").and_then(|n| n.parse().ok()) {
-                            out.push(UiEvent::Favorite(i));
-                        }
-                    }
                 }
             }
             while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -188,7 +150,6 @@ mod sys {
         pub fn set_visible(&self, _v: bool) {}
         pub fn set_icon(&self, _key: &str) {}
         pub fn set_now_playing(&self, _text: &str) {}
-        pub fn set_favorites(&self, _titles: &[String]) {}
         pub fn poll(&self) -> Vec<UiEvent> {
             Vec::new()
         }
@@ -197,6 +158,7 @@ mod sys {
 
 pub(crate) struct Integration {
     p: sys::Platform,
+    queue: Queue,
     visible: bool,
     icon: String,
     text: String,
@@ -205,7 +167,7 @@ pub(crate) struct Integration {
 
 impl Integration {
     pub fn new(enabled: bool, icon_key: &str) -> Integration {
-        Integration { p: sys::Platform::new(icon_key, enabled), visible: enabled, icon: icon_key.to_string(), text: String::new(), favs: Vec::new() }
+        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), favs: Vec::new() }
     }
 
     /// True when a tray icon exists and is shown (close-to-tray needs this).
@@ -229,12 +191,18 @@ impl Integration {
         }
         if favorite_titles != self.favs.as_slice() {
             self.favs = favorite_titles.to_vec();
-            self.p.set_favorites(favorite_titles);
         }
     }
 
     pub fn poll(&self) -> Vec<UiEvent> {
-        self.p.poll()
+        let mut out = self.p.poll();
+        out.append(&mut self.queue.lock().unwrap());
+        out
+    }
+
+    /// Where the tray menu's popups leave their picks (read by `poll`).
+    pub fn queue(&self) -> Queue {
+        self.queue.clone()
     }
 }
 
