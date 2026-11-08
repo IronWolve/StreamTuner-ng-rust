@@ -688,13 +688,17 @@ impl Render for RootView {
             .flex_col()
             .child({
                 let tip = v.notice_tip.clone();
-                let notice = div().id("notice").flex_1().min_w(px(0.0)).text_color(t.dim).child(v.notice.clone());
+                // one line, always the same height: a long message is cut and shown in full as the tooltip, so nothing
+                // below it moves when a load fails or finishes
+                let notice = div().id("notice").flex_1().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().text_ellipsis().text_color(t.dim).child(v.notice.clone());
+                let tip = if tip.is_empty() { v.notice.clone() } else { tip };
                 let notice = if tip.is_empty() { notice } else { notice.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)) };
                 div()
-                    .min_h(px(PANE_HEADER_H))
+                    .h(px(PANE_HEADER_H))
+                    .flex_none()
+                    .overflow_hidden()
                     .w_full()
                     .px_2()
-                    .py_1()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -803,6 +807,14 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
             .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _e, _w, cx| {
+                this.app.controller.nav_back();
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _e, _w, cx| {
+                this.app.controller.nav_forward();
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &gpui_kit::base::actions::SelectLeft, w, cx| {
                 // a top-level menu passes Left and Right up when it has no submenu to move into
                 match this.open_menu {

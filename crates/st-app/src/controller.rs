@@ -170,6 +170,11 @@ pub struct Controller {
     retain_buf: Vec<Row>,
     /// Rows of a live load not yet published in full (published geometrically, see `on_page`).
     live_buf: Vec<Row>,
+    /// Where the user has been: (service, category), with the mouse's back and forward buttons moving along it.
+    nav: Vec<(String, String)>,
+    nav_pos: usize,
+    nav_suppress: bool,
+    want_category: Option<String>,
     play_started: Option<Instant>,
     pending_play: bool,
     last_np: String,
@@ -300,6 +305,10 @@ impl Controller {
             load: None,
             retain_buf: Vec::new(),
             live_buf: Vec::new(),
+            nav: Vec::new(),
+            nav_pos: 0,
+            nav_suppress: false,
+            want_category: None,
             play_started: None,
             pending_play: false,
             last_np: String::new(),
@@ -485,6 +494,7 @@ impl Controller {
             self.spawn_categories(svc, cid, Method::UpdateCategories);
         } else if let Some((names, stamp)) = cached {
             self.show_categories(cid, &names);
+            self.ensure_category();
             if !stamp.is_fresh() {
                 self.spawn_categories(svc, cid, Method::UpdateCategories);
             }
@@ -518,6 +528,65 @@ impl Controller {
         }
     }
 
+    fn record_nav(&mut self) {
+        if std::mem::take(&mut self.nav_suppress) {
+            return;
+        }
+        let (Some(s), Some(c)) = (self.view.current_service.clone(), self.view.current_category.clone()) else { return };
+        let entry = (s, c);
+        if self.nav.get(self.nav_pos) == Some(&entry) {
+            return;
+        }
+        if !self.nav.is_empty() {
+            self.nav.truncate(self.nav_pos + 1);
+        }
+        self.nav.push(entry);
+        if self.nav.len() > 100 {
+            self.nav.remove(0);
+        }
+        self.nav_pos = self.nav.len() - 1;
+    }
+
+    fn navigate_to(&mut self, (service, category): (String, String)) {
+        self.nav_suppress = true;
+        if self.view.current_service.as_deref() == Some(service.as_str()) && self.view.categories.contains(&category) {
+            self.select_category(&category);
+        } else {
+            self.want_category = Some(category);
+            self.select_service(&service);
+        }
+    }
+
+    /// The mouse's back button: the previous service and category.
+    pub fn nav_back(&mut self) {
+        if self.nav_pos > 0 {
+            self.nav_pos -= 1;
+            let e = self.nav[self.nav_pos].clone();
+            self.navigate_to(e);
+        }
+    }
+
+    /// The mouse's forward button.
+    pub fn nav_forward(&mut self) {
+        if self.nav_pos + 1 < self.nav.len() {
+            self.nav_pos += 1;
+            let e = self.nav[self.nav_pos].clone();
+            self.navigate_to(e);
+        }
+    }
+
+    /// A filled category list selects its first row when nothing valid is selected, so a service opens on its channels
+    /// (plan 4.7; the original's `setCurrentRow(0)`).
+    fn ensure_category(&mut self) {
+        let valid = self.view.current_category.as_ref().is_some_and(|c| self.view.categories.contains(c));
+        if !valid && !self.view.categories_loading {
+            let wanted = self.want_category.take().filter(|c| self.view.categories.contains(c));
+            if let Some(first) = wanted.or_else(|| self.view.categories.first().cloned()) {
+                self.select_category(&first);
+            }
+        }
+    }
+
     fn show_categories(&mut self, cid: &str, names: &[String]) {
         let meta = self.meta(cid);
         let arranged = match &meta {
@@ -543,6 +612,7 @@ impl Controller {
         self.retain_buf.clear();
         self.live_buf.clear();
         self.view.current_category = Some(cat.to_string());
+        self.record_nav();
         self.view.search_text.clear();
         self.view.notice.clear();
         self.view.can_retry = false;
@@ -1192,6 +1262,7 @@ impl Controller {
                         let arc = Arc::new(names);
                         self.cat_mem.insert(cid.clone(), (arc.clone(), stamp));
                         self.show_categories(&cid, &arc);
+                        self.ensure_category();
                         if !stamp.is_fresh() {
                             self.spawn_categories(svc, &cid, Method::UpdateCategories);
                         }
@@ -1218,12 +1289,8 @@ impl Controller {
                         if self.view.categories != arrange_categories(&self.meta(&cid).unwrap_or_else(|| ProviderMeta::new(&cid, &cid)), &names) || fresh {
                             self.show_categories(&cid, &names);
                         }
-                        // a service with a single category opens it (Favorites opens its list)
-                        if self.view.current_category.is_none() && (cid == FAVORITES || cid == LOCAL) {
-                            if let Some(first) = self.view.categories.first().cloned() {
-                                self.select_category(&first);
-                            }
-                        }
+                        // a service opens on its first category; a refreshed list that dropped the selection does too
+                        self.ensure_category();
                     }
                     _ => {
                         if self.view.categories.is_empty() {

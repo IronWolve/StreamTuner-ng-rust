@@ -1,11 +1,66 @@
 //! The application entry point (plan 6.9): CLI, data folder, instance lock, then the window.
+// a Windows window application has no console of its own; a command line that started it still gets the output
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use st_core::identity;
 use st_store::paths::{self, Env, Platform};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+/// A startup failure: to the console when there is one, and in a message box when the app was started from Explorer.
+fn fail(text: &str, code: u8) -> ExitCode {
+    eprintln!("{text}");
+    #[cfg(windows)]
+    winio::message(text);
+    ExitCode::from(code)
+}
+
+#[cfg(windows)]
+mod winio {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    static CONSOLE: AtomicBool = AtomicBool::new(false);
+
+    /// Share the console of the program that started us (cmd, PowerShell) so `--version` and `--selftest` can print;
+    /// output that is already redirected to a file or pipe is left alone.
+    pub fn attach_parent_console() {
+        // SAFETY: plain console calls with valid constants; the opened console file is kept for the life of the process
+        unsafe {
+            if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                return;
+            }
+            CONSOLE.store(true, Ordering::SeqCst);
+            for which in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+                let h = GetStdHandle(which);
+                if h.is_null() || h == INVALID_HANDLE_VALUE {
+                    if let Ok(f) = std::fs::OpenOptions::new().write(true).open("CONOUT$") {
+                        SetStdHandle(which, f.as_raw_handle() as _);
+                        std::mem::forget(f);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn message(text: &str) {
+        if CONSOLE.load(Ordering::SeqCst) {
+            return;
+        }
+        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+        // SAFETY: both strings are NUL-terminated and outlive the call
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), wide(text).as_ptr(), wide(st_core::identity::APP_NAME).as_ptr(), MB_OK | MB_ICONERROR);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    winio::attach_parent_console();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version") {
         println!("{}", identity::version_line());
@@ -17,10 +72,7 @@ fn main() -> ExitCode {
         if a == "--data" {
             match it.next() {
                 Some(d) => data_override = Some(PathBuf::from(d)),
-                None => {
-                    eprintln!("--data needs a folder");
-                    return ExitCode::from(2);
-                }
+                None => return fail("--data needs a folder", 2),
             }
         }
     }
@@ -28,24 +80,17 @@ fn main() -> ExitCode {
     let selftest = args.iter().any(|a| a == "--selftest");
     for m in ["--network", "--gui-smoke", "--engine-check", "--selftest-report"] {
         if args.iter().any(|a| a == m) && !selftest {
-            eprintln!("verification options require --selftest");
-            return ExitCode::from(2);
+            return fail("verification options require --selftest", 2);
         }
     }
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_else(|_| PathBuf::from("."));
     let loc = match paths::resolve(data_override.as_deref(), &exe, &Env::from_process(), Platform::current()) {
         Ok(l) => l,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(e.exit_code() as u8);
-        }
+        Err(e) => return fail(&e.to_string(), e.exit_code() as u8),
     };
     let data = match paths::open(&loc) {
         Ok(d) => d,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(e.exit_code() as u8);
-        }
+        Err(e) => return fail(&e.to_string(), e.exit_code() as u8),
     };
     install_panic_hook(&data.root);
     if selftest {
