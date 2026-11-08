@@ -126,7 +126,8 @@ pub fn py_int(v: &Value) -> Option<i128> {
     }
 }
 
-fn counter(v: Option<&Value>) -> u32 {
+/// A count field as the host reads it: Python `int()` semantics, clamped to 0..=2^31-1.
+pub fn to_count(v: Option<&Value>) -> u32 {
     v.and_then(py_int).map_or(0, |i| i.clamp(0, I31) as u32)
 }
 
@@ -261,9 +262,9 @@ pub fn station_row(value: &Value, local: bool, columns: Option<&[ExtraColumn]>) 
             }
         }
     }
-    row.bitrate = counter(m.get("bitrate"));
-    row.votes = counter(m.get("votes"));
-    row.listeners = counter(m.get("listeners"));
+    row.bitrate = to_count(m.get("bitrate"));
+    row.votes = to_count(m.get("votes"));
+    row.listeners = to_count(m.get("listeners"));
     row.extra = clean_extra(m.get("extra"), columns);
     if let Some(Value::String(s)) = m.get("_source") {
         if valid_id(s) {

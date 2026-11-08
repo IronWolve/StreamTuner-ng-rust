@@ -9,7 +9,7 @@ pub mod security;
 pub mod urlparse;
 
 pub use result::{CallResult, Page, Status};
-pub use row::{ExtraColumn, ExtraKind, ExtraValue, Row, station_row, station_rows};
+pub use row::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row, station_row, station_rows};
 
 #[cfg(test)]
 include!("lib.tests.rs");

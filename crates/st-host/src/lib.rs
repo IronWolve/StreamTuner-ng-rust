@@ -4,6 +4,10 @@
 mod host;
 pub mod messages;
 mod provider;
+mod snapshot;
+mod util;
 
 pub use host::{Call, CallData, Health, Method, PluginHost, PluginState, AUTO_DISABLE_THRESHOLD, DEFAULT_TIMEOUT, LOG_KEEP};
 pub use provider::*;
+pub use snapshot::Snapshots;
+pub use util::fan_out;

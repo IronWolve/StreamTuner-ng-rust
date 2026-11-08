@@ -159,6 +159,22 @@ pub trait Provider: Send + Sync + 'static {
         self.meta().priority.default_on()
     }
 
+    /// Forget the provider's cached snapshots (advance their generation).
+    fn invalidate_cache(&self) {}
+
+    /// A fresh category list: invalidates the snapshots first (Reload and the background refresh call this).
+    fn refresh_categories(&self, ctx: &CallContext) -> ProviderResult<Vec<String>> {
+        self.invalidate_cache();
+        self.update_categories(ctx)
+    }
+
+    /// Never called by the application; part of the whitelist of six methods.
+    fn refresh_streams(&self, ctx: &CallContext, category: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
+        self.invalidate_cache();
+        self.update_categories(ctx)?;
+        self.update_streams(ctx, category, search)
+    }
+
     fn update_categories(&self, ctx: &CallContext) -> ProviderResult<Vec<String>>;
 
     fn update_streams(&self, ctx: &CallContext, category: &str, search: Option<&str>) -> ProviderResult<Vec<Row>>;

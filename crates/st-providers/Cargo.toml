@@ -9,3 +9,4 @@ rust-version.workspace = true
 st-core = { path = "../st-core" }
 st-net = { path = "../st-net" }
 st-host = { path = "../st-host" }
+serde_json = { version = "1", features = ["preserve_order"] }

@@ -532,8 +532,10 @@ impl PluginHost {
 fn run_method(p: &dyn Provider, ctx: &CallContext, j: &Call) -> Result<Raw, ProviderError> {
     let search = j.search.as_deref();
     Ok(match j.method {
-        Method::UpdateCategories | Method::RefreshCategories => Raw::Categories(p.update_categories(ctx)?),
-        Method::UpdateStreams | Method::RefreshStreams => Raw::Rows(p.update_streams(ctx, &j.category, search)?),
+        Method::UpdateCategories => Raw::Categories(p.update_categories(ctx)?),
+        Method::RefreshCategories => Raw::Categories(p.refresh_categories(ctx)?),
+        Method::UpdateStreams => Raw::Rows(p.update_streams(ctx, &j.category, search)?),
+        Method::RefreshStreams => Raw::Rows(p.refresh_streams(ctx, &j.category, search)?),
         Method::UpdateStreamsPage => Raw::Page(p.update_streams_page(ctx, &j.category, j.offset, j.limit, search)?),
         Method::ResolveUrl => {
             let row = j.row.clone().unwrap_or_default();

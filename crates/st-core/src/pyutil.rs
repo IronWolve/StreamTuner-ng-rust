@@ -134,3 +134,28 @@ pub fn title_case(s: &str) -> String {
     }
     out
 }
+
+/// Python `str(x)` for a JSON value (used where a provider formats a value into text).
+pub fn py_str(v: &serde_json::Value) -> String {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "None".into(),
+        Value::Bool(b) => if *b { "True".into() } else { "False".into() },
+        Value::Number(n) => if n.is_f64() { n.as_f64().map(float_repr).unwrap_or_default() } else { n.to_string() },
+        other => other.to_string(),
+    }
+}
+
+/// Python truthiness of a JSON value (`None`, `False`, `0`, `""`, `[]`, `{}` are falsy).
+pub fn py_truthy(v: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_none_or(|f| f != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}

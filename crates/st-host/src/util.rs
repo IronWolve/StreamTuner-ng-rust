@@ -1,0 +1,47 @@
+//! Helpers providers share through the host.
+
+use crate::provider::{CallContext, ProviderError};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+/// Ordered concurrent map (width <= 32): results come back in item order; the first error (in item order)
+/// stops pending items from starting and is returned. Cancellation and the deadline are observed per item.
+pub fn fan_out<I, T, F>(ctx: &CallContext, items: &[I], width: usize, f: F) -> Result<Vec<T>, ProviderError>
+where
+    I: Sync,
+    T: Send,
+    F: Fn(&I) -> Result<T, ProviderError> + Sync,
+{
+    let width = width.clamp(1, 32).min(items.len().max(1));
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let slots: Vec<Mutex<Option<Result<T, ProviderError>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
+    std::thread::scope(|s| {
+        for _ in 0..width {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::SeqCst);
+                if i >= items.len() || stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                let r = if ctx.cancel.is_cancelled() {
+                    Err(ProviderError { text: "request cancelled".into(), origin: None })
+                } else {
+                    f(&items[i])
+                };
+                if r.is_err() {
+                    stop.store(true, Ordering::SeqCst);
+                }
+                *slots[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for slot in slots {
+        match slot.into_inner().unwrap() {
+            Some(Ok(v)) => out.push(v),
+            Some(Err(e)) => return Err(e),
+            None => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+        }
+    }
+    Ok(out)
+}

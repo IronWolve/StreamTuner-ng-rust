@@ -667,6 +667,7 @@ dependencies = [
 name = "st-providers"
 version = "2.0.1"
 dependencies = [
+ "serde_json",
  "st-core",
  "st-host",
  "st-net",
