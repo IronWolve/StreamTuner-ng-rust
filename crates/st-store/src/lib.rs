@@ -8,5 +8,6 @@ pub mod lists;
 pub mod paths;
 pub mod secrets;
 pub mod settings;
+pub mod transfer;
 
 pub use error::{Result, StoreError};
