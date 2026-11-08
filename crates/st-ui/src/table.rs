@@ -61,6 +61,8 @@ pub enum TableEvent {
     /// Right-click on a row at a window position.
     Context(Row, Point<Pixels>),
     Selected(Option<Row>),
+    /// A single mouse click on a row (not keyboard navigation): the status line shows its details.
+    Clicked(Row),
     /// A header edge drag ended: the widths changed and should be saved.
     ColumnsChanged,
 }
@@ -542,6 +544,8 @@ impl Render for StationTable {
                                 this.select_url(Some(url.clone()), cx);
                                 if ev.click_count() >= 2 {
                                     cx.emit(TableEvent::Activate(row_for_click.clone()));
+                                } else {
+                                    cx.emit(TableEvent::Clicked(row_for_click.clone()));
                                 }
                             }))
                             .on_mouse_down(

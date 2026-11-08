@@ -378,6 +378,15 @@ impl RootView {
                 cx.notify();
             }
             TableEvent::ColumnsChanged => self.save_column_widths(cx),
+            TableEvent::Clicked(r) => {
+                // {title}  ·  {bitrate}k {codec}  ·  {url}, the bitrate part only when known, the URL redacted
+                let codec = r.format.replace("audio/", "");
+                let bc = if r.bitrate > 0 { format!("{}k {}", r.bitrate, codec).trim().to_string() } else { String::new() };
+                let parts = [r.title.clone(), bc, st_core::security::redact_url(&r.url)];
+                let text = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  \u{b7}  ");
+                self.app.controller.set_status(&text, false, None);
+                cx.notify();
+            }
             TableEvent::Context(_, _) | TableEvent::Selected(_) => cx.notify(),
         }
     }
@@ -639,13 +648,34 @@ impl Render for RootView {
             .items_center()
             .bg(t.panel2)
             .text_color(t.text)
-            .child(Button::new("play").label(if playing { "\u{25a0}" } else { "\u{25b6}" }).w(px(40.0)).when(playing, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| this.toggle_play(cx))))
-            .child(Button::new("norm").label("Norm").when(v.normalize, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
+            .child(Button::new("play").label(if playing { "\u{25a0}" } else { "\u{25b6}" }).tooltip("Play / Stop").w(px(40.0)).when(playing, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| this.toggle_play(cx))))
+            .child(Button::new("norm").label("Norm").tooltip("Normalize loudness \u{2014} even out the volume between stations").when(v.normalize, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
                 let on = !this.app.controller.view.normalize;
                 this.app.controller.set_normalize(on);
                 cx.notify();
             })))
-            .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(v.player_text.clone()))
+            .child({
+                let me = cx.entity();
+                let np = div().id("now-playing").flex_1().overflow_hidden().whitespace_nowrap().child(v.player_text.clone()).tooltip(|window, cx| Tooltip::new("Right-click for track options (copy, info, website)").build(window, cx));
+                np.context_menu(move |menu, _window, cx| {
+                    let Some(p) = me.read(cx).app.controller.view.playing.clone() else { return menu };
+                    let (row, text) = (p.row.clone(), p.row.playing.clone());
+                    let mut menu = menu;
+                    if !text.is_empty() {
+                        let t = text.clone();
+                        menu = menu.item(PopupMenuItem::new("Copy playing track").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(t.clone()))));
+                    }
+                    let (u, r2, m2, hp) = (st_core::security::redact_url(&row.url), row.clone(), me.clone(), row.homepage.clone());
+                    menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(u.clone())))).separator().item(PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
+                        let r = r2.clone();
+                        m2.update(cx, |t, cx| t.station_info_dialog(r, window, cx));
+                    }));
+                    if st_core::security::valid_url(&hp, false, true, false) {
+                        menu = menu.item(PopupMenuItem::new("Open Website").on_click(move |_e, _w, cx| cx.open_url(&hp)));
+                    }
+                    menu
+                })
+            })
             .child(div().text_color(t.dim).whitespace_nowrap().child(v.stream_info.clone()))
             .when(v.visualization == "vu" && playing, |d| d.child(Self::vu_meter(&t, v.levels)))
             .when(v.visualization == "spectrogram" && playing, |d| d.child(Self::level_history(&t, &self.level_hist)))
