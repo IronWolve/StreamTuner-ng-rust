@@ -336,6 +336,42 @@ impl RootView {
         });
     }
 
+    /// A masked single-field dialog for a provider's secret option (plan 4.13.7).
+    pub(crate) fn secret_dialog(&mut self, key: String, label: String, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.app.controller.deps().settings.get_str(&key, "");
+        let input = cx.new(|cx| InputState::new(window, cx).masked(true));
+        input.update(cx, |i, cx| i.set_value(current, window, cx));
+        let me = cx.entity();
+        let save = {
+            let (input, me, key, label) = (input.clone(), me.clone(), key.clone(), label.clone());
+            move |window: &mut Window, cx: &mut App| {
+                let text = input.read(cx).value().trim().to_string();
+                me.update(cx, |t, cx| {
+                    t.app.controller.set_status(&format!("Saving {label}\u{2026}"), false, None);
+                    match t.app.controller.deps().settings.set(&key, serde_json::Value::String(text)) {
+                        Ok(()) => t.app.controller.set_status(&format!("{label} saved"), false, Some(3)),
+                        Err(_) => t.app.controller.set_status(&format!("\u{26a0} Could not save {label}; please retry"), true, None),
+                    }
+                    cx.notify();
+                });
+                window.close_dialog(cx);
+            }
+        };
+        {
+            let save = save.clone();
+            cx.subscribe_in(&input, window, move |_this, _i, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = ev {
+                    save(window, cx);
+                }
+            })
+            .detach();
+        }
+        window.open_dialog(cx, move |dialog, _w, _cx| {
+            let save = save.clone();
+            dialog.title(label.clone()).w(px(420.0)).child(div().flex().flex_col().gap_2().child(format!("{label}:")).child(Input::new(&input))).footer(DialogFooter::new().child(cancel_button("sec-cancel")).child(Button::new("sec-ok").label("OK").primary().on_click(move |_, window, cx| save(window, cx))))
+        });
+    }
+
     pub(crate) fn options_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity();
         let settings = self.app.controller.deps().settings.clone();

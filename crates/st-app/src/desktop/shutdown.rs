@@ -1,0 +1,96 @@
+//! Window layout persistence (plan 6.4) and the close sequence (plan 5.9).
+
+use super::RootView;
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+const CLOSE_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The saved window rectangle, when it is sane and lies on a display that still exists.
+pub(crate) fn saved_bounds(settings: &st_store::settings::Settings, cx: &App) -> Option<WindowBounds> {
+    let v = settings.get("ui_window", &json!({}));
+    let num = |k: &str| v.get(k).and_then(Value::as_i64);
+    let (x, y, w, h) = (num("x")?, num("y")?, num("w")?, num("h")?);
+    if !(200..=20_000).contains(&w) || !(150..=20_000).contains(&h) {
+        return None;
+    }
+    let on_screen = cx.displays().iter().any(|d| {
+        let b = d.bounds();
+        let (ox, oy): (f32, f32) = (b.origin.x.into(), b.origin.y.into());
+        let (dw, dh): (f32, f32) = (b.size.width.into(), b.size.height.into());
+        (x as f32) >= ox - 20.0 && (y as f32) >= oy - 20.0 && (x as f32) < ox + dw - 50.0 && (y as f32) < oy + dh - 50.0
+    });
+    let bounds = if on_screen { Bounds::new(point(px(x as f32), px(y as f32)), size(px(w as f32), px(h as f32))) } else { Bounds::centered(None, size(px(w as f32), px(h as f32)), cx) };
+    Some(if v.get("maximized").and_then(Value::as_bool).unwrap_or(false) { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) })
+}
+
+impl RootView {
+    /// Geometry, pane sizes and column widths; the volume and every other setting are written when they change.
+    pub(crate) fn save_layout(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let (b, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) => (b, true),
+            WindowBounds::Fullscreen(b) => (b, false),
+        };
+        let n = |p: Pixels| -> i64 { f32::from(p).round() as i64 };
+        self.put("ui_window", json!({ "x": n(b.origin.x), "y": n(b.origin.y), "w": n(b.size.width), "h": n(b.size.height), "maximized": maximized }));
+        let total: f32 = b.size.width.into();
+        let rest = (total - 2.0 * super::MARGIN - 2.0 * super::HANDLE - self.services_w - self.categories_w).max(0.0);
+        self.put("pane_sizes", json!([self.services_w.round() as i64, self.categories_w.round() as i64, rest.round() as i64]));
+        self.save_column_widths(cx);
+    }
+
+    /// One attempt to close. `false` keeps the window open while writes are still pending; the attempt repeats every
+    /// 50 ms until they finish or the 5 s deadline passes.
+    pub(crate) fn try_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let now = Instant::now();
+        if self.closing.is_none() {
+            self.save_layout(window, cx);
+            self.app.controller.deps().files.retry_failed();
+            self.closing = Some(now + CLOSE_DEADLINE);
+        }
+        let deadline = self.closing.unwrap_or(now);
+        if self.app.controller.deps().files.unsaved() {
+            if now < deadline {
+                self.app.controller.set_status("Saving changes before closing\u{2026}", false, None);
+                self.schedule_close_retry(window, cx);
+            } else {
+                self.closing = None;
+                self.app.controller.set_status("Changes are not saved yet. Keep this window open and retry closing after storage is available.", true, None);
+            }
+            cx.notify();
+            return false;
+        }
+        if !self.shut {
+            self.shut = true;
+            self.app.controller.shutdown();
+        }
+        true
+    }
+
+    fn schedule_close_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.retry_pending {
+            return;
+        }
+        self.retry_pending = true;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(50)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.retry_pending = false;
+                if this.try_close(window, cx) {
+                    cx.quit();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Quit (menu, Ctrl+Q): a real quit through the same sequence.
+    pub(crate) fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.try_close(window, cx) {
+            cx.quit();
+        }
+    }
+}

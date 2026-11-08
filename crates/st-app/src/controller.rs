@@ -1189,6 +1189,8 @@ impl Controller {
                             let msg = if result.message.is_empty() { "No categories returned".to_string() } else { result.message.clone() };
                             self.view.notice = format!("Unable to load {cid}: {}", self.redact(&msg));
                             self.view.can_retry = true;
+                            let text = self.view.notice.clone();
+                            self.set_status(&text, false, None);
                         }
                     }
                 }

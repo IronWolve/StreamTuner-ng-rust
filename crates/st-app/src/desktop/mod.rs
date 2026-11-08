@@ -5,7 +5,7 @@ use crate::bootstrap::{self, App};
 use crate::controller::{SearchScope, ServiceEntry};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::Sizable as _;
@@ -27,6 +27,8 @@ mod files;
 mod menus;
 mod options;
 mod prefs;
+mod shutdown;
+mod sidebar;
 
 actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch]);
 
@@ -65,7 +67,9 @@ pub struct RootView {
     data_rev_seen: u64,
     extra_cid: Option<String>,
     dragging: Option<u8>,
-    pub quit: bool,
+    pub(crate) closing: Option<std::time::Instant>,
+    pub(crate) retry_pending: bool,
+    pub(crate) shut: bool,
 }
 
 pub(crate) fn dot(status: Option<Status>) -> Hsla {
@@ -186,7 +190,7 @@ impl RootView {
             t.set_header_menu(std::rc::Rc::new(move |menu, _w, cx| menus::columns_items(menu, &m, cx)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, quit: false };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view
@@ -361,6 +365,7 @@ impl RootView {
 
     fn service_row(&self, i: usize, s: &ServiceEntry, selected: bool, t: &st_ui::Tokens, cx: &mut Context<Self>) -> impl IntoElement {
         let id = s.id.clone();
+        let (id_ctx, id_menu, me) = (s.id.clone(), s.id.clone(), cx.entity());
         div()
             .id(("svc", i))
             .h(px(SERVICE_ROW_H))
@@ -377,6 +382,12 @@ impl RootView {
                 this.app.controller.select_service(&id);
                 cx.notify();
             }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _e, _w, cx| {
+                // a right-click is a service switch, then the menu opens
+                this.app.controller.select_service(&id_ctx);
+                cx.notify();
+            }))
+            .context_menu(move |menu, window, cx| sidebar::service_menu(menu, &me, &id_menu, window, cx))
     }
 }
 
@@ -495,12 +506,14 @@ impl Render for RootView {
             .child(div().w(px(120.0)).child(Slider::new(&self.volume)));
         let station_pane = div()
             .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .h_full()
             .flex()
             .flex_col()
             .child({
                 let tip = v.notice_tip.clone();
-                let notice = div().id("notice").flex_1().overflow_hidden().text_color(t.dim).child(v.notice.clone());
+                let notice = div().id("notice").flex_1().min_w(px(0.0)).text_color(t.dim).child(v.notice.clone());
                 let notice = if tip.is_empty() { notice } else { notice.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)) };
                 div()
                     .min_h(px(PANE_HEADER_H))
@@ -533,9 +546,9 @@ impl Render for RootView {
             .w_full()
             .flex()
             .flex_row()
-            .child(div().w(px(self.services_w)).h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Services")).children(services))
+            .child(div().w(px(self.services_w)).flex_none().h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Services")).children(services))
             .child(div().id("h1").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(0))))
-            .child(div().w(px(self.categories_w)).h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Categories")).child(div().id("cats").flex_1().overflow_y_scroll().children(categories)))
+            .child(div().w(px(self.categories_w)).flex_none().h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Categories")).child(div().id("cats").flex_1().overflow_y_scroll().children(categories)))
             .child(div().id("h2").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(1))))
             .child(station_pane);
         let status = div()
@@ -578,7 +591,7 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &OpenLocation, w, cx| this.open_location_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &AddStation, w, cx| this.add_station_dialog(w, cx)))
-            .on_action(cx.listener(|_this, _: &Quit, _w, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &Quit, w, cx| this.quit_app(w, cx)))
             .on_action(cx.listener(|this, _: &ReloadCurrent, _w, cx| {
                 this.app.controller.reload();
                 cx.notify();
@@ -636,11 +649,15 @@ pub fn run(data: DataDir) -> ExitCode {
         let Some((app, themes, theme_id)) = holder.lock().unwrap().take() else { return };
         let t = st_theme::find(&themes, &theme_id);
         apply_theme(&t, false, None, 14.0, cx);
-        let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1060.0), px(660.0)), cx))),
-            ..WindowOptions::default()
-        };
-        gpui_kit::open_window(opts, cx, |window, cx| cx.new(|cx| RootView::new(app, themes, theme_id, window, cx))).expect("failed to open window");
+        let bounds = shutdown::saved_bounds(&app.controller.deps().settings, cx).unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1060.0), px(660.0)), cx)));
+        let opts = WindowOptions { window_bounds: Some(bounds), ..WindowOptions::default() };
+        gpui_kit::open_window(opts, cx, |window, cx| {
+            let view = cx.new(|cx| RootView::new(app, themes, theme_id, window, cx));
+            let v = view.clone();
+            window.on_window_should_close(cx, move |window, cx| v.update(cx, |this, cx| this.try_close(window, cx)));
+            view
+        })
+        .expect("failed to open window");
         cx.on_window_closed(|cx, _id| {
             if cx.windows().is_empty() {
                 cx.quit();

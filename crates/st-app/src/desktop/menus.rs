@@ -59,7 +59,7 @@ impl RootView {
             menu.item(item("Open Location\u{2026}   Ctrl+L", &m1, |t, w, cx| t.open_location_dialog(w, cx)))
                 .item(item("Add station\u{2026}   Ctrl+N", &m1, |t, w, cx| t.add_station_dialog(w, cx)))
                 .separator()
-                .item(item("Quit   Ctrl+Q", &m1, |_t, _w, cx| cx.quit()))
+                .item(item("Quit   Ctrl+Q", &m1, |t, w, cx| t.quit_app(w, cx)))
         });
         let m2 = me.clone();
         let view = top("m-view", "View").dropdown_menu(move |menu: PopupMenu, window, cx| {
