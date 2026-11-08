@@ -185,6 +185,9 @@ pub struct SongHistoryView {
     /// Clear was pressed once; the next press clears.
     confirm_clear: bool,
     confirm_seq: u64,
+    /// The line whose right-click menu was opened: its tooltip stays away until the pointer leaves the row, so it
+    /// never covers the menu's first items.
+    menu_row: Option<usize>,
 }
 
 impl SongHistoryView {
@@ -208,7 +211,7 @@ impl SongHistoryView {
             }
         })
         .detach();
-        let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), selected: None, scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0 };
+        let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), selected: None, scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
         v.rebuild(cx);
         v
     }
@@ -574,7 +577,13 @@ impl Render for SongHistoryView {
                                     .child(cell(None, title))
                                     .child(cell(None, e.station.clone()))
                                     .child(cell(Some(SOURCE_W), e.source.clone()).text_color(dim))
-                                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                                    .when(this.menu_row != Some(li), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                                    .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                                        if !*hovered && this.menu_row == Some(li) {
+                                            this.menu_row = None;
+                                            cx.notify();
+                                        }
+                                    }))
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                         window.focus(&this.focus, cx);
                                         this.select(Some(li), cx);
@@ -586,6 +595,7 @@ impl Render for SongHistoryView {
                                         MouseButton::Right,
                                         cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
                                             window.focus(&this.focus, cx);
+                                            this.menu_row = Some(li);
                                             this.select(Some(li), cx);
                                         }),
                                     )
