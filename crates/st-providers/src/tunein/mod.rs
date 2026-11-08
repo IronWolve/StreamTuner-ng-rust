@@ -268,3 +268,6 @@ impl Provider for TuneIn {
         Ok(row.clone())
     }
 }
+
+#[cfg(test)]
+mod tests;

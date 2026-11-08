@@ -108,3 +108,6 @@ impl Provider for Jamendo {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod tests;

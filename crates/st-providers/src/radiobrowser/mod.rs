@@ -345,3 +345,6 @@ impl Provider for RadioBrowser {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

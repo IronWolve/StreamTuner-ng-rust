@@ -134,3 +134,6 @@ impl Provider for Live365 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

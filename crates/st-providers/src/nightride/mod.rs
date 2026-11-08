@@ -64,3 +64,6 @@ impl Provider for Nightride {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+mod tests;

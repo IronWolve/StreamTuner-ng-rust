@@ -191,3 +191,6 @@ impl Provider for AudioAddict {
         Err(ProviderError::new("ValueError", "AudioAddict returned no valid premium stream for this station and quality", origin))
     }
 }
+
+#[cfg(test)]
+mod tests;

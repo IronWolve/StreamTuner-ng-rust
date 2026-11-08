@@ -271,3 +271,6 @@ impl Shoutcast {
         Ok(PageResult::List(Self::map(&data)?))
     }
 }
+
+#[cfg(test)]
+mod tests;

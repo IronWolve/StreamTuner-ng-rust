@@ -210,3 +210,6 @@ impl Provider for IHeart {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod tests;

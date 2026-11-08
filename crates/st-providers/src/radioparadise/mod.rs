@@ -121,3 +121,6 @@ impl Provider for RadioParadise {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod tests;

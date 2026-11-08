@@ -186,3 +186,6 @@ impl Provider for SomaFm {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -5,6 +5,7 @@ mod host;
 pub mod messages;
 mod provider;
 mod snapshot;
+pub mod testing;
 mod util;
 
 pub use host::{Call, CallData, Health, Method, PluginHost, PluginState, AUTO_DISABLE_THRESHOLD, DEFAULT_TIMEOUT, LOG_KEEP};

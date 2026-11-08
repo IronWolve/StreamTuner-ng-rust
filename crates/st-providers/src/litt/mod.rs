@@ -131,3 +131,6 @@ impl Provider for Litt {
         Ok(rows)
     }
 }
+
+#[cfg(test)]
+mod tests;
