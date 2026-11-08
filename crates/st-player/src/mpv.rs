@@ -1,0 +1,316 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+//! A thin wrapper of our own over the few libmpv C entry points the player needs, bound at run time
+//! (plan 9.5): the app starts without the library and reports why.
+
+use libloading::Library;
+use std::ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString};
+use std::path::PathBuf;
+
+pub const FORMAT_STRING: c_int = 1;
+pub const FORMAT_NODE: c_int = 6;
+pub const EV_NONE: c_int = 0;
+pub const EV_SHUTDOWN: c_int = 1;
+pub const EV_END_FILE: c_int = 7;
+pub const END_ERROR: c_int = 4;
+
+#[repr(C)]
+pub struct Event {
+    pub id: c_int,
+    pub error: c_int,
+    pub reply_userdata: u64,
+    pub data: *mut c_void,
+}
+
+#[repr(C)]
+pub struct EndFile {
+    pub reason: c_int,
+    pub error: c_int,
+    pub playlist_entry_id: i64,
+    pub playlist_insert_id: i64,
+    pub playlist_insert_num_entries: c_int,
+}
+
+#[repr(C)]
+union NodeU {
+    string: *mut c_char,
+    flag: c_int,
+    int64: i64,
+    double_: c_double,
+    list: *mut NodeList,
+    ba: *mut c_void,
+}
+
+#[repr(C)]
+pub struct Node {
+    u: NodeU,
+    format: c_int,
+}
+
+#[repr(C)]
+struct NodeList {
+    num: c_int,
+    values: *mut Node,
+    keys: *mut *mut c_char,
+}
+
+/// A copied node value (never holds borrowed memory).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    None,
+    Str(String),
+    Flag(bool),
+    Int(i64),
+    Double(f64),
+    Array(Vec<Value>),
+    Map(Vec<(String, Value)>),
+}
+
+impl Value {
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        match self {
+            Value::Map(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+}
+
+type Handle = *mut c_void;
+
+pub struct Mpv {
+    _lib: Library,
+    handle: Handle,
+    create: unsafe extern "C" fn() -> Handle,
+    initialize: unsafe extern "C" fn(Handle) -> c_int,
+    terminate_destroy: unsafe extern "C" fn(Handle),
+    set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
+    set_property_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
+    get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
+    get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
+    command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
+    wait_event: unsafe extern "C" fn(Handle, c_double) -> *mut Event,
+    wakeup: unsafe extern "C" fn(Handle),
+    free: unsafe extern "C" fn(*mut c_void),
+    free_node_contents: unsafe extern "C" fn(*mut Node),
+    error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+}
+
+// The handle is only ever used from the adapter thread that owns it.
+unsafe impl Send for Mpv {}
+
+fn candidates() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    let names: &[&str] = if cfg!(windows) {
+        &["libmpv-2.dll", "mpv-2.dll", "mpv-1.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libmpv.2.dylib", "libmpv.dylib"]
+    } else {
+        &["libmpv.so.2", "libmpv.so"]
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for n in names {
+                v.push(dir.join(n)); // the bundled library next to the executable comes first
+            }
+        }
+    }
+    for n in names {
+        v.push(PathBuf::from(n)); // then the system search
+    }
+    v
+}
+
+impl Mpv {
+    /// Load the library from `explicit` or the usual places, check its API version, create (not initialise) a handle.
+    pub fn load(explicit: Option<PathBuf>) -> Result<Mpv, String> {
+        let list = match explicit {
+            Some(p) => vec![p],
+            None => candidates(),
+        };
+        let mut last = String::from("libmpv not found");
+        for path in list {
+            match unsafe { Library::new(&path) } {
+                Ok(lib) => return unsafe { Self::bind(lib) },
+                Err(e) => last = e.to_string().lines().next().unwrap_or("libmpv not found").to_string(),
+            }
+        }
+        Err(last)
+    }
+
+    unsafe fn bind(lib: Library) -> Result<Mpv, String> {
+        macro_rules! sym {
+            ($name:literal, $t:ty) => {
+                *lib.get::<$t>(concat!($name, "\0").as_bytes()).map_err(|e| format!("libmpv is missing {}: {e}", $name))?
+            };
+        }
+        let api_version: unsafe extern "C" fn() -> c_ulong = sym!("mpv_client_api_version", unsafe extern "C" fn() -> c_ulong);
+        let v = api_version();
+        if v >> 16 != 2 {
+            return Err(format!("unsupported libmpv API version {}.{}", v >> 16, v & 0xffff));
+        }
+        let m = Mpv {
+            create: sym!("mpv_create", unsafe extern "C" fn() -> Handle),
+            initialize: sym!("mpv_initialize", unsafe extern "C" fn(Handle) -> c_int),
+            terminate_destroy: sym!("mpv_terminate_destroy", unsafe extern "C" fn(Handle)),
+            set_option_string: sym!("mpv_set_option_string", unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int),
+            set_property_string: sym!("mpv_set_property_string", unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int),
+            get_property_string: sym!("mpv_get_property_string", unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char),
+            get_property: sym!("mpv_get_property", unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int),
+            command: sym!("mpv_command", unsafe extern "C" fn(Handle, *const *const c_char) -> c_int),
+            wait_event: sym!("mpv_wait_event", unsafe extern "C" fn(Handle, c_double) -> *mut Event),
+            wakeup: sym!("mpv_wakeup", unsafe extern "C" fn(Handle)),
+            free: sym!("mpv_free", unsafe extern "C" fn(*mut c_void)),
+            free_node_contents: sym!("mpv_free_node_contents", unsafe extern "C" fn(*mut Node)),
+            error_string: sym!("mpv_error_string", unsafe extern "C" fn(c_int) -> *const c_char),
+            handle: std::ptr::null_mut(),
+            _lib: lib,
+        };
+        let mut m = m;
+        m.handle = (m.create)();
+        if m.handle.is_null() {
+            return Err("mpv_create failed".into());
+        }
+        Ok(m)
+    }
+
+    pub fn error_string(&self, code: c_int) -> String {
+        unsafe {
+            let p = (self.error_string)(code);
+            if p.is_null() { format!("error {code}") } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
+        }
+    }
+
+    fn check(&self, code: c_int) -> Result<(), String> {
+        if code >= 0 { Ok(()) } else { Err(self.error_string(code)) }
+    }
+
+    /// Before `initialize`: false (not an error) when the build does not know the option.
+    pub fn set_option(&self, name: &str, value: &str) -> Result<bool, String> {
+        let (n, v) = (CString::new(name).map_err(|e| e.to_string())?, CString::new(value).map_err(|e| e.to_string())?);
+        let code = unsafe { (self.set_option_string)(self.handle, n.as_ptr(), v.as_ptr()) };
+        if code == -5 { Ok(false) } else { self.check(code).map(|_| true) }
+    }
+
+    pub fn initialize(&self) -> Result<(), String> {
+        self.check(unsafe { (self.initialize)(self.handle) })
+    }
+
+    pub fn set_property(&self, name: &str, value: &str) -> Result<(), String> {
+        let (n, v) = (CString::new(name).map_err(|e| e.to_string())?, CString::new(value).map_err(|e| e.to_string())?);
+        self.check(unsafe { (self.set_property_string)(self.handle, n.as_ptr(), v.as_ptr()) })
+    }
+
+    /// Release the string with `mpv_free` (never mixed with the node free).
+    pub fn get_string(&self, name: &str) -> Option<String> {
+        let n = CString::new(name).ok()?;
+        unsafe {
+            let p = (self.get_property_string)(self.handle, n.as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+            (self.free)(p as *mut c_void);
+            Some(s)
+        }
+    }
+
+    /// A property as a copied node tree (freed with the node-contents free).
+    pub fn get_node(&self, name: &str) -> Option<Value> {
+        let n = CString::new(name).ok()?;
+        unsafe {
+            let mut node: Node = std::mem::zeroed();
+            if (self.get_property)(self.handle, n.as_ptr(), FORMAT_NODE, &mut node as *mut Node as *mut c_void) < 0 {
+                return None;
+            }
+            let v = Self::copy_node(&node, 0);
+            (self.free_node_contents)(&mut node);
+            Some(v)
+        }
+    }
+
+    unsafe fn copy_node(n: &Node, depth: usize) -> Value {
+        if depth > 8 {
+            return Value::None;
+        }
+        match n.format {
+            1 | 2 => Value::Str(if n.u.string.is_null() { String::new() } else { CStr::from_ptr(n.u.string).to_string_lossy().into_owned() }),
+            3 => Value::Flag(n.u.flag != 0),
+            4 => Value::Int(n.u.int64),
+            5 => Value::Double(n.u.double_),
+            7 | 8 => {
+                let list = n.u.list;
+                if list.is_null() {
+                    return Value::None;
+                }
+                let l = &*list;
+                let items: Vec<Value> = (0..l.num.max(0) as usize).map(|i| Self::copy_node(&*l.values.add(i), depth + 1)).collect();
+                if n.format == 7 {
+                    Value::Array(items)
+                } else {
+                    Value::Map(
+                        items
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, v)| {
+                                let k = CStr::from_ptr(*l.keys.add(i)).to_string_lossy().into_owned();
+                                (k, v)
+                            })
+                            .collect(),
+                    )
+                }
+            }
+            _ => Value::None,
+        }
+    }
+
+    pub fn command(&self, args: &[&str]) -> Result<(), String> {
+        let owned: Vec<CString> = args.iter().map(|a| CString::new(*a).map_err(|e| e.to_string())).collect::<Result<_, _>>()?;
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        self.check(unsafe { (self.command)(self.handle, ptrs.as_ptr()) })
+    }
+
+    /// Wait for one event (the one waiter of this handle). Everything needed is copied before returning.
+    pub fn wait(&self, timeout: f64) -> Ev {
+        unsafe {
+            let e = (self.wait_event)(self.handle, timeout);
+            if e.is_null() {
+                return Ev::None;
+            }
+            let ev = &*e;
+            match ev.id {
+                EV_NONE => Ev::None,
+                EV_SHUTDOWN => Ev::Shutdown,
+                EV_END_FILE if !ev.data.is_null() => {
+                    let end = &*(ev.data as *const EndFile);
+                    if end.reason == END_ERROR {
+                        Ev::EndError { code: end.error, message: self.error_string(end.error), entry: end.playlist_entry_id }
+                    } else {
+                        Ev::EndOther
+                    }
+                }
+                _ => Ev::Other,
+            }
+        }
+    }
+
+    pub fn wakeup(&self) {
+        unsafe { (self.wakeup)(self.handle) }
+    }
+
+    /// Destroy the handle; idempotent (the handle is nulled).
+    pub fn destroy(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { (self.terminate_destroy)(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Ev {
+    None,
+    Shutdown,
+    EndError { code: i32, message: String, entry: i64 },
+    EndOther,
+    Other,
+}
