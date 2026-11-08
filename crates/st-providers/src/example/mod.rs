@@ -79,7 +79,7 @@ impl Provider for Example {
         m.overrides_page = true;
         m.category_pins = vec![ALL.into()];
         m.all_category = Some(ALL.into());
-        m.extra_columns = vec![ExtraColumn { label: "Language".into(), key: "lang".into(), kind: ExtraKind::Text }];
+        m.extra_columns = vec![ExtraColumn { label: "Language".into(), key: "lang".into(), kind: ExtraKind::Text, shown: true }];
         m.options_spec = vec![OptionSpec::Choice {
             key: "example_scheme".into(),
             label: "Stream scheme".into(),

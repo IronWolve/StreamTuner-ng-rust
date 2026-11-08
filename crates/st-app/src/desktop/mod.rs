@@ -16,13 +16,14 @@ use st_core::identity;
 use st_core::{Row, Status};
 use st_store::paths::DataDir;
 use st_theme::Theme;
-use st_ui::table::{StationTable, TableEvent};
+use st_ui::table::{FieldFilter, StationTable, TableEvent};
 use st_ui::{apply_theme, color, tokens};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod dialogs;
+mod fields;
 mod files;
 mod icons_ui;
 mod integration;
@@ -66,6 +67,8 @@ pub struct RootView {
     pub(crate) categories_w: f32,
     pub(crate) search_scope: Scope,
     pub(crate) filter_seq: u64,
+    /// The Fields box's filters by feed (column key, filter); they last for the session.
+    pub(crate) field_filters: std::collections::HashMap<String, Vec<(String, FieldFilter)>>,
     pub(crate) font_px: f32,
     pub(crate) vu: st_ui::viz::VuState,
     pub(crate) hist: st_ui::viz::LevelHistory,
@@ -237,7 +240,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -280,6 +283,8 @@ impl RootView {
         if self.app.controller.view.current_service != self.extra_cid {
             self.extra_cid = self.app.controller.view.current_service.clone();
             self.apply_hidden_extra(cx);
+            self.apply_feed_columns(cx);
+            self.apply_field_filters(cx);
             self.icons.set_current_service(self.extra_cid.as_deref().unwrap_or(""));
         }
         if self.ticks % 25 == 1 {
@@ -531,6 +536,7 @@ impl RootView {
                 (None, None) => div().w(px(18.0)).h(px(18.0)).flex_none().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(t.dim)).into_any_element(),
             })
             .child(div().overflow_hidden().whitespace_nowrap().child(s.title.clone()))
+            .when(self.has_field_filters(&s.id), |d| d.child(div().ml_auto().flex_none().text_size(px(11.0)).text_color(if selected { t.on_text } else { t.lit }).child("filtered")))
             .on_click(cx.listener(move |this, _e, _w, cx| {
                 this.app.controller.select_service(&id);
                 cx.notify();

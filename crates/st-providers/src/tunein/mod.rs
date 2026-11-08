@@ -211,7 +211,7 @@ impl Provider for TuneIn {
         m.category_pins = ["Local Radio", ALL_MUSIC, "Talk", "Sports"].iter().map(|s| s.to_string()).collect();
         m.all_category = Some(ALL_MUSIC.into());
         m.overrides_page = true;
-        m.extra_columns = vec![ExtraColumn { label: "Reliability".into(), key: "reliability".into(), kind: ExtraKind::Int }];
+        m.extra_columns = vec![ExtraColumn { label: "Reliability".into(), key: "reliability".into(), kind: ExtraKind::Int, shown: false }];
         m
     }
 

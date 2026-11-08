@@ -199,12 +199,12 @@ impl Provider for IHeart {
         m.category_pins = vec![ALL.into()];
         m.all_category = Some(ALL.into());
         m.extra_columns = vec![
-            ExtraColumn { label: "City".into(), key: "city".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "State".into(), key: "state".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "Frequency".into(), key: "freq".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "Band".into(), key: "band".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "Audience".into(), key: "audience".into(), kind: ExtraKind::Int },
-            ExtraColumn { label: "Tagline".into(), key: "tagline".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "City".into(), key: "city".into(), kind: ExtraKind::Text, shown: false },
+            ExtraColumn { label: "State".into(), key: "state".into(), kind: ExtraKind::Text, shown: true },
+            ExtraColumn { label: "Frequency".into(), key: "freq".into(), kind: ExtraKind::Text, shown: false },
+            ExtraColumn { label: "Band".into(), key: "band".into(), kind: ExtraKind::Text, shown: false },
+            ExtraColumn { label: "Audience".into(), key: "audience".into(), kind: ExtraKind::Int, shown: true },
+            ExtraColumn { label: "Tagline".into(), key: "tagline".into(), kind: ExtraKind::Text, shown: false },
         ];
         m
     }

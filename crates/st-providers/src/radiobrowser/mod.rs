@@ -258,13 +258,13 @@ impl Provider for RadioBrowser {
         m.page_batch_size = Some(1000);
         m.overrides_page = true;
         m.extra_columns = vec![
-            ExtraColumn { label: "Language".into(), key: "language".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "State".into(), key: "state".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "Region code".into(), key: "iso_3166_2".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "Country code".into(), key: "countrycode".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "Online".into(), key: "online".into(), kind: ExtraKind::Text },
-            ExtraColumn { label: "Trend".into(), key: "trend".into(), kind: ExtraKind::Int },
-            ExtraColumn { label: "Last checked".into(), key: "lastcheck".into(), kind: ExtraKind::Date },
+            ExtraColumn { label: "Language".into(), key: "language".into(), kind: ExtraKind::Text, shown: true },
+            ExtraColumn { label: "State".into(), key: "state".into(), kind: ExtraKind::Text, shown: true },
+            ExtraColumn { label: "Region code".into(), key: "iso_3166_2".into(), kind: ExtraKind::Text, shown: false },
+            ExtraColumn { label: "Country code".into(), key: "countrycode".into(), kind: ExtraKind::Text, shown: false },
+            ExtraColumn { label: "Online".into(), key: "online".into(), kind: ExtraKind::Text, shown: false },
+            ExtraColumn { label: "Trend".into(), key: "trend".into(), kind: ExtraKind::Int, shown: false },
+            ExtraColumn { label: "Last checked".into(), key: "lastcheck".into(), kind: ExtraKind::Date, shown: false },
         ];
         let _ = SortSpec { column: String::new(), descending: false };
         m

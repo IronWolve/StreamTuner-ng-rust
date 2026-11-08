@@ -34,7 +34,7 @@ pub struct OptionsView {
 }
 
 /// The tallest a dropdown list may be: most of the window, so long lists (themes, fonts) show many entries at once.
-fn list_max(window: &Window) -> f32 {
+pub(super) fn list_max(window: &Window) -> f32 {
     let h: f32 = window.viewport_size().height.into();
     (h - 140.0).clamp(380.0, 900.0)
 }

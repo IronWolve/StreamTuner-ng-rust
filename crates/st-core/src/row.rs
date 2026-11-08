@@ -30,6 +30,8 @@ pub struct ExtraColumn {
     pub label: String,
     pub key: String,
     pub kind: ExtraKind,
+    /// Shown as a column until the user chooses otherwise; false: offered by the Fields box and the Columns menu only.
+    pub shown: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,7 +224,7 @@ pub fn valid_columns(decl: &[ExtraColumn], problems: &mut Vec<String>) -> Vec<Ex
         } else if out.iter().any(|d| d.key == item.key) {
             problems.push(format!("column key '{}' is declared twice", item.key));
         } else {
-            out.push(ExtraColumn { label, key: item.key.clone(), kind: item.kind });
+            out.push(ExtraColumn { label, key: item.key.clone(), kind: item.kind, shown: item.shown });
         }
     }
     out

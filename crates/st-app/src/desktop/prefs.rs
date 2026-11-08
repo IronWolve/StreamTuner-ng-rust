@@ -61,6 +61,18 @@ impl RootView {
         v.get(cid).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     }
 
+    /// The columns the user chose for one feed (`feed_columns[cid]`, column keys), if they chose any.
+    fn feed_columns_for(&self, cid: &str) -> Option<Vec<String>> {
+        let v = self.app.controller.deps().settings.get("feed_columns", &json!({}));
+        v.get(cid).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+    }
+
+    /// Give the table the column choice of the feed on screen (also when switching feeds).
+    pub(crate) fn apply_feed_columns(&mut self, cx: &mut Context<Self>) {
+        let chosen = self.app.controller.view.current_service.clone().and_then(|c| self.feed_columns_for(&c));
+        self.table.update(cx, |t, cx| t.set_feed_columns(chosen, cx));
+    }
+
     /// Visible built-ins, widths and the current service's hidden extras from the settings.
     pub(crate) fn apply_columns_from_settings(&mut self, cx: &mut Context<Self>) {
         let s = self.app.controller.deps().settings.clone();
@@ -74,6 +86,7 @@ impl RootView {
             t.set_widths(&widths, cx);
             t.set_hidden_extra(hidden, cx);
         });
+        self.apply_feed_columns(cx);
     }
 
     pub(crate) fn apply_hidden_extra(&mut self, cx: &mut Context<Self>) {
@@ -81,37 +94,26 @@ impl RootView {
         self.table.update(cx, |t, cx| t.set_hidden_extra(hidden, cx));
     }
 
+    /// Show or hide a column for the feed on screen. The choice belongs to that feed: it starts from the columns the table
+    /// shows now and is saved as `feed_columns[cid]`.
     pub(crate) fn toggle_column(&mut self, key: &str, cx: &mut Context<Self>) {
         if key == "title" {
             return;
         }
-        if let Some(extra) = key.strip_prefix("x:") {
-            let Some(cid) = self.app.controller.view.current_service.clone() else { return };
-            let mut hidden = self.hidden_extra_for(&cid);
-            if let Some(i) = hidden.iter().position(|h| h == extra) {
-                hidden.remove(i);
-            } else {
-                hidden.push(extra.to_string());
-            }
-            let mut map = self.app.controller.deps().settings.get("hidden_extra_columns", &json!({})).as_object().cloned().unwrap_or_default();
-            map.insert(cid, json!(hidden));
-            self.put("hidden_extra_columns", Value::Object(map));
-            self.table.update(cx, |t, cx| t.set_hidden_extra(hidden, cx));
+        let Some(cid) = self.app.controller.view.current_service.clone() else { return };
+        let mut keys: Vec<String> = self.table.read(cx).column_choices().into_iter().filter(|(_, _, shown)| *shown).map(|(k, _, _)| k).collect();
+        if let Some(i) = keys.iter().position(|k| k == key) {
+            keys.remove(i);
         } else {
-            let choices = self.table.read(cx).column_choices();
-            let mut names: Vec<String> = choices.iter().filter(|(k, _, shown)| !k.starts_with("x:") && *shown).map(|(k, _, _)| k.clone()).collect();
-            if let Some(i) = names.iter().position(|n| n == key) {
-                names.remove(i);
-            } else {
-                names.push(key.to_string());
-            }
-            if !names.iter().any(|n| n == "title") {
-                names.push("title".into());
-            }
-            names.sort_by_key(|n| BUILTIN_KEYS.iter().position(|b| b == n).unwrap_or(99));
-            self.put("visible_columns", json!(names));
-            self.table.update(cx, |t, cx| t.set_visible_columns(names, cx));
+            keys.push(key.to_string());
         }
+        if !keys.iter().any(|k| k == "title") {
+            keys.push("title".into());
+        }
+        let mut map = self.app.controller.deps().settings.get("feed_columns", &json!({})).as_object().cloned().unwrap_or_default();
+        map.insert(cid, json!(keys));
+        self.put("feed_columns", Value::Object(map));
+        self.table.update(cx, |t, cx| t.set_feed_columns(Some(keys), cx));
         cx.notify();
     }
 
@@ -123,6 +125,9 @@ impl RootView {
             let mut map = s.get("hidden_extra_columns", &json!({})).as_object().cloned().unwrap_or_default();
             map.remove(&cid);
             self.put("hidden_extra_columns", Value::Object(map));
+            let mut chosen = s.get("feed_columns", &json!({})).as_object().cloned().unwrap_or_default();
+            chosen.remove(&cid);
+            self.put("feed_columns", Value::Object(chosen));
         }
         self.table.update(cx, |t, cx| t.reset_columns(cx));
         self.app.controller.set_status("Columns reset", false, Some(3));

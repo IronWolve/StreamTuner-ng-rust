@@ -102,7 +102,7 @@ impl Provider for SomaFm {
         m.priority = Priority::Standard;
         m.category_pins = vec!["All".into()];
         m.all_category = Some("All".into());
-        m.extra_columns = vec![ExtraColumn { label: "DJ".into(), key: "dj".into(), kind: ExtraKind::Text }];
+        m.extra_columns = vec![ExtraColumn { label: "DJ".into(), key: "dj".into(), kind: ExtraKind::Text, shown: false }];
         m
     }
 

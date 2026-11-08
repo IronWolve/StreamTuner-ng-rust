@@ -214,6 +214,8 @@ pub struct StationTable {
     is_fav: FavFn,
     visible_cols: Vec<String>,
     hidden_extra: Vec<String>,
+    /// This feed's own choice of columns (column keys); `None`: the automatic set from the settings and the feed's defaults.
+    feed_cols: Option<Vec<String>>,
     /// A header-edge drag: (column key, mouse x at the start, width at the start).
     resizing: Option<(String, f32, f32)>,
     /// A header drag that may reorder a column: (key, mouse x at the start, past the 6 px threshold).
@@ -252,6 +254,7 @@ impl StationTable {
             is_fav,
             visible_cols: Vec::new(),
             hidden_extra: Vec::new(),
+            feed_cols: None,
             resizing: None,
             reorder: None,
             suppress_click: false,
@@ -276,6 +279,12 @@ impl StationTable {
     /// Extra columns the user hid for this service (`hidden_extra_columns[cid]`, bare keys).
     pub fn set_hidden_extra(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
         self.hidden_extra = keys;
+        cx.notify();
+    }
+
+    /// The columns the user chose for the feed on screen (`feed_columns[cid]`), or `None` for the automatic set.
+    pub fn set_feed_columns(&mut self, cols: Option<Vec<String>>, cx: &mut Context<Self>) {
+        self.feed_cols = cols;
         cx.notify();
     }
 
@@ -369,6 +378,7 @@ impl StationTable {
         }
         self.visible_cols.clear();
         self.hidden_extra.clear();
+        self.feed_cols = None;
         cx.notify();
     }
 
@@ -574,12 +584,15 @@ impl StationTable {
                 Col::Title => true,
             })
         };
+        if let Some(list) = &self.feed_cols {
+            return self.columns.iter().filter(|c| c.col == Col::Title || list.contains(&col_key(&c.col))).cloned().collect();
+        }
         let names = ["title", "genre", "bitrate", "format", "listeners", "votes", "country", "description", "playing", "url"];
         self.columns
             .iter()
             .filter(|c| match &c.col {
                 Col::Title => true,
-                Col::Extra(k) => populated(&c.col) && !self.hidden_extra.contains(k),
+                Col::Extra(k) => populated(&c.col) && !self.hidden_extra.contains(k) && self.extra.iter().find(|e| &e.key == k).is_none_or(|e| e.shown),
                 col => {
                     let idx = [Col::Title, Col::Genre, Col::Bitrate, Col::Format, Col::Listeners, Col::Votes, Col::Country, Col::Description, Col::Playing, Col::Url].iter().position(|x| x == col).unwrap_or(0);
                     if self.visible_cols.is_empty() { *col != Col::Url && populated(col) } else { self.visible_cols.iter().any(|n| n == names[idx]) }

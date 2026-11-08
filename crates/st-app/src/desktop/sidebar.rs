@@ -88,7 +88,7 @@ pub(crate) fn service_menu(mut menu: PopupMenu, me: &Me, cid: &str, window: &mut
         }
     }
     let (cid_s, home) = (cid.to_string(), meta.homepage.clone());
-    menu = menu.separator().item(entry("Options\u{2026}", me, |t, w, cx| t.options_dialog(w, cx)));
+    menu = menu.separator().item(entry("Fields\u{2026}", me, |t, w, cx| t.fields_dialog(w, cx))).item(entry("Options\u{2026}", me, |t, w, cx| t.options_dialog(w, cx)));
     if !home.is_empty() {
         menu = menu.item(entry("Refresh Icon", me, move |t, _w, cx| {
             t.icons.refresh_service(&cid_s, &home);
