@@ -841,9 +841,40 @@ pub fn run(data: DataDir) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// `--selftest`: headless checks without a window.
-pub fn selftest(_args: &[String], _data: DataDir) -> ExitCode {
-    crate::selftest::run(_args, &_data.root)
+/// `--selftest`: headless checks; `--gui-smoke` adds one that opens the window on a fake player and closes it again.
+pub fn selftest(args: &[String], data: DataDir) -> ExitCode {
+    crate::selftest::run(args, &data.root, Some(&gui_smoke))
+}
+
+/// The window check: build the application on a scratch data folder with a silent player, open the real window,
+/// let it draw and tick for a moment and verify the sidebar filled in, then quit.
+fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
+    let result: Arc<Mutex<Result<(), String>>> = Arc::new(Mutex::new(Err("the window never opened".into())));
+    let app = bootstrap::open(&scratch.join("ui"), None, Some(Arc::new(st_player::FakePlayer::new())));
+    let holder: Arc<Mutex<Option<App>>> = Arc::new(Mutex::new(Some(app)));
+    let out = result.clone();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+        gpui_kit::init(cx);
+        let Some(app) = holder.lock().unwrap().take() else { return };
+        let themes = st_theme::builtin_themes();
+        apply_theme(&st_theme::find(&themes, "dark"), false, None, 14.0, cx);
+        let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| cx.new(|cx| RootView::new(app, themes, "dark".into(), window, cx)));
+        let Ok((_handle, view)) = opened else {
+            *out.lock().unwrap() = Err("the window could not be created".into());
+            cx.quit();
+            return;
+        };
+        let out2 = out.clone();
+        cx.spawn(async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let n = cx.update(|cx| view.read(cx).app.controller.view.services.len());
+            *out2.lock().unwrap() = if n >= 2 { Ok(()) } else { Err(format!("the sidebar has {n} entries")) };
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    let r = result.lock().unwrap().clone();
+    r
 }
 
 #[allow(dead_code)]
