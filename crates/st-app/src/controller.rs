@@ -1449,10 +1449,16 @@ impl Controller {
 
     /// Save the song history in the background.
     fn save_songs(&self) {
-        let (root, list) = (self.d.files.root().to_path_buf(), self.song_history.clone());
-        let _ = self.cache.submit(1, move || {
-            let _ = crate::songlog::save(&root, &list);
-        });
+        let (root, list, rev) = (self.d.files.root().to_path_buf(), self.song_history.clone(), self.song_rev);
+        // saved on every change; if the background queue is full it is written right here instead of being skipped
+        let (r2, l2) = (root.clone(), list.clone());
+        if self.cache.submit(1, move || {
+            let _ = crate::songlog::save(&r2, &l2, rev);
+        })
+        .is_err()
+        {
+            let _ = crate::songlog::save(&root, &list, rev);
+        }
     }
 
     /// Forget every song.
@@ -2064,7 +2070,6 @@ impl Controller {
             // a new entry is dropped only when both the song and the station equal the newest entry
             if !self.song_history.first().is_some_and(|f| f.song == entry.song && f.station == entry.station) {
                 self.song_history.insert(0, entry);
-                self.song_history.truncate(crate::songlog::MAX);
                 self.song_rev += 1;
                 self.save_songs();
             }
@@ -2166,6 +2171,10 @@ impl Controller {
         self.cancel_load();
         self.d.player.stop();
         self.d.player.shutdown();
+        if self.song_rev > 0 {
+            // the last song heard must not depend on a background job finishing before the process ends
+            let _ = crate::songlog::save(self.d.files.root(), &self.song_history, self.song_rev);
+        }
         self.d.files.retry_failed();
         self.d.files.flush(Duration::from_secs(5));
         self.d.files.shutdown();

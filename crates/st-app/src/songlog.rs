@@ -1,13 +1,14 @@
 //! The record of songs heard: each entry keeps when it was heard, the song as the station announced it, the station and
 //! the feed it came from, and what is needed to play that station again. It is saved in the data folder
-//! (`song_history.json`) so it survives a restart; the newest entry comes first and the list is capped.
+//! (`song_history.json`, beside the settings, so it travels with a portable app) and survives a restart. The newest
+//! entry comes first and nothing is dropped: the list is kept until the user clears it.
 
 use serde_json::{json, Value};
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 pub const FILE: &str = "song_history.json";
-/// The most entries kept.
-pub const MAX: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SongEntry {
@@ -58,18 +59,31 @@ pub fn load(root: &Path) -> Vec<SongEntry> {
             }
             Some(SongEntry { song, station: text(o, "station"), source: text(o, "source"), cid: text(o, "cid"), url: text(o, "url"), listformat: text(o, "lf"), at: o.get("at").and_then(Value::as_i64).unwrap_or(0) })
         })
-        .take(MAX)
         .collect()
 }
 
-/// Save the history: written beside the file and moved into place, so a crash never leaves half a file.
-pub fn save(root: &Path, entries: &[SongEntry]) -> std::io::Result<()> {
-    let items: Vec<Value> = entries.iter().take(MAX).map(|e| json!({ "song": e.song, "station": e.station, "source": e.source, "cid": e.cid, "url": e.url, "lf": e.listformat, "at": e.at })).collect();
+/// The newest version written so far for each data folder: a save of an older version (a background job that ran
+/// late) never replaces a newer one (the save on quit).
+fn written() -> &'static Mutex<HashMap<PathBuf, u64>> {
+    static LAST: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// Save the history as version `rev`: written beside the file and moved into place, so a crash never leaves half a
+/// file. A version older than one already saved is skipped.
+pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()> {
+    let mut last = written().lock().unwrap_or_else(|e| e.into_inner());
+    if last.get(root).is_some_and(|w| *w > rev) {
+        return Ok(());
+    }
+    let items: Vec<Value> = entries.iter().map(|e| json!({ "song": e.song, "station": e.station, "source": e.source, "cid": e.cid, "url": e.url, "lf": e.listformat, "at": e.at })).collect();
     let body = serde_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".into());
     let target = root.join(FILE);
     let tmp = root.join(format!("{FILE}.tmp"));
     std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &target)
+    std::fs::rename(&tmp, &target)?;
+    last.insert(root.to_path_buf(), rev);
+    Ok(())
 }
 
 #[cfg(test)]
