@@ -95,6 +95,109 @@ pub fn col_key(c: &Col) -> String {
     }
 }
 
+/// What a field holds; it decides the filter control the Fields box offers for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKind {
+    Text,
+    Number,
+    Date,
+}
+
+/// One field's filter. A row is shown only when it passes every filter of its feed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldFilter {
+    /// The text contains the words typed (any case), or equals them when picked from the list of values.
+    Text { text: String, exact: bool },
+    /// A number between the bounds; either bound may be open.
+    Range { min: Option<f64>, max: Option<f64> },
+    /// A date (ISO text) on or after the day typed.
+    Since(String),
+}
+
+impl FieldFilter {
+    /// A filter that lets everything through is the same as no filter.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            FieldFilter::Text { text, .. } => text.trim().is_empty(),
+            FieldFilter::Range { min, max } => min.is_none() && max.is_none(),
+            FieldFilter::Since(day) => day.trim().is_empty(),
+        }
+    }
+}
+
+/// The column behind a settings name (`genre`, `x:state`, ...).
+pub fn col_from_key(key: &str) -> Option<Col> {
+    let c = match key {
+        "title" => Col::Title,
+        "genre" => Col::Genre,
+        "bitrate" => Col::Bitrate,
+        "format" => Col::Format,
+        "listeners" => Col::Listeners,
+        "votes" => Col::Votes,
+        "country" => Col::Country,
+        "description" => Col::Description,
+        "playing" => Col::Playing,
+        "url" => Col::Url,
+        other => Col::Extra(other.strip_prefix("x:")?.to_string()),
+    };
+    Some(c)
+}
+
+/// A built-in column's kind of value.
+pub fn builtin_kind(c: &Col) -> FieldKind {
+    match c {
+        Col::Bitrate | Col::Listeners | Col::Votes => FieldKind::Number,
+        _ => FieldKind::Text,
+    }
+}
+
+/// An extra column's kind of value.
+pub fn extra_kind(k: st_core::ExtraKind) -> FieldKind {
+    match k {
+        st_core::ExtraKind::Int | st_core::ExtraKind::Float => FieldKind::Number,
+        st_core::ExtraKind::Date => FieldKind::Date,
+        st_core::ExtraKind::Text => FieldKind::Text,
+    }
+}
+
+/// The number in a field, when the row has one. The built-in counts are always numbers (0 shows as blank).
+fn num_opt(r: &Row, c: &Col) -> Option<f64> {
+    match c {
+        Col::Bitrate => Some(r.bitrate as f64),
+        Col::Listeners => Some(r.listeners as f64),
+        Col::Votes => Some(r.votes as f64),
+        Col::Extra(k) => match r.extra.iter().find(|(x, _)| x == k).map(|(_, v)| v) {
+            Some(ExtraValue::Int(i)) => Some(*i as f64),
+            Some(ExtraValue::Float(f)) => Some(*f),
+            Some(ExtraValue::Text(t)) => t.trim().parse().ok(),
+            None => None,
+        },
+        _ => None,
+    }
+}
+
+/// Does this row pass the filter of this field?
+pub fn passes(r: &Row, col: &Col, f: &FieldFilter) -> bool {
+    if f.is_empty() {
+        return true;
+    }
+    match f {
+        FieldFilter::Text { text, exact } => {
+            let v = StationTable::key_text(r, col);
+            let t = text.trim().to_lowercase();
+            if *exact { v == t } else { v.contains(&t) }
+        }
+        FieldFilter::Range { min, max } => match num_opt(r, col) {
+            Some(n) => min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m),
+            None => false,
+        },
+        FieldFilter::Since(day) => {
+            let v = StationTable::key_text(r, col);
+            !v.is_empty() && v.as_str() >= day.trim().to_lowercase().as_str()
+        }
+    }
+}
+
 pub struct StationTable {
     rows: Arc<Vec<Row>>,
     haystack: Vec<String>,
@@ -103,6 +206,8 @@ pub struct StationTable {
     extra: Vec<ExtraColumn>,
     sort: Option<(Col, bool)>,
     filter: String,
+    /// The Fields box's filters for the feed on screen.
+    field_filters: Vec<(Col, FieldFilter)>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
@@ -140,6 +245,7 @@ impl StationTable {
             extra: Vec::new(),
             sort: None,
             filter: String::new(),
+            field_filters: Vec::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
             focus: cx.focus_handle(),
@@ -317,6 +423,31 @@ impl StationTable {
         self.rebuild(cx);
     }
 
+    /// Replace the Fields box's filters (empty ones are dropped).
+    pub fn set_field_filters(&mut self, filters: Vec<(Col, FieldFilter)>, cx: &mut Context<Self>) {
+        self.field_filters = filters.into_iter().filter(|(_, f)| !f.is_empty()).collect();
+        self.rebuild(cx);
+    }
+
+    pub fn field_filters(&self) -> &[(Col, FieldFilter)] {
+        &self.field_filters
+    }
+
+    /// The most common values of a text field among the loaded stations, with their counts (for the pick list).
+    pub fn value_counts(&self, col: &Col, limit: usize) -> Vec<(String, usize)> {
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for r in self.rows.iter() {
+            let v = Self::raw_text(r, col);
+            if !v.is_empty() {
+                *counts.entry(v).or_insert(0) += 1;
+            }
+        }
+        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        out.truncate(limit);
+        out
+    }
+
     pub fn set_sort(&mut self, sort: Option<(Col, bool)>, cx: &mut Context<Self>) {
         self.sort = sort;
         self.rebuild(cx);
@@ -356,22 +487,28 @@ impl StationTable {
         }
     }
 
-    fn key_text(r: &Row, c: &Col) -> String {
+    fn raw_text(r: &Row, c: &Col) -> String {
         match c {
-            Col::Title => r.title.to_lowercase(),
-            Col::Genre => r.genre.to_lowercase(),
-            Col::Format => r.format.to_lowercase(),
-            Col::Country => r.country.to_lowercase(),
-            Col::Description => r.description.to_lowercase(),
-            Col::Playing => r.playing.to_lowercase(),
-            Col::Url => r.url.to_lowercase(),
-            Col::Extra(k) => extra_text(r, k, false).to_lowercase(),
+            Col::Title => r.title.clone(),
+            Col::Genre => r.genre.clone(),
+            Col::Format => r.format.clone(),
+            Col::Country => r.country.clone(),
+            Col::Description => r.description.clone(),
+            Col::Playing => r.playing.clone(),
+            Col::Url => r.url.clone(),
+            Col::Extra(k) => extra_text(r, k, false),
             _ => String::new(),
         }
     }
 
+    fn key_text(r: &Row, c: &Col) -> String {
+        Self::raw_text(r, c).to_lowercase()
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let mut order: Vec<u32> = (0..self.rows.len() as u32).filter(|i| self.filter.is_empty() || self.haystack[*i as usize].contains(&self.filter)).collect();
+        let mut order: Vec<u32> = (0..self.rows.len() as u32)
+            .filter(|i| (self.filter.is_empty() || self.haystack[*i as usize].contains(&self.filter)) && self.field_filters.iter().all(|(c, f)| passes(&self.rows[*i as usize], c, f)))
+            .collect();
         if let Some((col, desc)) = &self.sort {
             let numeric = self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric);
             if numeric {
@@ -715,3 +852,6 @@ impl Render for StationTable {
 
 #[allow(dead_code)]
 fn _unused(_: &FocusHandle) {}
+
+#[cfg(test)]
+include!("table.tests.rs");
