@@ -35,6 +35,7 @@ mod panes;
 mod prefs;
 mod shutdown;
 mod sidebar;
+mod songs_ui;
 mod traymenu;
 mod viz_ui;
 mod wallpaper;
