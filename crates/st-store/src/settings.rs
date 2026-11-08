@@ -125,6 +125,11 @@ impl Settings {
         self.files.save("settings", self.snapshot_value(), Layout::Pretty, MAX_STORE_BYTES)
     }
 
+    /// Every stored secret value, for redaction.
+    pub fn secret_values(&self) -> Vec<String> {
+        self.secrets.redaction_values()
+    }
+
     /// The settings dict without secret-named keys, for a backup.
     pub fn export(&self) -> Map<String, Value> {
         self.map.lock().unwrap().iter().filter(|(k, _)| !is_secret_key(k) && !self.secrets.is_secret(k)).map(|(k, v)| (k.clone(), v.clone())).collect()

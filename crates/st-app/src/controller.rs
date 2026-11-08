@@ -5,6 +5,9 @@
 use crate::list_providers::{BookmarksProvider, LocalProvider, FAVORITES, LOCAL};
 use crate::memcache::{MemCache, Stamp};
 use crate::pool::Pool;
+
+mod transfer;
+pub use transfer::ListKind;
 use serde_json::Value;
 use st_core::compat::thousands;
 use st_core::security::{redact_text, redact_url, valid_url};
@@ -101,6 +104,7 @@ enum Event {
     RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64)> },
     Page { token: Token, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool },
     Resolved { play_gen: u64, row: Row, result: st_core::CallResult<CallData> },
+    Transfer(transfer::TransferDone),
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
     BgDone { cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String },
 }
@@ -168,6 +172,11 @@ pub struct Controller {
     epochs: HashMap<String, u64>,
     cache_gen: u64,
     bg_secs: u64,
+    /// The Options "Cache & Data" message line and the busy flag of an export or import.
+    pub data_msg: String,
+    pub data_busy: bool,
+    /// Bumped when a backup import changed settings or lists, so the window re-reads what it shows.
+    pub data_rev: u64,
     pub view: View,
 }
 
@@ -279,6 +288,9 @@ impl Controller {
             epochs: HashMap::new(),
             cache_gen: 0,
             bg_secs: 0,
+            data_msg: String::new(),
+            data_busy: false,
+            data_rev: 0,
             view,
         };
         c.refresh_services();
@@ -356,7 +368,7 @@ impl Controller {
     }
 
     fn redact(&self, text: &str) -> String {
-        redact_text(text, &[])
+        redact_text(text, &self.d.settings.secret_values())
     }
 
     /// Rebuild the sidebar: Favorites, Local, then the enabled providers by lower-cased title.
@@ -1047,6 +1059,21 @@ impl Controller {
         }
     }
 
+    /// Options: Clear icon cache. Every regular file directly inside `icons/` goes except `.nobackup`.
+    pub fn clear_icon_cache(&mut self) -> usize {
+        let dir = self.d.files.root().join("icons");
+        let mut count = 0;
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.filter_map(Result::ok) {
+                let is_file = e.file_type().is_ok_and(|t| t.is_file());
+                if is_file && e.file_name() != ".nobackup" && std::fs::remove_file(e.path()).is_ok() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     /// Options: Clear station cache. Memory and disk snapshots go, running background refreshes are discarded.
     pub fn clear_station_cache(&mut self) -> usize {
         self.cache_gen += 1;
@@ -1175,6 +1202,7 @@ impl Controller {
                 }
             }
             Event::Page { token, cid, rows, status, message, errors, complete, last, retrying } => self.on_page(token, cid, rows, status, message, errors, complete, last, retrying),
+            Event::Transfer(done) => self.on_transfer(done),
             Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
             Event::BgDone { cid, cat, epoch, cgen, cats, rows, complete, error } => self.on_bg_done(cid, cat, epoch, cgen, cats, rows, complete, error),
             Event::Resolved { play_gen, row, result } => {
