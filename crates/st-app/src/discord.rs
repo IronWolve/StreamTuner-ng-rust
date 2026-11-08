@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 /// The public application id (not a credential).
 pub const APP_ID: &str = "1511972697310105722";
 pub const MIN_INTERVAL: Duration = Duration::from_secs(30);
+#[cfg_attr(not(unix), allow(dead_code))]
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A connected IPC channel.
