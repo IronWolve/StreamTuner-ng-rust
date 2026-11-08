@@ -3,6 +3,7 @@
 
 pub mod bootstrap;
 pub mod controller;
+pub mod discord;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod icons;

@@ -2,6 +2,7 @@
 //! Only the UI thread mutates it; workers post `Event`s on one channel that `pump` drains. Every message carries the
 //! token of its own operation, so a stale completion can never replace a newer view.
 
+use crate::discord::{self, Action as DiscordAction, DiscordPresence, Throttle};
 use crate::list_providers::{BookmarksProvider, LocalProvider, FAVORITES, LOCAL};
 use crate::memcache::{MemCache, Stamp};
 use crate::pool::Pool;
@@ -180,6 +181,12 @@ pub struct Controller {
     /// A batch Add station is running (the Add action is disabled meanwhile).
     pub batch_pending: bool,
     notice_hold: Option<(String, Instant)>,
+    discord: Option<DiscordPresence>,
+    discord_throttle: Throttle,
+    discord_connector: Option<Arc<dyn Fn() -> discord::Connector + Send + Sync>>,
+    /// Desktop pop-ups waiting for the window: (title, message).
+    pub notifications: Vec<(String, String)>,
+    last_notified: String,
     pub view: View,
 }
 
@@ -296,6 +303,11 @@ impl Controller {
             data_rev: 0,
             batch_pending: false,
             notice_hold: None,
+            discord: None,
+            discord_throttle: Throttle::new(),
+            discord_connector: None,
+            notifications: Vec::new(),
+            last_notified: String::new(),
             view,
         };
         c.refresh_services();
@@ -1350,6 +1362,79 @@ impl Controller {
         }
     }
 
+    // ------------------------------------------------------------------ presence and notifications
+
+    /// Tests supply their own connection to a fake Discord.
+    pub fn set_discord_connector(&mut self, f: Arc<dyn Fn() -> discord::Connector + Send + Sync>) {
+        self.discord_connector = Some(f);
+    }
+
+    /// Follow the `discord_rpc` setting: build the presence when it is on, close it when it is off.
+    fn sync_discord(&mut self, announce: bool) {
+        let on = self.d.settings.get_bool("discord_rpc", false);
+        match (on, self.discord.is_some()) {
+            (true, false) => {
+                let conn = match &self.discord_connector {
+                    Some(f) => f(),
+                    None => discord::system_connector(),
+                };
+                self.discord = Some(DiscordPresence::new(discord::APP_ID, conn));
+                // turning it on while something plays shows it at once
+                if let Some(p) = self.view.playing.clone().filter(|_| announce) {
+                    let details = if p.row.playing.is_empty() { p.row.title.clone() } else { p.row.playing.clone() };
+                    self.discord_queue(DiscordAction::Update { details, state: p.row.title.clone(), reset: true });
+                }
+            }
+            (false, true) => {
+                if let Some(d) = self.discord.take() {
+                    d.close();
+                }
+                self.discord_throttle.drop_pending();
+            }
+            _ => {}
+        }
+    }
+
+    fn discord_queue(&mut self, action: DiscordAction) {
+        if self.discord.is_none() {
+            self.discord_throttle.drop_pending();
+            return;
+        }
+        if let Some(a) = self.discord_throttle.queue(action, Instant::now()) {
+            self.discord_write(a);
+        }
+    }
+
+    fn discord_write(&self, a: DiscordAction) {
+        if let Some(d) = &self.discord {
+            match a {
+                DiscordAction::Update { details, state, reset } => d.update(&details, &state, reset),
+                DiscordAction::Clear => d.clear(),
+            }
+        }
+    }
+
+    fn discord_tick(&mut self) {
+        self.sync_discord(true);
+        if let Some(a) = self.discord_throttle.due(Instant::now()) {
+            self.discord_write(a);
+        }
+    }
+
+    fn notify(&mut self, title: &str, message: &str) {
+        if self.d.settings.get_bool("notifications", true) && !title.is_empty() {
+            self.notifications.push((title.to_string(), message.to_string()));
+            if self.notifications.len() > 8 {
+                self.notifications.remove(0);
+            }
+        }
+    }
+
+    /// The window shows these as OS pop-ups (5 s) and empties the list.
+    pub fn take_notifications(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.notifications)
+    }
+
     // ------------------------------------------------------------------ playback
 
     fn source_of(&self, row: &Row) -> String {
@@ -1424,6 +1509,12 @@ impl Controller {
         let _ = self.d.bookmarks.add_history(&hist);
         self.view.player_text = format!("Connecting \u{2014} {}", original.title);
         self.set_status(&format!("Connecting to {}", original.title), false, None);
+        self.last_notified.clear();
+        let blurb = [original.genre.as_str(), original.description.as_str()].into_iter().find(|t| !t.is_empty()).unwrap_or("Now playing").to_string();
+        self.notify(&original.title, &blurb);
+        self.sync_discord(false);
+        let state = if original.genre.is_empty() { "Internet radio".to_string() } else { original.genre.clone() };
+        self.discord_queue(DiscordAction::Update { details: original.title.clone(), state, reset: true });
         if self.view.current_category.as_deref() == Some("History") && self.view.current_service.as_deref() == Some(FAVORITES) {
             // History refreshes on play
             let rows = self.d.bookmarks.list("History", None);
@@ -1455,6 +1546,7 @@ impl Controller {
         self.view.playing = None;
         self.play_started = None;
         self.set_status("Stopped", false, None);
+        self.discord_queue(DiscordAction::Clear);
     }
 
     pub fn set_visualization(&mut self, mode: &str) {
@@ -1516,6 +1608,7 @@ impl Controller {
                 self.view.player_text = "Stopped".into();
                 self.view.stream_info.clear();
                 self.play_started = None;
+                self.discord_queue(DiscordAction::Clear);
                 if !failure.is_empty() {
                     let m = self.redact(&failure);
                     self.set_status(&format!("\u{26a0} Stream unavailable: {m}"), true, None);
@@ -1525,6 +1618,7 @@ impl Controller {
                 let _ = was;
             }
         }
+        self.discord_tick();
         let errs = self.d.files.drain_errors();
         if !errs.is_empty() {
             let m = self.redact(&errs.join("; "));
@@ -1534,6 +1628,12 @@ impl Controller {
 
     fn apply_now_playing(&mut self, title: &str) {
         let t = self.redact(title);
+        let station = self.view.playing.as_ref().map(|p| p.row.title.clone()).unwrap_or_default();
+        if self.last_notified != t {
+            self.last_notified = t.clone();
+            self.notify(&t, &station);
+        }
+        self.discord_queue(DiscordAction::Update { details: t.clone(), state: station, reset: false });
         let site = self.view.playing.as_ref().map(|p| (p.row.title.clone(), self.title_of(&p.source))).map(|(station, service)| match (station.is_empty(), service.is_empty()) {
             (false, false) => format!("{station} ({service})"),
             (false, true) => station,
@@ -1628,6 +1728,9 @@ impl Controller {
     }
 
     pub fn shutdown(&mut self) {
+        if let Some(d) = self.discord.take() {
+            d.close();
+        }
         self.cancel_load();
         self.d.player.stop();
         self.d.player.shutdown();
