@@ -412,6 +412,8 @@ impl IconStore {
             }
         }
         let mut o = self.opts(cancel);
+        // a stream request: the player agent, so a SHOUTcast root address answers with its headers, not a web page
+        o.headers.push(("User-Agent".into(), st_net::STREAM_UA.into()));
         o.headers.push(("Icy-MetaData".into(), "1".into()));
         o.header_only = true;
         let home = self.http.request(&server, &o).ok().and_then(|r| r.header("icy-url").map(str::to_string)).unwrap_or_default();
