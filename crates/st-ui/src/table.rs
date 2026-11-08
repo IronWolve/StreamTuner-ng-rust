@@ -233,6 +233,16 @@ impl StationTable {
         self.rebuild(cx);
     }
 
+    /// The list grew at its end: only the new rows need their search text; sort and filter are applied again.
+    pub fn append_rows(&mut self, rows: Arc<Vec<Row>>, base: usize, cx: &mut Context<Self>) {
+        if base != self.rows.len() || rows.len() < base {
+            return self.set_rows(rows, cx);
+        }
+        self.haystack.extend(rows[base..].iter().map(Self::search_text));
+        self.rows = rows;
+        self.rebuild(cx);
+    }
+
     pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
         self.filter = text.trim().to_lowercase();
         self.rebuild(cx);

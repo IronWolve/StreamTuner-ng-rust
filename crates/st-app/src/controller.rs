@@ -88,6 +88,9 @@ pub struct View {
     pub extra_columns: Vec<st_core::ExtraColumn>,
     /// One `{service}: {reason}` line per failed service of an all-sources search (the notice tooltip).
     pub notice_tip: String,
+    /// When `rows` grew by appending (`rows_append_rev == rows_rev`), the length before: the table extends instead of rebuilding.
+    pub rows_append_base: usize,
+    pub rows_append_rev: u64,
     /// A search view is on screen (the Back to category button shows).
     pub in_search: bool,
 }
@@ -162,6 +165,8 @@ pub struct Controller {
     job_seq: u64,
     load: Option<LoadHandle>,
     retain_buf: Vec<Row>,
+    /// Rows of a live load not yet published in full (published geometrically, see `on_page`).
+    live_buf: Vec<Row>,
     play_started: Option<Instant>,
     pending_play: bool,
     last_np: String,
@@ -269,6 +274,8 @@ impl Controller {
             visualization,
             extra_columns: Vec::new(),
             notice_tip: String::new(),
+            rows_append_base: 0,
+            rows_append_rev: u64::MAX,
             in_search: false,
         };
         let mut c = Controller {
@@ -287,6 +294,7 @@ impl Controller {
             job_seq: 0,
             load: None,
             retain_buf: Vec::new(),
+            live_buf: Vec::new(),
             play_started: None,
             pending_play: false,
             last_np: String::new(),
@@ -445,6 +453,7 @@ impl Controller {
         self.svc_gen += 1;
         self.view_gen += 1;
         self.retain_buf.clear();
+        self.live_buf.clear();
         let v = &mut self.view;
         v.current_service = Some(cid.to_string());
         v.current_category = None;
@@ -518,6 +527,7 @@ impl Controller {
         self.cancel_load();
         self.view_gen += 1;
         self.retain_buf.clear();
+        self.live_buf.clear();
         self.view.current_category = Some(cat.to_string());
         self.view.search_text.clear();
         self.view.notice.clear();
@@ -610,6 +620,7 @@ impl Controller {
             };
         }
         self.retain_buf.clear();
+        self.live_buf.clear();
         let host = self.d.host.clone();
         let tx = self.tx.clone();
         let (cid_s, cat_s, search_s) = (cid.to_string(), cat.to_string(), search.map(str::to_string));
@@ -780,6 +791,7 @@ impl Controller {
         self.cancel_load();
         self.view_gen += 1;
         self.retain_buf.clear();
+        self.live_buf.clear();
         let ids = self.all_search_candidates();
         self.view.rows = Arc::new(Vec::new());
         self.view.rows_rev += 1;
@@ -1288,19 +1300,26 @@ impl Controller {
                     capped = true;
                 }
             } else {
-                let mut v: Vec<Row> = (*self.view.rows).clone();
-                v.extend(rows);
-                if v.len() > DISPLAY_CAP {
-                    v.truncate(DISPLAY_CAP);
+                // rows pile up in the live buffer; the window gets a new list when it has grown by an eighth (at least
+                // 1,000) and at the end, so a catalog of 100,000 stations costs a few copies, not one per page
+                self.live_buf.extend(rows);
+                if self.live_buf.len() > DISPLAY_CAP {
+                    self.live_buf.truncate(DISPLAY_CAP);
                     capped = true;
                 }
-                self.view.rows = Arc::new(v);
-                self.view.rows_rev += 1;
-                self.view.notice.clear();
+                let published = self.view.rows.len();
+                let grown = self.live_buf.len().saturating_sub(published);
+                if published == 0 || grown >= (published / 8).max(1000) || last {
+                    self.view.rows = Arc::new(self.live_buf.clone());
+                    self.view.rows_append_base = published;
+                    self.view.rows_rev += 1;
+                    self.view.rows_append_rev = self.view.rows_rev;
+                    self.view.notice.clear();
+                }
             }
         }
         if !last {
-            let shown = if retain { self.retain_buf.len() } else { self.view.rows.len() };
+            let shown = if retain { self.retain_buf.len() } else { self.live_buf.len() };
             self.set_status(&format!("Loading {category}\u{2026} {} stations", n(shown)), false, None);
             return;
         }

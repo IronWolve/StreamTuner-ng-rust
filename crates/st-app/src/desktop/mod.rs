@@ -317,9 +317,13 @@ impl RootView {
             self.last_rev = rev;
             let rows = self.app.controller.view.rows.clone();
             let extra = self.app.controller.view.extra_columns.clone();
+            let append_from = (self.app.controller.view.rows_append_rev == rev).then_some(self.app.controller.view.rows_append_base);
             self.table.update(cx, |t, cx| {
                 t.set_extra_columns(extra, cx);
-                t.set_rows(rows, cx);
+                match append_from {
+                    Some(base) => t.append_rows(rows, base, cx),
+                    None => t.set_rows(rows, cx),
+                }
             });
             changed = true;
         }
