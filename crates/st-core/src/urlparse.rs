@@ -214,6 +214,19 @@ pub fn quote(s: &str) -> String {
     out
 }
 
+/// `quote(s, safe=...)` with an explicit safe set (Python's default for `quote` is `safe='/'`).
+pub fn quote_safe(s: &str, safe: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if is_unreserved(b) || (b < 128 && safe.contains(b as char)) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// `quote_plus(s)` (safe = '').
 pub fn quote_plus(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

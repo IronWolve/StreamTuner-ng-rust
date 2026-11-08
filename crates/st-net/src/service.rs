@@ -80,6 +80,10 @@ pub struct RequestOptions {
     pub timeout: Duration,
     pub max_bytes: u64,
     pub follow_redirects: bool,
+    /// Read only the status and headers and close (Live365 stream probes); a 4xx/5xx is not an error here.
+    pub header_only: bool,
+    /// Return a 4xx/5xx response (with its body) instead of an error; used by the fixture capture tool.
+    pub allow_error_status: bool,
     pub provider: Option<String>,
     pub cancel: Option<CancelToken>,
     pub deadline: Option<Instant>,
@@ -93,9 +97,11 @@ impl Default for RequestOptions {
             params: Vec::new(),
             form: None,
             json: None,
-            timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(8),
             max_bytes: MAX_BYTES,
             follow_redirects: true,
+            header_only: false,
+            allow_error_status: false,
             provider: None,
             cancel: None,
             deadline: None,
@@ -115,8 +121,10 @@ impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
+    /// Decode like the original: a declared `charset=` (errors replaced), else strict UTF-8, else a
+    /// detector, else UTF-8 with replacement.
     pub fn text(&self) -> String {
-        String::from_utf8_lossy(&self.body).into_owned()
+        decode_text(&self.body, self.header("content-type"))
     }
     pub fn json(&self) -> Result<Value, NetError> {
         serde_json::from_slice(&self.body).map_err(|e| NetError::Value(format!("JSONDecodeError: {e}")))
@@ -273,7 +281,15 @@ impl HttpService {
                 url = target;
                 continue;
             }
-            if status >= 400 {
+            if opts.header_only {
+                let hdrs: Vec<(String, String)> = resp
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                    .collect();
+                return Ok(Response { status, headers: hdrs, url, body: Vec::new() });
+            }
+            if status >= 400 && !opts.allow_error_status {
                 return Err(NetError::Request(format!("HTTPError fetching {}", redact_url(&url))));
             }
             let declared = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -341,4 +357,27 @@ impl Default for HttpService {
     fn default() -> Self {
         HttpService::new()
     }
+}
+
+/// Text decoding policy of the original (`get_text`).
+pub fn decode_text(body: &[u8], content_type: Option<&str>) -> String {
+    let declared = content_type.and_then(|ct| {
+        let lower = ct.to_ascii_lowercase();
+        let i = lower.find("charset=")?;
+        let v = ct[i + 8..].split(';').next()?.trim().trim_matches('"').to_string();
+        Some(v)
+    });
+    if let Some(label) = declared {
+        return match encoding_rs::Encoding::for_label(label.as_bytes()) {
+            Some(enc) => enc.decode_without_bom_handling(body).0.into_owned(),
+            None => String::from_utf8_lossy(body).into_owned(),
+        };
+    }
+    if let Ok(s) = std::str::from_utf8(body) {
+        return s.to_string();
+    }
+    let mut det = chardetng::EncodingDetector::new();
+    det.feed(body, true);
+    let enc = det.guess(None, true);
+    enc.decode_without_bom_handling(body).0.into_owned()
 }

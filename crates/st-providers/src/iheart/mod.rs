@@ -1,0 +1,212 @@
+//! iHeartRadio: about 3,700 live US broadcast stations (the official AM/FM streams) through iHeart's keyless web-player API.
+//!
+//! The directory is fetched once, in pages, and kept in a snapshot: `GET https://us.api.iheart.com/api/v2/content/liveStations
+//! ?limit=500&offset=<n>` (20 s each) until `total` is reached. The call is **all-or-nothing**: reaching offset 20,000 before
+//! `total` raises `iHeart directory exceeds its supported safety limit`, an early empty page raises, and any error or the
+//! airlock deadline yields no rows and nothing cached (the previously cached list stays on screen). Categories are the
+//! stations' primary genres with at least eight stations; `\u{2605} All Stations` is everything, filtered locally.
+//! Shapes read: `hits[]` with `name`, `callLetters`, `band`, `id`, `logo`, `genres[]{name,primary}`, `markets[]{city,
+//! stateAbbreviation,country}` and `streams{secure_shoutcast_stream, secure_hls_stream, shoutcast_stream, hls_stream}`.
+
+use serde_json::Value;
+use st_core::pyutil::{py_str, py_truthy};
+use st_core::Row;
+use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
+use std::collections::{BTreeMap, HashSet};
+use std::time::Duration;
+
+pub const ID: &str = "iheart";
+const ALL: &str = "\u{2605} All Stations";
+const PAGE: usize = 500;
+const SAFETY_CAP: usize = 20_000;
+
+pub struct IHeart {
+    api: String,
+    snap: Snapshots<Vec<Row>>,
+}
+
+fn err(kind: &str, msg: &str) -> ProviderError {
+    ProviderError::new(kind, msg, "iheart::load")
+}
+
+impl IHeart {
+    pub fn new() -> IHeart {
+        IHeart { api: "https://us.api.iheart.com/api/v2/content/liveStations".into(), snap: Snapshots::new() }
+    }
+
+    pub fn with_url(url: &str) -> IHeart {
+        IHeart { api: url.into(), snap: Snapshots::new() }
+    }
+
+    fn load(&self, ctx: &CallContext) -> ProviderResult<Vec<Row>> {
+        let (generation, cached, current) = self.snap.read("stations");
+        if current {
+            if let Some(c) = cached {
+                return Ok(c);
+            }
+        }
+        let mut rows: Vec<Row> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let (mut offset, mut total): (usize, Option<usize>) = (0, None);
+        while total.is_none_or(|t| offset < t) && offset < SAFETY_CAP {
+            if ctx.cancel.is_cancelled() {
+                return Err(ProviderError { text: "request cancelled".into(), origin: None });
+            }
+            let mut o = ctx.request();
+            o.timeout = Duration::from_secs(20);
+            let d = ctx.http.get_json(&format!("{}?limit={PAGE}&offset={offset}", self.api), &o).map_err(|e| ProviderError::from_net(e, "iheart::load"))?;
+            let Value::Object(d) = d else { return Err(err("ValueError", "iHeart returned an invalid station page")) };
+            let hits = match d.get("hits") {
+                Some(Value::Array(h)) if d.contains_key("total") => h.clone(),
+                _ => return Err(err("ValueError", "iHeart station page is missing required fields")),
+            };
+            let t = match total {
+                Some(t) => t,
+                None => {
+                    let v = d.get("total").filter(|x| py_truthy(x));
+                    let n = match v {
+                        None => 0,
+                        Some(v) => st_core::row::py_int(v).ok_or_else(|| err("ValueError", "invalid literal for int() with base 10"))?,
+                    };
+                    let n = n.max(0) as usize;
+                    total = Some(n);
+                    n
+                }
+            };
+            if hits.is_empty() {
+                if offset < t {
+                    return Err(err("ValueError", "iHeart station directory ended before its reported total"));
+                }
+                break;
+            }
+            offset += hits.len();
+            for r in Self::map(&hits)? {
+                if seen.insert(r.url.clone()) {
+                    rows.push(r);
+                }
+            }
+        }
+        if total.is_some_and(|t| offset < t) {
+            return Err(err("ValueError", "iHeart directory exceeds its supported safety limit"));
+        }
+        Ok(self.snap.publish("stations", generation, rows))
+    }
+
+    fn genre(station: &serde_json::Map<String, Value>) -> ProviderResult<String> {
+        let genres = station.get("genres").filter(|g| py_truthy(g));
+        let list = match genres {
+            None => return Ok("Other".into()),
+            Some(Value::Array(a)) => a,
+            Some(Value::Object(_)) => return Err(err("KeyError", "0")),
+            Some(Value::String(_)) => return Ok("Other".into()),
+            Some(_) => return Err(err("TypeError", "genres is not iterable")),
+        };
+        let name = |g: &Value| g.get("name").filter(|n| py_truthy(n)).map(py_str).unwrap_or_else(|| "Other".into());
+        for g in list {
+            if g.is_object() && g.get("primary").is_some_and(py_truthy) {
+                return Ok(name(g));
+            }
+        }
+        if let Some(first) = list.first() {
+            if first.is_object() {
+                return Ok(name(first));
+            }
+        }
+        Ok("Other".into())
+    }
+
+    fn map(hits: &[Value]) -> ProviderResult<Vec<Row>> {
+        let mut out = Vec::new();
+        for s in hits {
+            let Some(o) = s.as_object() else { return Err(err("AttributeError", "hit has no attribute 'get'")) };
+            let st = match o.get("streams").filter(|x| py_truthy(x)) {
+                None => serde_json::Map::new(),
+                Some(Value::Object(m)) => m.clone(),
+                Some(_) => return Err(err("AttributeError", "streams has no attribute 'get'")),
+            };
+            let url = ["secure_shoutcast_stream", "secure_hls_stream", "shoutcast_stream", "hls_stream"]
+                .iter()
+                .find_map(|k| st.get(*k).filter(|v| py_truthy(v)))
+                .map(py_str)
+                .unwrap_or_default();
+            if url.is_empty() {
+                continue;
+            }
+            let mk = match o.get("markets").filter(|x| py_truthy(x)) {
+                None => serde_json::Map::new(),
+                Some(Value::Array(a)) => match a.first() {
+                    Some(Value::Object(m)) => m.clone(),
+                    Some(_) => return Err(err("AttributeError", "market has no attribute 'get'")),
+                    None => serde_json::Map::new(),
+                },
+                Some(_) => return Err(err("KeyError", "0")),
+            };
+            let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).map(py_str_opt).unwrap_or_default();
+            let city = mk.get("city").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
+            let state = mk.get("stateAbbreviation").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
+            let loc = [city, state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+            let tag = st_core::pyutil::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
+            let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters")).map(py_str_opt).unwrap_or_default();
+            let mut r = Row::make(&name, &url);
+            r.homepage = format!("https://www.iheart.com/live/{}/", get(o, "id"));
+            r.genre = Self::genre(o)?;
+            r.country = mk.get("country").filter(|x| py_truthy(x)).map(py_str).unwrap_or_else(|| "US".into());
+            r.description = [loc, tag].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
+            r.favicon = o.get("logo").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
+            r.format = "audio/aac".into();
+            r.listformat = "url".into();
+            out.push(r);
+        }
+        Ok(out)
+    }
+}
+
+fn py_str_opt(v: &Value) -> String {
+    py_str(v)
+}
+
+impl Default for IHeart {
+    fn default() -> Self {
+        IHeart::new()
+    }
+}
+
+impl Provider for IHeart {
+    fn meta(&self) -> ProviderMeta {
+        let mut m = ProviderMeta::new(ID, "iHeartRadio");
+        m.description = "iHeartRadio \u{2014} official US AM/FM broadcast stations.".into();
+        m.homepage = "https://www.iheart.com/".into();
+        m.priority = Priority::Standard;
+        m.icon_emoji = Some("\u{2764}".into());
+        m.category_pins = vec![ALL.into()];
+        m.all_category = Some(ALL.into());
+        m
+    }
+
+    fn invalidate_cache(&self) {
+        self.snap.invalidate();
+    }
+
+    fn update_categories(&self, ctx: &CallContext) -> ProviderResult<Vec<String>> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for r in self.load(ctx)? {
+            if !r.genre.is_empty() {
+                *counts.entry(r.genre).or_default() += 1;
+            }
+        }
+        let mut out = vec![ALL.to_string()];
+        out.extend(counts.into_iter().filter(|(_, n)| *n >= 8).map(|(g, _)| g));
+        Ok(out)
+    }
+
+    fn update_streams(&self, ctx: &CallContext, category: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
+        let mut rows = self.load(ctx)?;
+        if category != ALL {
+            rows.retain(|r| r.genre == category);
+        }
+        if let Some(q) = search.filter(|s| !s.is_empty()).map(str::to_lowercase) {
+            rows.retain(|r| r.title.to_lowercase().contains(&q) || r.genre.to_lowercase().contains(&q));
+        }
+        Ok(rows)
+    }
+}

@@ -5,4 +5,4 @@ mod gate;
 mod service;
 
 pub use gate::is_public_ip;
-pub use service::{BROWSER_UA, CancelToken, HttpService, Method, NetError, RequestOptions, Response};
+pub use service::{decode_text, BROWSER_UA, CancelToken, HttpService, Method, NetError, RequestOptions, Response};

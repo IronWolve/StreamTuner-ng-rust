@@ -10,3 +10,6 @@ st-core = { path = "../st-core" }
 st-net = { path = "../st-net" }
 st-host = { path = "../st-host" }
 serde_json = { version = "1", features = ["preserve_order"] }
+regex = "1"
+html-escape = "0.2"
+indexmap = "2"

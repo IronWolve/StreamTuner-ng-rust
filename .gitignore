@@ -17,3 +17,5 @@
 !crates/*/tests/
 !crates/*/tests/**/
 !crates/*/tests/**/*.rs
+!crates/*/src/**/fixtures/
+!crates/*/src/**/fixtures/*

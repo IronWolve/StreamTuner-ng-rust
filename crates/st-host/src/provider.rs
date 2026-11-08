@@ -110,15 +110,16 @@ pub type ProviderResult<T> = Result<T, ProviderError>;
 
 /// Where a provider reads its option values (settings and the secret store behind it).
 pub trait OptionSource: Send + Sync {
-    fn get(&self, key: &str) -> String;
+    /// The stored value, or `None` when the key was never set (so a provider can tell "" from missing).
+    fn get(&self, key: &str) -> Option<String>;
 }
 
 /// An option source with no values (tests and defaults).
 pub struct NoOptions;
 
 impl OptionSource for NoOptions {
-    fn get(&self, _key: &str) -> String {
-        String::new()
+    fn get(&self, _key: &str) -> Option<String> {
+        None
     }
 }
 

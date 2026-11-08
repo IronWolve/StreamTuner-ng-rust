@@ -1,0 +1,193 @@
+//! AudioAddict (the DI.FM family): one keyless API, six networks as the categories of a single provider.
+//!
+//! Subscriber playback needs a **listen key**. Channel lists and premium playlists come from `api.audioaddict.com`
+//! without sending the key. Rows carry a tokenised `audioaddict://<domain>/<channel>` URL so the key is **never** written to
+//! disk caches, favourites, history, CSV exports or the status bar; it is appended in memory at resolve time, and only to a
+//! validated premium host of the row's own network. Endpoints: `https://api.audioaddict.com/v1/{net}/channels` (20 s) and
+//! `.../v1/{net}/listen/{quality}/{channel}.pls` (8 s, 64 KiB). Off by default (`optional`).
+//! Resolve rules (security relevant, all must hold): the row URL passes `valid_url(token)`; the key is non-empty after trim;
+//! the first `File<N>=` line whose URL is `http(s)://prem<N>.<domain>/<one segment>` with the default port and no query or
+//! fragment becomes `<stream>?<percent-encoded key>`.
+
+use regex::Regex;
+use serde_json::Value;
+use st_core::pyutil::{py_truthy, strip};
+use st_core::security::valid_url;
+use st_core::urlparse::{quote, urlsplit};
+use st_core::Row;
+use st_host::{CallContext, OptionSpec, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
+use std::sync::OnceLock;
+use std::time::Duration;
+
+pub const ID: &str = "audioaddict";
+const SCHEME: &str = "audioaddict://";
+
+/// (category label, network slug, stream domain)
+const NETWORKS: [(&str, &str, &str); 6] = [
+    ("DI.FM", "di", "di.fm"),
+    ("RadioTunes", "radiotunes", "radiotunes.com"),
+    ("JazzRadio", "jazzradio", "jazzradio.com"),
+    ("RockRadio", "rockradio", "rockradio.com"),
+    ("ClassicalRadio", "classicalradio", "classicalradio.com"),
+    ("ZenRadio", "zenradio", "zenradio.com"),
+];
+
+/// option value -> (playlist quality, MIME type, bitrate)
+fn quality_set(q: &str) -> (&'static str, &'static str, u32) {
+    match q {
+        "" => ("premium", "audio/aac", 128),
+        "_aac" => ("premium_medium", "audio/aac", 64),
+        _ => ("premium_high", "audio/mpeg", 320),
+    }
+}
+
+pub struct AudioAddict {
+    api: String,
+    playlist_api: String,
+}
+
+impl AudioAddict {
+    pub fn new() -> AudioAddict {
+        AudioAddict { api: "https://api.audioaddict.com/v1".into(), playlist_api: "https://api.audioaddict.com/v1".into() }
+    }
+
+    /// Tests: a local stub base replacing `https://api.audioaddict.com/v1`.
+    pub fn with_base(base: &str) -> AudioAddict {
+        let b = base.trim_end_matches('/').to_string();
+        AudioAddict { api: b.clone(), playlist_api: b }
+    }
+}
+
+impl Default for AudioAddict {
+    fn default() -> Self {
+        AudioAddict::new()
+    }
+}
+
+impl Provider for AudioAddict {
+    fn meta(&self) -> ProviderMeta {
+        let mut m = ProviderMeta::new(ID, "AudioAddict");
+        m.description = "AudioAddict family \u{2014} DI.FM, RadioTunes, JazzRadio, RockRadio, ClassicalRadio, ZenRadio.".into();
+        m.homepage = "https://www.audioaddict.com/".into();
+        m.priority = Priority::Optional;
+        m.has_search = true;
+        m.needs_resolve = true;
+        m.category_sort = false;
+        m.icon_emoji = Some("\u{1F39A}".into());
+        m.options_spec = vec![
+            OptionSpec::Choice {
+                key: "audioaddict_quality".into(),
+                label: "Bitrate".into(),
+                default: "_hi".into(),
+                choices: vec![("320 kbps MP3".into(), "_hi".into()), ("128 kbps AAC".into(), "".into()), ("64 kbps AAC".into(), "_aac".into())],
+            },
+            OptionSpec::Secret { key: "audioaddict_listen_key".into(), label: "Listen Key".into() },
+        ];
+        m
+    }
+
+    fn update_categories(&self, _ctx: &CallContext) -> ProviderResult<Vec<String>> {
+        Ok(NETWORKS.iter().map(|(l, _, _)| l.to_string()).collect())
+    }
+
+    fn update_streams(&self, ctx: &CallContext, category: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
+        let origin = "audioaddict::update_streams";
+        let Some((_, net, domain)) = NETWORKS.iter().find(|(l, _, _)| *l == category) else { return Ok(Vec::new()) };
+        let mut o = ctx.request();
+        o.timeout = Duration::from_secs(20);
+        let data = ctx.http.get_json(&format!("{}/{net}/channels", self.api), &o).map_err(|e| ProviderError::from_net(e, origin))?;
+        let Value::Array(list) = data else {
+            return Err(ProviderError::new("TypeError", "channel list is not iterable", origin));
+        };
+        let q = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
+        let mut rows = Vec::new();
+        for c in &list {
+            let Some(c) = c.as_object() else {
+                return Err(ProviderError::new("AttributeError", "channel has no attribute 'get'", origin));
+            };
+            let Some(key) = c.get("key").filter(|k| py_truthy(k)) else { continue };
+            let key = st_core::pyutil::py_str(key);
+            let name = match c.get("name") {
+                None => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(_) => return Err(ProviderError::new("TypeError", "can only concatenate str", origin)),
+            };
+            let desc = c.get("description").filter(|d| py_truthy(d)).map(st_core::pyutil::py_str).unwrap_or_default();
+            if let Some(q) = &q {
+                if !format!("{name} {desc}").to_lowercase().contains(q) {
+                    continue;
+                }
+            }
+            let mut fav = c.get("asset_url").filter(|a| py_truthy(a)).map(st_core::pyutil::py_str).unwrap_or_default();
+            if fav.starts_with("//") {
+                fav = format!("https:{fav}");
+            }
+            let fav = fav.replace("{?size}", "");
+            let mut r = Row::make(&name, &format!("{SCHEME}{domain}/{key}"));
+            r.genre = category.to_string();
+            r.description = strip(&desc).to_string();
+            r.favicon = fav;
+            r.format = "audio/aac".into();
+            r.listformat = "url".into();
+            rows.push(r);
+        }
+        Ok(rows)
+    }
+
+    fn resolve_url(&self, ctx: &CallContext, row: &Row) -> ProviderResult<Row> {
+        let origin = "audioaddict::resolve_url";
+        if !row.url.starts_with(SCHEME) {
+            return Ok(row.clone());
+        }
+        if !valid_url(&row.url, true, false, false) {
+            return Err(ProviderError::new("ValueError", "Invalid AudioAddict station", origin));
+        }
+        let parsed = urlsplit(&row.url).map_err(|_| ProviderError::new("ValueError", "Invalid AudioAddict station", origin))?;
+        let domain = parsed.hostname().unwrap_or_default();
+        let channel = parsed.path.trim_start_matches('/').to_string();
+        let listen_key = strip(&ctx.options.get("audioaddict_listen_key").unwrap_or_default()).to_string();
+        if listen_key.is_empty() {
+            return Err(ProviderError::new("ValueError", "An AudioAddict subscriber listen key is required", origin));
+        }
+        let q = ctx.options.get("audioaddict_quality").unwrap_or_else(|| "_hi".into());
+        let (quality, mime, bitrate) = quality_set(&q);
+        let net = NETWORKS.iter().find(|(_, _, d)| *d == domain).map(|(_, n, _)| *n).unwrap_or("di");
+        let mut o = ctx.request();
+        o.timeout = Duration::from_secs(8);
+        o.max_bytes = 64 << 10;
+        let url = format!("{}/{net}/listen/{quality}/{}.pls", self.playlist_api, quote(&channel));
+        let playlist = ctx.http.get_text(&url, &o).map_err(|e| ProviderError::from_net(e, origin))?;
+        static FILE: OnceLock<Regex> = OnceLock::new();
+        let file_re = FILE.get_or_init(|| Regex::new(r"(?i)^File[1-9][0-9]*$").unwrap());
+        let host_re = Regex::new(&format!(r"^prem[1-9][0-9]*\.{}$", regex::escape(&domain))).unwrap();
+        let path_re = Regex::new(r"^/[A-Za-z0-9_-]+$").unwrap();
+        for line in playlist.lines() {
+            let Some((field, value)) = line.split_once('=') else { continue };
+            if !file_re.is_match(strip(field)) {
+                continue;
+            }
+            let stream = strip(value);
+            if !valid_url(stream, false, false, false) {
+                continue;
+            }
+            let Ok(p) = urlsplit(stream) else { continue };
+            let default_port = if p.scheme == "http" { 80 } else { 443 };
+            let port_ok = matches!(p.port(), Ok(None)) || p.port() == Ok(Some(default_port));
+            if (p.scheme != "http" && p.scheme != "https")
+                || !host_re.is_match(&p.hostname().unwrap_or_default())
+                || !port_ok
+                || !path_re.is_match(&p.path)
+                || !p.query.is_empty()
+                || !p.fragment.is_empty()
+            {
+                continue;
+            }
+            let mut out = row.clone();
+            out.url = format!("{stream}?{}", quote(&listen_key));
+            out.format = mime.into();
+            out.bitrate = bitrate;
+            return Ok(out);
+        }
+        Err(ProviderError::new("ValueError", "AudioAddict returned no valid premium stream for this station and quality", origin))
+    }
+}

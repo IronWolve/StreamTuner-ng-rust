@@ -89,7 +89,7 @@ impl RadioBrowser {
             if !s.primed {
                 s.primed = true;
                 s.order = vec!["de1".into()];
-                let pref = ctx.options.get("radiobrowser_srv");
+                let pref = ctx.options.get("radiobrowser_srv").unwrap_or_default();
                 if !pref.is_empty() {
                     s.order.retain(|x| *x != pref);
                     s.order.insert(0, pref.clone());
