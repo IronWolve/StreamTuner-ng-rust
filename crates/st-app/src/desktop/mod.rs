@@ -775,7 +775,10 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &OpenOptions, w, cx| this.options_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &FocusSearch, w, cx| {
-                this.search.update(cx, |s, cx| s.focus(w, cx));
+                this.search.update(cx, |s, cx| {
+                    s.focus(w, cx);
+                    s.select_all(w, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &ToggleFavorite, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
