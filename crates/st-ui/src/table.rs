@@ -240,6 +240,11 @@ impl StationTable {
         cx.notify();
     }
 
+    /// `(displayed rows, all rows)`.
+    pub fn counts(&self) -> (usize, usize) {
+        (self.order.len(), self.rows.len())
+    }
+
     pub fn displayed(&self) -> usize {
         self.order.len()
     }
