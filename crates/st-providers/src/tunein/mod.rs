@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 use regex::Regex;
 use st_core::compat::cut;
 use st_core::urlparse::quote_safe;
-use st_core::{to_count, Row};
+use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use st_net::NetError;
 use std::collections::{HashMap, HashSet};
@@ -136,6 +136,10 @@ impl TuneIn {
             r.format = mime.into();
             r.favicon = unescape(a.get("image").map_or("", String::as_str));
             r.listformat = "tunein".into();
+            r.playing = unescape(a.get("playing").map_or("", String::as_str));
+            if let Some(rel) = a.get("reliability").and_then(|s| s.trim().parse::<i64>().ok()) {
+                r.extra.push(("reliability".into(), ExtraValue::Int(rel)));
+            }
             c.rows.push(r);
         }
         let links = outlines(&xml, "link");
@@ -207,6 +211,7 @@ impl Provider for TuneIn {
         m.category_pins = ["Local Radio", ALL_MUSIC, "Talk", "Sports"].iter().map(|s| s.to_string()).collect();
         m.all_category = Some(ALL_MUSIC.into());
         m.overrides_page = true;
+        m.extra_columns = vec![ExtraColumn { label: "Reliability".into(), key: "reliability".into(), kind: ExtraKind::Int }];
         m
     }
 

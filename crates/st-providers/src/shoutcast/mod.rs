@@ -132,6 +132,7 @@ impl Shoutcast {
             let mut r = Row::make(&text("Name"), &format!("{TUNEIN}{}", py_str(id)));
             r.genre = text("Genre");
             r.playing = text("CurrentTrack");
+            r.homepage = text("IceUrl");
             r.listeners = to_count(o.get("Listeners").filter(|x| py_truthy(x)));
             r.bitrate = to_count(o.get("Bitrate").filter(|x| py_truthy(x)));
             r.format = match o.get("Format") {

@@ -10,7 +10,7 @@
 
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy};
-use st_core::Row;
+use st_core::{ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
@@ -144,7 +144,11 @@ impl IHeart {
             let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).map(py_str_opt).unwrap_or_default();
             let city = mk.get("city").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
             let state = mk.get("stateAbbreviation").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
-            let loc = [city, state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
+            // the national "Digital" market carries the placeholder `states/US-NAT`: a station list with no state
+            let national = state == "states/US-NAT";
+            let state = if national { "National".to_string() } else { state.trim_start_matches("states/").to_string() };
+            let loc_state = if national { String::new() } else { state.clone() };
+            let loc = [city.clone(), loc_state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
             let tag = st_core::compat::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
             let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters")).map(py_str_opt).unwrap_or_default();
             let mut r = Row::make(&name, &url);
@@ -155,6 +159,20 @@ impl IHeart {
             r.favicon = o.get("logo").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
             r.format = "audio/aac".into();
             r.listformat = "url".into();
+            // the market and the broadcaster's own details as fields of their own
+            let txt = |k: &str| match o.get(k) {
+                Some(Value::String(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let market_city = mk.get("city").and_then(Value::as_str).unwrap_or_default().to_string();
+            for (key, v) in [("city", market_city), ("state", state), ("freq", txt("freq")), ("band", txt("band")), ("tagline", txt("description"))] {
+                if !v.is_empty() {
+                    r.extra.push((key.into(), ExtraValue::Text(v)));
+                }
+            }
+            if let Some(n) = o.get("cume").and_then(Value::as_i64).filter(|n| *n > 0) {
+                r.extra.push(("audience".into(), ExtraValue::Int(n)));
+            }
             out.push(r);
         }
         Ok(out)
@@ -180,6 +198,14 @@ impl Provider for IHeart {
         m.icon_emoji = Some("\u{2764}".into());
         m.category_pins = vec![ALL.into()];
         m.all_category = Some(ALL.into());
+        m.extra_columns = vec![
+            ExtraColumn { label: "City".into(), key: "city".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "State".into(), key: "state".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "Frequency".into(), key: "freq".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "Band".into(), key: "band".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "Audience".into(), key: "audience".into(), kind: ExtraKind::Int },
+            ExtraColumn { label: "Tagline".into(), key: "tagline".into(), kind: ExtraKind::Text },
+        ];
         m
     }
 

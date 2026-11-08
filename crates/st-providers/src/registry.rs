@@ -36,3 +36,6 @@ pub fn register_all(host: &PluginHost) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+include!("registry.tests.rs");

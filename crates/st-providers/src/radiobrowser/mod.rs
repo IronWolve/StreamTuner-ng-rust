@@ -209,6 +209,19 @@ impl RadioBrowser {
                     r.extra.push(("state".into(), ExtraValue::Text(py_str(v))));
                 }
             }
+            // fields the directory sends beyond the original columns: clean region and country codes, whether its own
+            // checker found the stream alive, the click trend and the time of the last check
+            for (src, key) in [("iso_3166_2", "iso_3166_2"), ("countrycode", "countrycode"), ("lastchecktime_iso8601", "lastcheck")] {
+                if let Some(Value::String(t)) = o.get(src) {
+                    r.extra.push((key.into(), ExtraValue::Text(t.clone())));
+                }
+            }
+            if let Some(ok) = o.get("lastcheckok").and_then(Value::as_i64) {
+                r.extra.push(("online".into(), ExtraValue::Text(if ok == 1 { "Yes" } else { "No" }.into())));
+            }
+            if let Some(n) = o.get("clicktrend").and_then(Value::as_i64) {
+                r.extra.push(("trend".into(), ExtraValue::Int(n)));
+            }
             rows.push(r);
         }
         rows
@@ -247,6 +260,11 @@ impl Provider for RadioBrowser {
         m.extra_columns = vec![
             ExtraColumn { label: "Language".into(), key: "language".into(), kind: ExtraKind::Text },
             ExtraColumn { label: "State".into(), key: "state".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "Region code".into(), key: "iso_3166_2".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "Country code".into(), key: "countrycode".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "Online".into(), key: "online".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "Trend".into(), key: "trend".into(), kind: ExtraKind::Int },
+            ExtraColumn { label: "Last checked".into(), key: "lastcheck".into(), kind: ExtraKind::Date },
         ];
         let _ = SortSpec { column: String::new(), descending: false };
         m

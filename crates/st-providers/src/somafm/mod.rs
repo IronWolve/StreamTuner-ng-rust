@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy};
-use st_core::{to_count, Row};
+use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 
 pub const ID: &str = "somafm";
@@ -102,6 +102,7 @@ impl Provider for SomaFm {
         m.priority = Priority::Standard;
         m.category_pins = vec!["All".into()];
         m.all_category = Some("All".into());
+        m.extra_columns = vec![ExtraColumn { label: "DJ".into(), key: "dj".into(), kind: ExtraKind::Text }];
         m
     }
 
@@ -181,6 +182,12 @@ impl Provider for SomaFm {
             r.listeners = to_count(o.get("listeners").filter(|x| py_truthy(x)));
             r.format = mime;
             r.listformat = "pls".into();
+            if let Some(Value::String(t)) = o.get("lastPlaying") {
+                r.playing = t.clone();
+            }
+            if let Some(Value::String(d)) = o.get("dj") {
+                r.extra.push(("dj".into(), ExtraValue::Text(d.clone())));
+            }
             rows.push(r);
         }
         Ok(rows)
