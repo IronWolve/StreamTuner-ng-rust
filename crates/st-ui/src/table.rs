@@ -213,6 +213,8 @@ pub struct StationTable {
     scroll: UniformListScrollHandle,
     /// Horizontal scrolling of the header and the rows together, for when the columns are wider than the pane.
     hscroll: ScrollHandle,
+    /// Saved widths of this feed's columns, kept for the extra columns that are created when its rows load.
+    width_hint: Vec<(String, f32)>,
     /// The column the last click was in: letters typed afterwards jump to its entries.
     find_col: Col,
     typed: String,
@@ -258,6 +260,7 @@ impl StationTable {
             selected: None,
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
+            width_hint: Vec::new(),
             find_col: Col::Title,
             typed: String::new(),
             typed_at: None,
@@ -299,6 +302,40 @@ impl StationTable {
         cx.notify();
     }
 
+    /// The fields this feed offers, for the header menu and the Fields box: Station, the built-in fields that any loaded
+    /// row fills (or that are shown now), and every extra field the feed declares. Before any row has loaded, all
+    /// built-ins are listed.
+    pub fn field_choices(&self) -> Vec<(String, String, bool)> {
+        let shown: Vec<String> = self.visible().iter().map(|c| col_key(&c.col)).collect();
+        let nothing_loaded = self.rows.is_empty();
+        self.columns
+            .iter()
+            .filter(|c| match &c.col {
+                Col::Title | Col::Extra(_) => true,
+                col => nothing_loaded || self.has_data(col) || shown.contains(&col_key(col)),
+            })
+            .map(|c| (col_key(&c.col), c.label.clone(), shown.contains(&col_key(&c.col))))
+            .collect()
+    }
+
+    /// Default widths and order for every column, keeping which columns are shown.
+    pub fn reset_layout(&mut self, cx: &mut Context<Self>) {
+        let defaults = builtin_columns();
+        let mut ordered: Vec<ColumnDef> = Vec::new();
+        for d in &defaults {
+            if let Some(i) = self.columns.iter().position(|c| c.col == d.col) {
+                ordered.push(self.columns.remove(i));
+            }
+        }
+        ordered.append(&mut self.columns);
+        self.columns = ordered;
+        for c in &mut self.columns {
+            c.width = defaults.iter().find(|d| d.col == c.col).map_or(100.0, |d| d.width);
+        }
+        self.width_hint.clear();
+        cx.notify();
+    }
+
     /// Every column the Columns menu lists: (key, label, shown now). Built-ins always; extras of the current service.
     pub fn column_choices(&self) -> Vec<(String, String, bool)> {
         let shown: Vec<String> = self.visible().iter().map(|c| col_key(&c.col)).collect();
@@ -311,6 +348,7 @@ impl StationTable {
     }
 
     pub fn set_widths(&mut self, w: &[(String, f32)], cx: &mut Context<Self>) {
+        self.width_hint = w.to_vec();
         for c in &mut self.columns {
             if let Some((_, px)) = w.iter().find(|(k, _)| *k == col_key(&c.col)) {
                 c.width = px.clamp(30.0, 1200.0);
@@ -409,10 +447,14 @@ impl StationTable {
     }
 
     pub fn set_extra_columns(&mut self, extra: Vec<ExtraColumn>, cx: &mut Context<Self>) {
+        // a column that was already there keeps its width; a new one takes the feed's saved width, or 100
+        let kept: Vec<(String, f32)> = self.columns.iter().filter(|c| matches!(c.col, Col::Extra(_))).map(|c| (col_key(&c.col), c.width)).collect();
         self.extra = extra;
         self.columns.retain(|c| !matches!(c.col, Col::Extra(_)));
         for e in &self.extra {
-            self.columns.push(ColumnDef { col: Col::Extra(e.key.clone()), label: e.label.clone(), width: 100.0, numeric: matches!(e.kind, st_core::ExtraKind::Int | st_core::ExtraKind::Float) });
+            let key = format!("x:{}", e.key);
+            let width = self.width_hint.iter().find(|(k, _)| *k == key).or_else(|| kept.iter().find(|(k, _)| *k == key)).map_or(100.0, |(_, w)| *w);
+            self.columns.push(ColumnDef { col: Col::Extra(e.key.clone()), label: e.label.clone(), width, numeric: matches!(e.kind, st_core::ExtraKind::Int | st_core::ExtraKind::Float) });
         }
         cx.notify();
     }
@@ -579,9 +621,9 @@ impl StationTable {
         cx.notify();
     }
 
-    fn visible(&self) -> Vec<ColumnDef> {
-        let populated = |c: &Col| -> bool {
-            self.rows.iter().any(|r| match c {
+    /// Does any loaded row have something in this column?
+    fn has_data(&self, c: &Col) -> bool {
+        self.rows.iter().any(|r| match c {
                 Col::Genre => !r.genre.is_empty(),
                 Col::Bitrate => r.bitrate > 0,
                 Col::Format => !r.format.is_empty(),
@@ -594,7 +636,10 @@ impl StationTable {
                 Col::Extra(k) => r.extra.iter().any(|(x, v)| x == k && !matches!(v, ExtraValue::Text(t) if t.is_empty())),
                 Col::Title => true,
             })
-        };
+    }
+
+    fn visible(&self) -> Vec<ColumnDef> {
+        let populated = |c: &Col| -> bool { self.has_data(c) };
         if let Some(list) = &self.feed_cols {
             return self.columns.iter().filter(|c| c.col == Col::Title || list.contains(&col_key(&c.col))).cloned().collect();
         }

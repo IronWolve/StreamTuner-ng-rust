@@ -24,9 +24,10 @@ fn check(label: &str, on: bool, me: &Me, f: impl Fn(&mut RootView, &mut Window, 
     item(label, me, f).checked(on)
 }
 
-/// One checkable item per table column (Station locked on), then Reset columns; built each time the menu opens.
+/// One checkable item per field of the feed on screen (Station locked on), then Fields... and Reset; built each time the
+/// menu opens, so it follows the feed.
 pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu {
-    let choices = me.read(cx).table.read(cx).column_choices();
+    let choices = me.read(cx).table.read(cx).field_choices();
     for (key, label, shown) in choices {
         if key == "title" {
             menu = menu.item(PopupMenuItem::new(label).checked(true).disabled(true));
@@ -35,7 +36,7 @@ pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu
             menu = menu.item(check(&label, shown, me, move |t, _w, cx| t.toggle_column(&k, cx)));
         }
     }
-    menu.separator().item(item("Reset columns", me, |t, _w, cx| t.reset_columns(cx)))
+    menu.separator().item(item("Fields\u{2026}", me, |t, w, cx| t.fields_dialog(w, cx))).item(item("Reset this feed\u{2019}s columns", me, |t, _w, cx| t.reset_columns(cx)))
 }
 
 /// A palette entry: three 20x18 swatches (background, panel, text) and the name.

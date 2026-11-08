@@ -4,7 +4,6 @@ use super::RootView;
 use gpui_kit::prelude::*;
 use serde_json::{json, Value};
 use st_ui::apply_theme;
-use st_ui::table::BUILTIN_KEYS;
 use std::path::PathBuf;
 
 /// The wallpaper choices that ship (settings value, menu label).
@@ -67,25 +66,40 @@ impl RootView {
         v.get(cid).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
     }
 
-    /// Give the table the column choice of the feed on screen (also when switching feeds).
-    pub(crate) fn apply_feed_columns(&mut self, cx: &mut Context<Self>) {
-        let chosen = self.app.controller.view.current_service.clone().and_then(|c| self.feed_columns_for(&c));
-        self.table.update(cx, |t, cx| t.set_feed_columns(chosen, cx));
+    /// The widths and order the user set for one feed (`feed_layout[cid]`); a feed with none yet starts from the layout
+    /// saved before columns became per-feed (`ui_columns`), if any.
+    fn feed_layout_for(&self, cid: &str) -> Option<(Vec<(String, f32)>, Vec<String>)> {
+        let s = &self.app.controller.deps().settings;
+        let all = s.get("feed_layout", &json!({}));
+        let one = all.get(cid).cloned().or_else(|| {
+            let old = s.get("ui_columns", &json!({}));
+            if old.is_object() && !old.as_object().is_some_and(|m| m.is_empty()) { Some(old) } else { None }
+        })?;
+        let widths = one.get("widths").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| v.as_i64().map(|w| (k.clone(), w as f32))).collect()).unwrap_or_default();
+        let order = one.get("order").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+        Some((widths, order))
     }
 
-    /// Visible built-ins, widths and the current service's hidden extras from the settings.
-    pub(crate) fn apply_columns_from_settings(&mut self, cx: &mut Context<Self>) {
-        let s = self.app.controller.deps().settings.clone();
-        let names: Vec<String> = s.get("visible_columns", &json!([])).as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|n| BUILTIN_KEYS.contains(n)).map(str::to_string).collect()).unwrap_or_default();
-        let widths: Vec<(String, f32)> = s.get("ui_columns", &json!({})).get("widths").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| v.as_i64().map(|w| (k.clone(), w as f32))).collect()).unwrap_or_default();
-        let hidden = self.app.controller.view.current_service.clone().map(|c| self.hidden_extra_for(&c)).unwrap_or_default();
-        let order: Vec<String> = s.get("ui_columns", &json!({})).get("order").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    /// Give the table the columns, widths and order of the feed on screen (also when switching feeds).
+    pub(crate) fn apply_feed_columns(&mut self, cx: &mut Context<Self>) {
+        let cid = self.app.controller.view.current_service.clone();
+        let chosen = cid.as_deref().and_then(|c| self.feed_columns_for(c));
+        let layout = cid.as_deref().and_then(|c| self.feed_layout_for(c));
         self.table.update(cx, |t, cx| {
-            t.set_order(&order, cx);
-            t.set_visible_columns(names, cx);
-            t.set_widths(&widths, cx);
-            t.set_hidden_extra(hidden, cx);
+            t.set_feed_columns(chosen, cx);
+            t.reset_layout(cx);
+            if let Some((widths, order)) = layout {
+                t.set_order(&order, cx);
+                t.set_widths(&widths, cx);
+            }
         });
+    }
+
+    /// The current service's hidden extras from the settings. Which columns show, and their widths and order, belong to
+    /// each feed (`apply_feed_columns`); the old global list of visible columns is no longer used.
+    pub(crate) fn apply_columns_from_settings(&mut self, cx: &mut Context<Self>) {
+        let hidden = self.app.controller.view.current_service.clone().map(|c| self.hidden_extra_for(&c)).unwrap_or_default();
+        self.table.update(cx, |t, cx| t.set_hidden_extra(hidden, cx));
         self.apply_feed_columns(cx);
     }
 
@@ -128,16 +142,23 @@ impl RootView {
             let mut chosen = s.get("feed_columns", &json!({})).as_object().cloned().unwrap_or_default();
             chosen.remove(&cid);
             self.put("feed_columns", Value::Object(chosen));
+            let mut layouts = s.get("feed_layout", &json!({})).as_object().cloned().unwrap_or_default();
+            layouts.remove(&cid);
+            self.put("feed_layout", Value::Object(layouts));
         }
         self.table.update(cx, |t, cx| t.reset_columns(cx));
-        self.app.controller.set_status("Columns reset", false, Some(3));
+        self.app.controller.set_status("Columns reset for this feed", false, Some(3));
         cx.notify();
     }
 
+    /// Save the widths and order of the feed on screen as that feed's own layout.
     pub(crate) fn save_column_widths(&mut self, cx: &mut Context<Self>) {
-        let widths: serde_json::Map<String, Value> = self.table.read(cx).widths().into_iter().filter(|(k, _)| !k.starts_with("x:")).map(|(k, w)| (k, json!(w.round() as i64))).collect();
+        let Some(cid) = self.app.controller.view.current_service.clone() else { return };
+        let widths: serde_json::Map<String, Value> = self.table.read(cx).widths().into_iter().map(|(k, w)| (k, json!(w.round() as i64))).collect();
         let order = self.table.read(cx).order();
-        self.put("ui_columns", json!({ "order": order, "widths": widths }));
+        let mut all = self.app.controller.deps().settings.get("feed_layout", &json!({})).as_object().cloned().unwrap_or_default();
+        all.insert(cid, json!({ "order": order, "widths": widths }));
+        self.put("feed_layout", Value::Object(all));
     }
 
     // ---------------------------------------------------------------- wallpaper

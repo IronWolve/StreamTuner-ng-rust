@@ -50,9 +50,9 @@ fn parse_number(s: &str) -> Option<f64> {
 
 impl FieldsView {
     /// Built while the root view is being updated, so everything it needs comes in as arguments (it must not read the root).
-    pub fn new(root: Entity<RootView>, cid: String, extras: Vec<st_core::ExtraColumn>, saved: Vec<(String, FieldFilter)>, window: &mut Window, cx: &mut Context<Self>) -> FieldsView {
-        // the built-in fields, then the ones this feed adds
-        let mut defs: Vec<(String, String, FieldKind)> = builtin_columns().into_iter().filter(|c| c.col != Col::Url).map(|c| (col_key(&c.col), c.label.clone(), builtin_kind(&c.col))).collect();
+    pub fn new(root: Entity<RootView>, cid: String, offered: Vec<String>, extras: Vec<st_core::ExtraColumn>, saved: Vec<(String, FieldFilter)>, window: &mut Window, cx: &mut Context<Self>) -> FieldsView {
+        // the built-in fields this feed offers, then the ones it adds
+        let mut defs: Vec<(String, String, FieldKind)> = builtin_columns().into_iter().filter(|c| c.col != Col::Url && (c.col == Col::Title || offered.contains(&col_key(&c.col)))).map(|c| (col_key(&c.col), c.label.clone(), builtin_kind(&c.col))).collect();
         for e in extras {
             defs.push((format!("x:{}", e.key), e.label, extra_kind(e.kind)));
         }
@@ -235,8 +235,9 @@ impl RootView {
         let title = meta.as_ref().map(|m| m.title.clone()).unwrap_or_default();
         let extras = meta.map(|m| m.extra_columns).unwrap_or_default();
         let saved = self.field_filters.get(&cid).cloned().unwrap_or_default();
+        let offered: Vec<String> = self.table.read(cx).field_choices().into_iter().map(|(k, _, _)| k).collect();
         let me = cx.entity();
-        let view = cx.new(|cx| FieldsView::new(me, cid, extras, saved, window, cx));
+        let view = cx.new(|cx| FieldsView::new(me, cid, offered, extras, saved, window, cx));
         let ready = view.clone();
         window.defer(cx, move |_w, cx| ready.update(cx, |v, _| v.live = true));
         let window_w: f32 = window.viewport_size().width.into();
