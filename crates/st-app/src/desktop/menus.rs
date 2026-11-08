@@ -2,7 +2,9 @@
 
 use super::RootView;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
+use std::rc::Rc;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -74,19 +76,21 @@ fn palette_item(name: &str, th: &st_theme::Theme, checked: bool, me: &Me, id: St
     })
 }
 
-impl RootView {
-    pub(crate) fn menubar(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
-        let me = cx.entity();
-        let top = |id: &'static str, label: &'static str| Button::new(id).ghost().label(label);
+/// A menu's contents, built each time it opens.
+pub(crate) type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// The six top-level menus with their mnemonic letters (plan 4.2).
+pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
+        let me = me.clone();
         let m1 = me.clone();
-        let file = top("m-file", "File").dropdown_menu(move |menu: PopupMenu, _w, _cx| {
+        let file: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, _cx: &mut Context<PopupMenu>| {
             menu.item(item("Open Location\u{2026}   Ctrl+L", &m1, |t, w, cx| t.open_location_dialog(w, cx)))
                 .item(item("Add station\u{2026}   Ctrl+N", &m1, |t, w, cx| t.add_station_dialog(w, cx)))
                 .separator()
                 .item(item("Quit   Ctrl+Q", &m1, |t, w, cx| t.quit_app(w, cx)))
         });
         let m2 = me.clone();
-        let view = top("m-view", "View").dropdown_menu(move |menu: PopupMenu, window, cx| {
+        let view: MenuBuilder = Rc::new(move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
             let m = m2.clone();
             let (themes, current) = {
                 let r = m.read(cx);
@@ -158,7 +162,7 @@ impl RootView {
             menu
         });
         let m3 = me.clone();
-        let services = top("m-services", "Services").dropdown_menu(move |menu: PopupMenu, _w, cx| {
+        let services: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, cx: &mut Context<PopupMenu>| {
             let m = m3.clone();
             let list: Vec<(String, String, bool, bool)> = {
                 let r = m.read(cx);
@@ -189,7 +193,7 @@ impl RootView {
             menu.separator().item(item("Manage Plugins\u{2026}", &m3, |t, w, cx| t.options_dialog(w, cx)))
         });
         let m4 = me.clone();
-        let playback = top("m-playback", "Playback").dropdown_menu(move |menu: PopupMenu, _w, cx| {
+        let playback: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, cx: &mut Context<PopupMenu>| {
             let norm = m4.read(cx).app.controller.view.normalize;
             menu.item(item("Play", &m4, |t, _w, cx| {
                 if let Some(r) = t.table.read(cx).selected_row() {
@@ -209,9 +213,116 @@ impl RootView {
             }))
         });
         let m5 = me.clone();
-        let tools = top("m-tools", "Tools").dropdown_menu(move |menu: PopupMenu, _w, _cx| menu.item(item("Options\u{2026}   Ctrl+,", &m5, |t, w, cx| t.options_dialog(w, cx))));
+        let tools: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, _cx: &mut Context<PopupMenu>| menu.item(item("Options\u{2026}   Ctrl+,", &m5, |t, w, cx| t.options_dialog(w, cx))));
         let m6 = me.clone();
-        let help = top("m-help", "Help").dropdown_menu(move |menu: PopupMenu, _w, _cx| menu.item(item("About", &m6, |t, w, cx| t.about_dialog(w, cx))));
-        div().h(px(super::MENU_H)).w_full().flex().items_center().px_1().bg(t.panel2).text_color(t.text).child(file).child(view).child(services).child(playback).child(tools).child(help).into_any_element()
+        let help: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, _cx: &mut Context<PopupMenu>| menu.item(item("About", &m6, |t, w, cx| t.about_dialog(w, cx))));
+    vec![("File", 'F', file), ("View", 'V', view), ("Services", 'S', services), ("Playback", 'P', playback), ("Tools", 'T', tools), ("Help", 'H', help)]
+}
+
+/// Open menu `i` (click, hover while another is open, Alt+letter, F10). Not called from inside an update of the root view:
+/// the menu's builder reads it.
+pub(crate) fn open_menu(me: &Me, i: usize, window: &mut Window, cx: &mut App) {
+    let (builder, slot) = {
+        let r = me.read(cx);
+        (r.menu_defs[i].2.clone(), r.menu_slots[i].clone())
+    };
+    me.update(cx, |t, cx| {
+        for (j, s) in t.menu_slots.iter().enumerate() {
+            if j != i {
+                *s.borrow_mut() = None;
+            }
+        }
+        t.open_menu = Some(i);
+        cx.notify();
+    });
+    let menu = PopupMenu::build(window, cx, move |m, w, c| builder(m, w, c));
+    menu.focus_handle(cx).focus(window, cx);
+    let (me2, slot2) = (me.clone(), slot.clone());
+    window
+        .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+            focus_window(&me2, window, cx);
+            *slot2.borrow_mut() = None;
+            me2.update(cx, |t, cx| {
+                if t.open_menu == Some(i) {
+                    t.open_menu = None;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    *slot.borrow_mut() = Some(menu);
+    me.update(cx, |_, cx| cx.notify());
+}
+
+/// Closing a menu gives the keyboard back to the window, after the popover has finished closing.
+fn focus_window(me: &Me, window: &mut Window, cx: &mut App) {
+    let me = me.clone();
+    window.defer(cx, move |w, cx| {
+        let f = me.read(cx).focus.clone();
+        w.focus(&f, cx);
+    });
+}
+
+fn close_menu(me: &Me, i: usize, window: &mut Window, cx: &mut App) {
+    focus_window(me, window, cx);
+    me.update(cx, |t, cx| {
+        *t.menu_slots[i].borrow_mut() = None;
+        if t.open_menu == Some(i) {
+            t.open_menu = None;
+        }
+        cx.notify();
+    });
+}
+
+/// "File" with its mnemonic letter underlined.
+fn mnemonic_label(label: &str, key: char) -> AnyElement {
+    match label.char_indices().find(|(_, c)| c.eq_ignore_ascii_case(&key)) {
+        Some((i, c)) => {
+            let (pre, post) = (&label[..i], &label[i + c.len_utf8()..]);
+            div().flex().flex_row().child(pre.to_string()).child(div().underline().child(c.to_string())).child(post.to_string()).into_any_element()
+        }
+        None => div().child(label.to_string()).into_any_element(),
+    }
+}
+
+impl RootView {
+    pub(crate) fn menubar(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
+        let me = cx.entity();
+        let mut bar = div().h(px(super::MENU_H)).w_full().flex().items_center().px_1().bg(t.panel2).text_color(t.text);
+        for (i, (label, key, _)) in self.menu_defs.iter().enumerate() {
+            let slot = self.menu_slots[i].clone();
+            let (me_change, me_hover) = (me.clone(), me.clone());
+            let trigger = Button::new(("m-top", i)).ghost().child(mnemonic_label(label, *key)).on_hover(move |hovered: &bool, window, cx| {
+                // while one menu is open, moving onto another switches to it
+                if *hovered && me_hover.read(cx).open_menu.is_some_and(|o| o != i) {
+                    open_menu(&me_hover, i, window, cx);
+                }
+            });
+            let popover = Popover::new(("menu-pop", i))
+                .appearance(false)
+                .overlay_closable(false)
+                .anchor(Anchor::TopLeft)
+                .open(self.open_menu == Some(i))
+                .on_open_change(move |open: &bool, window, cx| {
+                    if *open {
+                        open_menu(&me_change, i, window, cx);
+                    } else {
+                        close_menu(&me_change, i, window, cx);
+                    }
+                })
+                .trigger(trigger)
+                .content(move |_, _, _| match slot.borrow().clone() {
+                    Some(m) => m.into_any_element(),
+                    None => div().into_any_element(),
+                });
+            bar = bar.child(popover);
+        }
+        bar.into_any_element()
+    }
+
+    /// Alt+letter and F10: open a menu from the keyboard (built after the current update has finished).
+    pub(crate) fn open_menu_later(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let me = cx.entity();
+        window.defer(cx, move |window, cx| open_menu(&me, i, window, cx));
     }
 }

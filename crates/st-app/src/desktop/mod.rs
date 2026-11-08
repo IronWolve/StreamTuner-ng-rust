@@ -34,7 +34,7 @@ mod sidebar;
 mod viz_ui;
 mod wallpaper;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -83,6 +83,12 @@ pub struct RootView {
     pub(crate) wp: wallpaper::WallpaperState,
     pub(crate) icons: Arc<icons_ui::IconManager>,
     pub(crate) integration: integration::Integration,
+    /// The menu bar: its menus, the built menu of each while it is open, and which one is open.
+    pub(crate) menu_defs: Vec<(&'static str, char, menus::MenuBuilder)>,
+    pub(crate) menu_slots: Vec<std::rc::Rc<std::cell::RefCell<Option<Entity<PopupMenu>>>>>,
+    pub(crate) open_menu: Option<usize>,
+    /// The window's own focus: shortcuts work from the first frame and after a menu or dialog closes.
+    pub(crate) focus: FocusHandle,
     pub(crate) window_hidden: bool,
     icon_repaint_at: Option<std::time::Instant>,
     sort_seen: u64,
@@ -211,6 +217,8 @@ impl RootView {
             _ => (160.0, 170.0),
         };
         let me = cx.entity();
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let icons = {
             let root = app.themes_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
             let threads = app.controller.deps().settings.get_int("io_threads", 4).clamp(1, 32) as usize;
@@ -227,7 +235,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, focus: focus.clone(), window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -742,6 +750,7 @@ impl Render for RootView {
             .text_color(t.text)
             .text_size(px(self.font_px))
             .key_context("Root")
+            .track_focus(&self.focus)
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                 if this.viz_drag.is_some() {
                     this.drag_viz(ev.position.x.into());
@@ -792,6 +801,12 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
             .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
+            .on_action(cx.listener(|this, _: &MenuFile, w, cx| this.open_menu_later(0, w, cx)))
+            .on_action(cx.listener(|this, _: &MenuView, w, cx| this.open_menu_later(1, w, cx)))
+            .on_action(cx.listener(|this, _: &MenuServices, w, cx| this.open_menu_later(2, w, cx)))
+            .on_action(cx.listener(|this, _: &MenuPlayback, w, cx| this.open_menu_later(3, w, cx)))
+            .on_action(cx.listener(|this, _: &MenuTools, w, cx| this.open_menu_later(4, w, cx)))
+            .on_action(cx.listener(|this, _: &MenuHelp, w, cx| this.open_menu_later(5, w, cx)))
             .on_action(cx.listener(|this, _: &VolumeUp, w, cx| this.nudge_volume(5, w, cx)))
             .on_action(cx.listener(|this, _: &VolumeDown, w, cx| this.nudge_volume(-5, w, cx)))
             .child(menubar)
@@ -835,6 +850,13 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-.", StopPlayback, None),
             KeyBinding::new("ctrl-space", TogglePlay, None),
             KeyBinding::new("ctrl-p", TogglePlay, None),
+            KeyBinding::new("alt-f", MenuFile, None),
+            KeyBinding::new("f10", MenuFile, None),
+            KeyBinding::new("alt-v", MenuView, None),
+            KeyBinding::new("alt-s", MenuServices, None),
+            KeyBinding::new("alt-p", MenuPlayback, None),
+            KeyBinding::new("alt-t", MenuTools, None),
+            KeyBinding::new("alt-h", MenuHelp, None),
             KeyBinding::new("ctrl-up", VolumeUp, None),
             KeyBinding::new("ctrl-down", VolumeDown, None),
             KeyBinding::new("escape", ClearSearch, Some("Root")),
