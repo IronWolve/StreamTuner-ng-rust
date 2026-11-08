@@ -1,0 +1,17 @@
+StreamTuner-ng
+Copyright 2026 IronWolve
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+A Rust port of the earlier Python application of the same name.
+
+Separately licensed runtime components include:
+  - libmpv and the FFmpeg libraries inside it: LGPL-2.1-or-later. libmpv is shipped as its own shared library next to
+    the program (libmpv-2.dll on Windows, libmpv.so.2 on Linux) so it can be replaced; it is built without GPL,
+    version-3 or non-free parts. The corresponding source and the exact build recipe accompany each release.
+  - GPUI and GPUI Kit: Apache-2.0.
+  - Root certificates (webpki-roots): MPL-2.0 / CDLA-Permissive-2.0.
+  - Other Rust crates: their respective licences (see Cargo.lock for the exact set).
+
+Nothing in the application licence restricts modifications or reverse engineering permitted by the licences of these
+components.

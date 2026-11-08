@@ -46,8 +46,31 @@ fn main() -> ExitCode {
             return ExitCode::from(e.exit_code() as u8);
         }
     };
+    install_panic_hook(&data.root);
     if selftest {
         return st_app::desktop::selftest(&args, data);
     }
     st_app::desktop::run(data)
+}
+
+/// A bounded, best-effort panic line in `logs/panic.log` (always on, 256 KiB with one rotation); never aborts or blocks.
+fn install_panic_hook(root: &std::path::Path) {
+    use std::io::Write;
+    let dir = root.join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        let line = format!("{} panic: {info}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+        if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+            let _ = std::fs::rename(&path, dir.join("panic.1.log"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(redact(&line).as_bytes());
+        }
+        eprintln!("{}", redact(&line));
+    }));
+}
+
+fn redact(s: &str) -> String {
+    st_core::security::redact_text(s, &[])
 }
