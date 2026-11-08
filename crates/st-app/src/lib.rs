@@ -10,6 +10,8 @@ pub mod icons;
 pub mod list_providers;
 pub mod memcache;
 pub mod selftest;
+pub mod songlog;
+pub mod songs;
 pub mod pool;
 
 pub use controller::{arrange_categories, Controller, Deps, SearchScope, ServiceEntry, View, LISTENERS_CATEGORY};

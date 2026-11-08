@@ -74,6 +74,17 @@ impl std::fmt::Display for NetError {
 
 impl std::error::Error for NetError {}
 
+/// Decides, as the body arrives, that enough of it has been read: given the response headers and the body so far, true
+/// ends the read quietly (a live stream never ends by itself).
+#[derive(Clone)]
+pub struct StopWhen(pub Arc<dyn Fn(&[(String, String)], &[u8]) -> bool + Send + Sync>);
+
+impl std::fmt::Debug for StopWhen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StopWhen")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RequestOptions {
     pub method: Method,
@@ -86,6 +97,8 @@ pub struct RequestOptions {
     pub follow_redirects: bool,
     /// Read only the status and headers and close (Live365 stream probes); a 4xx/5xx is not an error here.
     pub header_only: bool,
+    /// Read the body only until this says there is enough (stream metadata); the result is not an error.
+    pub stop_when: Option<StopWhen>,
     /// Return a 4xx/5xx response (with its body) instead of an error; used by the fixture capture tool.
     pub allow_error_status: bool,
     pub provider: Option<String>,
@@ -105,6 +118,7 @@ impl Default for RequestOptions {
             max_bytes: MAX_BYTES,
             follow_redirects: true,
             header_only: false,
+            stop_when: None,
             allow_error_status: false,
             provider: None,
             cancel: None,
@@ -330,6 +344,9 @@ impl HttpService {
                     break;
                 }
                 body.extend_from_slice(&buf[..n]);
+                if opts.stop_when.as_ref().is_some_and(|s| (s.0)(&hdrs, &body)) {
+                    break;
+                }
                 if body.len() as u64 > opts.max_bytes {
                     return Err(NetError::Value("Response exceeds the size limit".into()));
                 }

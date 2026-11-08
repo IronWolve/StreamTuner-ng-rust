@@ -178,7 +178,9 @@ pub struct Controller {
     play_started: Option<Instant>,
     pending_play: bool,
     last_np: String,
-    pub song_history: Vec<(String, String)>,
+    /// Songs heard, newest first, saved in the data folder; `song_rev` changes whenever the list does.
+    pub song_history: Vec<crate::songlog::SongEntry>,
+    pub song_rev: u64,
     meter_on: bool,
     status_expires: Option<Instant>,
     all: Option<AllSearch>,
@@ -288,6 +290,7 @@ impl Controller {
             rows_append_rev: u64::MAX,
             in_search: false,
         };
+        let song_history = crate::songlog::load(d.files.root());
         let mut c = Controller {
             d,
             tx,
@@ -312,7 +315,8 @@ impl Controller {
             play_started: None,
             pending_play: false,
             last_np: String::new(),
-            song_history: Vec::new(),
+            song_history,
+            song_rev: 0,
             meter_on: false,
             status_expires: None,
             all: None,
@@ -1176,6 +1180,30 @@ impl Controller {
         }
     }
 
+    /// Save the song history in the background.
+    fn save_songs(&self) {
+        let (root, list) = (self.d.files.root().to_path_buf(), self.song_history.clone());
+        let _ = self.cache.submit(1, move || {
+            let _ = crate::songlog::save(&root, &list);
+        });
+    }
+
+    /// Forget every song.
+    pub fn clear_song_history(&mut self) {
+        self.song_history.clear();
+        self.song_rev += 1;
+        self.save_songs();
+    }
+
+    /// Forget one entry.
+    pub fn remove_song(&mut self, at: i64, song: &str, station: &str) {
+        if let Some(i) = self.song_history.iter().position(|e| e.at == at && e.song == song && e.station == station) {
+            self.song_history.remove(i);
+            self.song_rev += 1;
+            self.save_songs();
+        }
+    }
+
     /// Options: Clear icon cache. Every regular file directly inside `icons/` goes except `.nobackup`.
     pub fn clear_icon_cache(&mut self) -> usize {
         let dir = self.d.files.root().join("icons");
@@ -1743,16 +1771,23 @@ impl Controller {
             self.notify(&t, &station);
         }
         self.discord_queue(DiscordAction::Update { details: t.clone(), state: station, reset: false });
-        let site = self.view.playing.as_ref().map(|p| (p.row.title.clone(), self.title_of(&p.source))).map(|(station, service)| match (station.is_empty(), service.is_empty()) {
-            (false, false) => format!("{station} ({service})"),
-            (false, true) => station,
-            _ => service,
-        });
-        let site = site.unwrap_or_default();
-        // a new entry is dropped only when both the song and the site equal the newest entry
-        if self.song_history.first() != Some(&(t.clone(), site.clone())) {
-            self.song_history.insert(0, (t.clone(), site));
-            self.song_history.truncate(500);
+        if let Some(p) = self.view.playing.as_ref() {
+            let entry = crate::songlog::SongEntry {
+                song: t.clone(),
+                station: p.row.title.clone(),
+                source: self.title_of(&p.source),
+                cid: p.source.clone(),
+                url: p.row.url.clone(),
+                listformat: p.row.listformat.clone(),
+                at: crate::songlog::now_secs(),
+            };
+            // a new entry is dropped only when both the song and the station equal the newest entry
+            if !self.song_history.first().is_some_and(|f| f.song == entry.song && f.station == entry.station) {
+                self.song_history.insert(0, entry);
+                self.song_history.truncate(crate::songlog::MAX);
+                self.song_rev += 1;
+                self.save_songs();
+            }
         }
         if let Some(p) = &mut self.view.playing {
             p.row.playing = t.clone();

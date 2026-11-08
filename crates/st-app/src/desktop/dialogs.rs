@@ -214,7 +214,8 @@ impl RootView {
     }
 
     pub(crate) fn song_history_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let rows = self.app.controller.song_history.clone();
+        // the old plain table: song and "station (feed)"; the history keeps more (time, artist, title, how to replay)
+        let rows: Vec<(String, String)> = self.app.controller.song_history.iter().map(|e| (e.song.clone(), format!("{} ({})", e.station, e.source))).collect();
         let me = cx.entity();
         let mut spec = self.dialog_spec("song-history", "Song History", (720.0, 520.0), (480.0, 300.0));
         spec.scroll = false;
@@ -306,43 +307,62 @@ impl RootView {
             let cols: Vec<st_core::ExtraColumn> = host.ids().iter().filter_map(|id| host.meta(id)).flat_map(|m| m.extra_columns).collect();
             (cols.iter().map(|c| (c.key.clone(), c.label.clone())).collect(), cols.iter().filter(|c| c.kind == st_core::ExtraKind::Date).map(|c| c.key.clone()).collect())
         };
+        let font_px = self.font_px;
         let title = if row.title.is_empty() { "Station".to_string() } else { row.title.clone() };
         let mut spec = self.dialog_spec("station-info", title, (620.0, 480.0), (380.0, 260.0));
         spec.reuse = Reuse::Replace;
-        dialogwin::open(cx, spec, move |_window, _cx| -> Builder {
-            Box::new(move |_w, cx| {
-                let t = tokens(cx).clone();
-                let codec = row.format.replace("audio/", "").replace("mpeg", "mp3");
-                let bitcodec = [if row.bitrate > 0 { format!("{}k", row.bitrate) } else { String::new() }, codec].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
-                let mut items: Vec<(String, String)> = vec![
-                    ("Name".into(), row.title.clone()),
-                    ("Description".into(), row.description.clone()),
-                    ("Now Playing".into(), row.playing.clone()),
-                    ("Genre".into(), row.genre.clone()),
-                    ("Bitrate / Codec".into(), bitcodec),
-                    ("Country".into(), row.country.clone()),
-                    ("Listeners".into(), if row.listeners > 0 { st_core::compat::thousands(row.listeners as u64) } else { String::new() }),
-                    ("Votes".into(), if row.votes > 0 { st_core::compat::thousands(row.votes as u64) } else { String::new() }),
-                ];
-                for (k, v) in &row.extra {
-                    let label = labels.get(k).cloned().unwrap_or_else(|| st_core::compat::title_case(&k.replace('_', " ")));
-                    let text = match v {
-                        st_core::ExtraValue::Text(s) if dates.contains(k) => st_ui::table::local_time(s),
-                        st_core::ExtraValue::Text(s) => s.clone(),
-                        st_core::ExtraValue::Int(i) => i.to_string(),
-                        st_core::ExtraValue::Float(f) => f.to_string(),
-                    };
-                    items.push((label, text));
-                }
-                items.push(("Homepage".into(), redact_url(&row.homepage)));
-                items.push(("URL".into(), redact_url(&row.url)));
-                let grid = div().flex().flex_col().gap_1().children(items.into_iter().filter(|(_, v)| !v.trim().is_empty()).map(|(k, v)| {
-                    div().flex().flex_row().gap_4().child(div().w(px(130.0)).flex_none().font_weight(FontWeight::BOLD).text_color(t.text).child(k)).child(div().flex_1().child(v))
+        dialogwin::open(cx, spec, move |window, cx| -> Builder {
+            let codec = row.format.replace("audio/", "").replace("mpeg", "mp3");
+            let bitcodec = [if row.bitrate > 0 { format!("{}k", row.bitrate) } else { String::new() }, codec].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
+            let mut items: Vec<(String, String)> = vec![
+                ("Name".into(), row.title.clone()),
+                ("Description".into(), row.description.clone()),
+                ("Now Playing".into(), row.playing.clone()),
+                ("Genre".into(), row.genre.clone()),
+                ("Bitrate / Codec".into(), bitcodec),
+                ("Country".into(), row.country.clone()),
+                ("Listeners".into(), if row.listeners > 0 { st_core::compat::thousands(row.listeners as u64) } else { String::new() }),
+                ("Votes".into(), if row.votes > 0 { st_core::compat::thousands(row.votes as u64) } else { String::new() }),
+            ];
+            for (k, v) in &row.extra {
+                let label = labels.get(k).cloned().unwrap_or_else(|| st_core::compat::title_case(&k.replace('_', " ")));
+                let text = match v {
+                    st_core::ExtraValue::Text(s) if dates.contains(k) => st_ui::table::local_time(s),
+                    st_core::ExtraValue::Text(s) => s.clone(),
+                    st_core::ExtraValue::Int(i) => i.to_string(),
+                    st_core::ExtraValue::Float(f) => f.to_string(),
+                };
+                items.push((label, text));
+            }
+            items.push(("Homepage".into(), redact_url(&row.homepage)));
+            items.push(("URL".into(), redact_url(&row.url)));
+            items.retain(|(_, v)| !v.trim().is_empty());
+            // every value is read-only text that can be selected with the mouse and copied (Ctrl+C or right-click)
+            let fields: Vec<(String, Entity<TextareaState>)> = items
+                .iter()
+                .map(|(k, v)| {
+                    let state = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8));
+                    state.update(cx, |s, cx| s.set_value(v.clone(), window, cx));
+                    (k.clone(), state)
+                })
+                .collect();
+            let all = items.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
+            let url = redact_url(&row.url);
+            Box::new(move |_w, _cx| {
+                let (all, url) = (all.clone(), url.clone());
+                let grid = div().flex().flex_col().gap_1().children(fields.iter().map(|(k, state)| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_4()
+                        .child(div().w(px(130.0)).flex_none().pt(px(6.0)).font_weight(FontWeight::BOLD).child(k.clone()))
+                        .child(div().flex_1().min_w(px(0.0)).text_size(px(font_px)).child(Textarea::new(state).readonly(true).appearance(false).bordered(false)))
                 }));
-                let url = redact_url(&row.url);
                 Parts {
                     body: grid.into_any_element(),
                     footer: Some(buttons(vec![
+                        Button::new("si-copy-all").label("Copy all").tooltip("Copy every line").on_click(move |_, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))).into_any_element(),
                         Button::new("si-copy").label("Copy URL").on_click(move |_, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))).into_any_element(),
                         close_button("si-close").into_any_element(),
                     ])),

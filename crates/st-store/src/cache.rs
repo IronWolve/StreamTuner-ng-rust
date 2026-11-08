@@ -91,6 +91,19 @@ impl DiskCache {
         Ok(())
     }
 
+    /// Every list saved on disk as `(feed id, category)`, read from each file's header without loading its stations (the
+    /// categories file of a feed is left out). For "Reload all".
+    pub fn entries(&self) -> Vec<(String, String)> {
+        self.files(None)
+            .into_iter()
+            .filter_map(|p| {
+                let file = fs::File::open(&p).ok()?;
+                read_head(std::io::BufReader::new(file))
+            })
+            .filter(|(_, cat)| cat != CATEGORIES_KEY)
+            .collect()
+    }
+
     /// Cache files this app generated: `<valid id>__<16 lowercase hex>.json`, regular, not symlinks.
     fn files(&self, cid: Option<&str>) -> Vec<PathBuf> {
         let Ok(rd) = fs::read_dir(&self.dir) else { return Vec::new() };
@@ -187,4 +200,33 @@ impl DiskCache {
     pub fn clear_channel(&self, cid: &str) -> usize {
         self.files(Some(cid)).into_iter().filter(|p| fs::remove_file(p).is_ok()).count()
     }
+}
+
+/// `(cid, cat)` of a cache file, skipping its stations without building them.
+fn read_head<R: std::io::Read>(reader: R) -> Option<(String, String)> {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    struct Head;
+    impl<'de> Visitor<'de> for Head {
+        type Value = (String, String);
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a cache file")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Self::Value, A::Error> {
+            let (mut cid, mut cat) = (None, None);
+            while let Some(key) = map.next_key::<String>()? {
+                match key.as_str() {
+                    "cid" => cid = Some(map.next_value::<String>()?),
+                    "cat" => cat = Some(map.next_value::<String>()?),
+                    _ => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            match (cid, cat) {
+                (Some(a), Some(b)) => Ok((a, b)),
+                _ => Err(serde::de::Error::custom("not a cache file")),
+            }
+        }
+    }
+    serde_json::Deserializer::from_reader(reader).deserialize_map(Head).ok()
 }

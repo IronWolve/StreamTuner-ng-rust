@@ -146,6 +146,13 @@ impl RootView {
                 let r6 = r.clone();
                 let (m7, r7) = (m.clone(), r.clone());
                 let (m5, r5) = (m.clone(), r.clone());
+                // the song: the live track when this is the station that is playing, else what its list says is on now
+                let song = match m.read(cx).app.controller.view.playing.as_ref() {
+                    Some(p) if p.row.url == r.url && !p.row.playing.is_empty() => p.row.playing.clone(),
+                    _ => r.playing.clone(),
+                };
+                let m8 = m.clone();
+                let song8 = song.clone();
                 let mut menu = menu
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Play").on_click(move |_e, _w, cx| {
                         m1.update(cx, |t, cx| {
@@ -168,6 +175,18 @@ impl RootView {
                             cx.notify();
                         })
                     }))
+                    ;
+                // only a station that has a song gets the item: each feed differs, and many have no Now Playing
+                if !song.is_empty() {
+                    menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Copy song").on_click(move |_e, _w, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(song8.clone()));
+                        m8.update(cx, |t, cx| {
+                            t.app.controller.set_status("Song copied", false, Some(3));
+                            cx.notify();
+                        })
+                    }));
+                }
+                let mut menu = menu
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
                         let row = r6.clone();
                         m4.update(cx, |t, cx| t.station_info_dialog(row, window, cx));
