@@ -6459,6 +6459,7 @@ dependencies = [
 name = "st-app"
 version = "2.0.1"
 dependencies = [
+ "embed-resource",
  "global-hotkey",
  "gpui-kit",
  "image",
