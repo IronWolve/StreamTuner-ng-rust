@@ -105,12 +105,16 @@ fn parse_utc(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok().map(|n| n.and_utc())
 }
 
-/// A moment in a given time zone as people read it: `2026-11-06 1:45PM`.
+/// A moment in a given time zone as people read it: `2026-11-06 1:45 PM`. A one-digit hour gets a figure space (as wide as
+/// a digit) in front, so the minutes of a column of times line up.
 pub fn format_time_in<Tz: chrono::TimeZone>(text: &str, tz: &Tz) -> Option<String>
 where
     Tz::Offset: std::fmt::Display,
 {
-    Some(parse_utc(text)?.with_timezone(tz).format("%Y-%m-%d %-I:%M%p").to_string())
+    let d = parse_utc(text)?.with_timezone(tz);
+    let hour = d.format("%-I").to_string();
+    let pad = if hour.len() == 1 { "\u{2007}" } else { "" };
+    Some(format!("{} {pad}{hour}{}", d.format("%Y-%m-%d"), d.format(":%M %p")))
 }
 
 /// A moment in the time zone of the computer it is shown on; text that is not a moment is shown as it came.
