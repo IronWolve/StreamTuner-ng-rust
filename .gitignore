@@ -13,6 +13,7 @@
 !crates/
 !crates/*/
 !crates/*/Cargo.toml
+!crates/*/build.rs
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
