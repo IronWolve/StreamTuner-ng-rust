@@ -101,10 +101,12 @@ fn handle(title: SharedString, pos: DragPos) -> impl IntoElement {
         .child(title)
 }
 
-/// Give a dialog its draggable title and apply the position it has been dragged to.
-pub(crate) fn movable(dialog: Dialog, title: impl Into<SharedString>, pos: &DragPos) -> Dialog {
+/// Give a dialog its draggable title and its border, and apply the position it has been dragged to.
+pub(crate) fn movable(dialog: Dialog, title: impl Into<SharedString>, pos: &DragPos, cx: &App) -> Dialog {
     let (x, y) = pos.offset();
-    dialog.title(handle(title.into(), pos.clone())).relative().left(px(x)).top(px(y))
+    // a two-pixel line in the theme's accent colour, so the card stands out from the window behind it
+    let line = st_ui::tokens(cx).accent;
+    dialog.title(handle(title.into(), pos.clone())).relative().left(px(x)).top(px(y)).border_2().border_color(line)
 }
 
 #[cfg(test)]

@@ -242,9 +242,9 @@ impl RootView {
         let window_w: f32 = window.viewport_size().width.into();
         let card_w = (window_w * 0.7).clamp(640.0, 900.0);
         let pos = DragPos::default();
-        window.open_dialog(cx, move |dialog, _w, _cx| {
+        window.open_dialog(cx, move |dialog, _w, cx| {
             let clear = view.clone();
-            movable(dialog, format!("Fields \u{2014} {title}"), &pos).w(px(card_w)).child(view.clone()).footer(
+            movable(dialog, format!("Fields \u{2014} {title}"), &pos, cx).w(px(card_w)).child(view.clone()).footer(
                 DialogFooter::new()
                     .child(Button::new("fld-clear").label("Clear filters").on_click(move |_, window, cx| clear.update(cx, |v, cx| v.clear(window, cx))))
                     .child(Button::new("fld-close").label("Close").on_click(move |_, window, cx| window.close_dialog(cx))),

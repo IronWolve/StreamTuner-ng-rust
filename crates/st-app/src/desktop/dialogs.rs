@@ -182,9 +182,9 @@ impl RootView {
         let focus = input.clone();
         window.defer(cx, move |window, cx| focus.update(cx, |i, cx| i.focus(window, cx)));
         let pos = DragPos::default();
-        window.open_dialog(cx, move |dialog, _w, _cx| {
+        window.open_dialog(cx, move |dialog, _w, cx| {
             let submit = submit.clone();
-            movable(dialog, "Open Location", &pos).w(px(454.0)).child(div().flex().flex_col().gap_2().child("Enter a stream URL to play:").child(div().min_w(px(400.0)).child(Input::new(&input))).child(problem.clone())).footer(
+            movable(dialog, "Open Location", &pos, cx).w(px(454.0)).child(div().flex().flex_col().gap_2().child("Enter a stream URL to play:").child(div().min_w(px(400.0)).child(Input::new(&input))).child(problem.clone())).footer(
                 DialogFooter::new().child(cancel_button("ol-cancel")).child(Button::new("ol-ok").label("Play").primary().on_click(move |_, window, cx| submit(window, cx))),
             )
         });
@@ -210,7 +210,7 @@ impl RootView {
         let focus_name = body.read(cx).name.clone();
         window.defer(cx, move |window, cx| focus_name.update(cx, |i, cx| i.focus(window, cx)));
         let pos = DragPos::default();
-        window.open_dialog(cx, move |dialog, _w, _cx| movable(dialog, "Add Stations to Local", &pos).w(px(540.0)).child(body.clone()));
+        window.open_dialog(cx, move |dialog, _w, cx| movable(dialog, "Add Stations to Local", &pos, cx).w(px(540.0)).child(body.clone()));
     }
 
     pub(crate) fn song_history_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,9 +218,9 @@ impl RootView {
         let body = cx.new(|_| SongTable { rows });
         let me = cx.entity();
         let pos = DragPos::default();
-        window.open_dialog(cx, move |dialog, _w, _cx| {
+        window.open_dialog(cx, move |dialog, _w, cx| {
             let (b1, b2, me) = (body.clone(), body.clone(), me.clone());
-            movable(dialog, "Song History", &pos).w(px(700.0)).child(body.clone()).footer(
+            movable(dialog, "Song History", &pos, cx).w(px(700.0)).child(body.clone()).footer(
                 DialogFooter::new()
                     .child(Button::new("sh-copy").label("Copy").tooltip("Copy the table as CSV").on_click(move |_, _w, cx| {
                         let mut s = String::from("Song,Site\r\n");
@@ -248,7 +248,7 @@ impl RootView {
         let pos = DragPos::default();
         window.open_dialog(cx, move |dialog, _w, cx| {
             let t = tokens(cx).clone();
-            movable(dialog, "About", &pos).w(px(447.0)).child(
+            movable(dialog, "About", &pos, cx).w(px(447.0)).child(
                 div()
                     .flex()
                     .flex_col()
@@ -278,7 +278,7 @@ impl RootView {
         if let Some(window) = cx.active_window() {
             let _ = window.update(cx, |_, window, cx| {
                 let pos = DragPos::default();
-                window.open_dialog(cx, move |dialog, _w, _cx| movable(dialog, title.clone(), &pos).w(px(420.0)).child(div().child(text.clone())).footer(DialogFooter::new().child(close_button("info-close"))));
+                window.open_dialog(cx, move |dialog, _w, cx| movable(dialog, title.clone(), &pos, cx).w(px(420.0)).child(div().child(text.clone())).footer(DialogFooter::new().child(close_button("info-close"))));
             });
         }
     }
@@ -320,7 +320,7 @@ impl RootView {
             }));
             let url = redact_url(&row.url);
             let title = if row.title.is_empty() { "Station".to_string() } else { row.title.clone() };
-            movable(dialog, title, &pos).w(px(560.0)).child(grid).footer(DialogFooter::new().child(Button::new("si-copy").label("Copy URL").on_click(move |_, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())))).child(close_button("si-close")))
+            movable(dialog, title, &pos, cx).w(px(560.0)).child(grid).footer(DialogFooter::new().child(Button::new("si-copy").label("Copy URL").on_click(move |_, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone())))).child(close_button("si-close")))
         });
     }
 
@@ -337,7 +337,7 @@ impl RootView {
             let text = shown.read(cx).text.clone();
             let body = div().id("plugin-log").min_h(px(300.0)).max_h(px(380.0)).w_full().overflow_scroll().font_family("monospace").text_color(t.text).whitespace_nowrap().child(if text.is_empty() { empty.to_string() } else { text.clone() });
             let (shown_copy, shown_clear, host_clear, cid_clear) = (shown.clone(), shown.clone(), host.clone(), cid.clone());
-            movable(dialog, format!("{title} \u{2014} log"), &pos).w(px(740.0)).child(body).footer(
+            movable(dialog, format!("{title} \u{2014} log"), &pos, cx).w(px(740.0)).child(body).footer(
                 DialogFooter::new()
                     .child(Button::new("pl-copy").label("Copy").on_click(move |_, _w, cx| {
                         let t = shown_copy.read(cx).text.clone();
@@ -385,9 +385,9 @@ impl RootView {
         let focus = input.clone();
         window.defer(cx, move |window, cx| focus.update(cx, |i, cx| i.focus(window, cx)));
         let pos = DragPos::default();
-        window.open_dialog(cx, move |dialog, _w, _cx| {
+        window.open_dialog(cx, move |dialog, _w, cx| {
             let save = save.clone();
-            movable(dialog, label.clone(), &pos).w(px(420.0)).child(div().flex().flex_col().gap_2().child(format!("{label}:")).child(Input::new(&input))).footer(DialogFooter::new().child(cancel_button("sec-cancel")).child(Button::new("sec-ok").label("OK").primary().on_click(move |_, window, cx| save(window, cx))))
+            movable(dialog, label.clone(), &pos, cx).w(px(420.0)).child(div().flex().flex_col().gap_2().child(format!("{label}:")).child(Input::new(&input))).footer(DialogFooter::new().child(cancel_button("sec-cancel")).child(Button::new("sec-ok").label("OK").primary().on_click(move |_, window, cx| save(window, cx))))
         });
     }
 
@@ -400,9 +400,9 @@ impl RootView {
         let window_w: f32 = window.viewport_size().width.into();
         let card_w = (window_w * 0.72).clamp(740.0, 1000.0);
         let pos = DragPos::default();
-        window.open_dialog(cx, move |dialog, _w, _cx| {
+        window.open_dialog(cx, move |dialog, _w, cx| {
             let v = v2.clone();
-            movable(dialog, "Options", &pos).w(px(card_w)).child(view.clone()).footer(DialogFooter::new().child(Button::new("op-close").label("Close").on_click(move |_, window, cx| {
+            movable(dialog, "Options", &pos, cx).w(px(card_w)).child(view.clone()).footer(DialogFooter::new().child(Button::new("op-close").label("Close").on_click(move |_, window, cx| {
                 v.update(cx, |o, cx| o.save_key(cx));
                 window.close_dialog(cx);
             })))
