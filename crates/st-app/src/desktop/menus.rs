@@ -251,6 +251,7 @@ pub(crate) fn open_menu(me: &Me, i: usize, window: &mut Window, cx: &mut App) {
         })
         .detach();
     *slot.borrow_mut() = Some(menu);
+    me.read(cx).menu_focus[i].set(true);
     me.update(cx, |_, cx| cx.notify());
 }
 
@@ -291,6 +292,7 @@ impl RootView {
         let mut bar = div().h(px(super::MENU_H)).w_full().flex().items_center().px_1().bg(t.panel2).text_color(t.text);
         for (i, (label, key, _)) in self.menu_defs.iter().enumerate() {
             let slot = self.menu_slots[i].clone();
+            let pending = self.menu_focus[i].clone();
             let (me_change, me_hover) = (me.clone(), me.clone());
             let trigger = Button::new(("m-top", i)).ghost().child(mnemonic_label(label, *key)).on_hover(move |hovered: &bool, window, cx| {
                 // while one menu is open, moving onto another switches to it
@@ -311,8 +313,14 @@ impl RootView {
                     }
                 })
                 .trigger(trigger)
-                .content(move |_, _, _| match slot.borrow().clone() {
-                    Some(m) => m.into_any_element(),
+                .content(move |_, window, cx| match slot.borrow().clone() {
+                    Some(m) => {
+                        // the popover takes the keyboard when it opens; the menu needs it for the arrow keys
+                        if pending.replace(false) {
+                            m.focus_handle(cx).focus(window, cx);
+                        }
+                        m.into_any_element()
+                    }
                     None => div().into_any_element(),
                 });
             bar = bar.child(popover);

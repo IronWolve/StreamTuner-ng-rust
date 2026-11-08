@@ -87,6 +87,8 @@ pub struct RootView {
     pub(crate) menu_defs: Vec<(&'static str, char, menus::MenuBuilder)>,
     pub(crate) menu_slots: Vec<std::rc::Rc<std::cell::RefCell<Option<Entity<PopupMenu>>>>>,
     pub(crate) open_menu: Option<usize>,
+    /// Set when a menu was just built: its first frame hands it the keyboard.
+    pub(crate) menu_focus: Vec<std::rc::Rc<std::cell::Cell<bool>>>,
     /// The window's own focus: shortcuts work from the first frame and after a menu or dialog closes.
     pub(crate) focus: FocusHandle,
     pub(crate) window_hidden: bool,
@@ -235,7 +237,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, focus: focus.clone(), window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -801,6 +803,17 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
             .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
+            .on_action(cx.listener(|this, _: &gpui_kit::base::actions::SelectLeft, w, cx| {
+                // a top-level menu passes Left and Right up when it has no submenu to move into
+                match this.open_menu {
+                    Some(i) => this.open_menu_later((i + 5) % 6, w, cx),
+                    None => cx.propagate(),
+                }
+            }))
+            .on_action(cx.listener(|this, _: &gpui_kit::base::actions::SelectRight, w, cx| match this.open_menu {
+                Some(i) => this.open_menu_later((i + 1) % 6, w, cx),
+                None => cx.propagate(),
+            }))
             .on_action(cx.listener(|this, _: &MenuFile, w, cx| this.open_menu_later(0, w, cx)))
             .on_action(cx.listener(|this, _: &MenuView, w, cx| this.open_menu_later(1, w, cx)))
             .on_action(cx.listener(|this, _: &MenuServices, w, cx| this.open_menu_later(2, w, cx)))
