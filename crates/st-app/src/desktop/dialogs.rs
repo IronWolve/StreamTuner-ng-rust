@@ -1,5 +1,6 @@
-//! Dialogs (plan 4.13): Open Location, Add Stations to Local, Station Info, Song History, About, Plugin log, the info
-//! popup and the Options window. Each is a window of its own (`dialogwin`); one with changing content is a small view.
+//! Dialogs (plan 4.13): Open Location, Add Stations to Local, Station Info, About, Plugin log, the info popup and the
+//! Options window (Song History is in `songs_ui`). Each is a window of its own (`dialogwin`); one with changing content
+//! is a small view.
 
 use super::dialogwin::{self, buttons, Builder, Parts, Reuse};
 use super::options::OptionsView;
@@ -38,25 +39,6 @@ fn close_button(id: &'static str) -> Button {
 
 fn cancel_button(id: &'static str) -> Button {
     Button::new(id).label("Cancel").on_click(|_, window, _| window.remove_window())
-}
-
-/// Song History's table: newest first, a snapshot taken when the dialog opened.
-struct SongTable {
-    rows: Vec<(String, String)>,
-}
-
-impl Render for SongTable {
-    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx).clone();
-        div()
-            .id("song-history")
-            .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .child(div().flex().flex_row().gap_4().py_1().font_weight(FontWeight::BOLD).child(div().flex_1().child("Song")).child(div().w(px(200.0)).child("Site")))
-            .children(self.rows.iter().map(|(song, site)| div().flex().flex_row().gap_4().py_1().child(div().flex_1().child(song.clone())).child(div().w(px(200.0)).text_color(t.dim).child(site.clone())).into_any_element()))
-    }
 }
 
 /// The body of Add Stations to Local: a single URL or a list, switched by a checkbox.
@@ -210,47 +192,6 @@ impl RootView {
             }
             window.defer(cx, move |window, cx| name_in.update(cx, |i, cx| i.focus(window, cx)));
             Box::new(move |_w, _cx| Parts { body: body.clone().into_any_element(), footer: None })
-        });
-    }
-
-    pub(crate) fn song_history_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        // the old plain table: song and "station (feed)"; the history keeps more (time, artist, title, how to replay)
-        let rows: Vec<(String, String)> = self.app.controller.song_history.iter().map(|e| (e.song.clone(), format!("{} ({})", e.station, e.source))).collect();
-        let me = cx.entity();
-        let mut spec = self.dialog_spec("song-history", "Song History", (720.0, 520.0), (480.0, 300.0));
-        spec.scroll = false;
-        dialogwin::open(cx, spec, move |_window, cx| -> Builder {
-            let body = cx.new(|_| SongTable { rows });
-            Box::new(move |_w, _cx| {
-                let (b1, b2, me) = (body.clone(), body.clone(), me.clone());
-                Parts {
-                    body: body.clone().into_any_element(),
-                    footer: Some(buttons(vec![
-                        Button::new("sh-copy")
-                            .label("Copy")
-                            .tooltip("Copy the table as CSV")
-                            .on_click(move |_, _w, cx| {
-                                let mut s = String::from("Song,Site\r\n");
-                                for (song, site) in &b1.read(cx).rows {
-                                    s.push_str(&format!("{},{}\r\n", csv_cell(song), csv_cell(site)));
-                                }
-                                cx.write_to_clipboard(ClipboardItem::new_string(s));
-                            })
-                            .into_any_element(),
-                        Button::new("sh-clear")
-                            .label("Clear")
-                            .on_click(move |_, _w, cx| {
-                                me.update(cx, |r, _| r.app.controller.song_history.clear());
-                                b2.update(cx, |t, cx| {
-                                    t.rows.clear();
-                                    cx.notify();
-                                });
-                            })
-                            .into_any_element(),
-                        close_button("sh-close").into_any_element(),
-                    ])),
-                }
-            })
         });
     }
 
@@ -478,10 +419,6 @@ impl RootView {
             })
         });
     }
-}
-
-fn csv_cell(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
 }
 
 fn color(c: [u8; 3]) -> Hsla {
