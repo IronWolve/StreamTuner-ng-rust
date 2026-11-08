@@ -63,6 +63,54 @@ impl RootView {
         let is_fav: st_ui::table::FavFn = Arc::new(move |u: &str| fav_book.is_favorite(u));
         let table = cx.new(|cx| StationTable::new(is_fav, cx));
         cx.subscribe(&table, |this, _t, ev: &TableEvent, cx| this.on_table(ev, cx)).detach();
+        let me = cx.entity();
+        table.update(cx, |t, _| {
+            t.set_context_menu(std::rc::Rc::new(move |menu, row, _w, cx| {
+                let m = me.clone();
+                let r = row.clone();
+                let is_fav = m.read(cx).app.controller.is_favorite(&r.url);
+                let in_local = m.read(cx).app.controller.view.current_service.as_deref() == Some("local");
+                let (m1, r1) = (m.clone(), r.clone());
+                let (m2, r2) = (m.clone(), r.clone());
+                let (m3, r3) = (m.clone(), r.clone());
+                let (m4, r4) = (m.clone(), r.clone());
+                let (m5, r5) = (m.clone(), r.clone());
+                let mut menu = menu
+                    .item(gpui_kit::component::menu::PopupMenuItem::new("Play").on_click(move |_e, _w, cx| {
+                        m1.update(cx, |t, cx| {
+                            t.app.controller.play(&r1);
+                            cx.notify();
+                        })
+                    }))
+                    .item(gpui_kit::component::menu::PopupMenuItem::new(if is_fav { "Remove from Favorites" } else { "Add to Favorites" }).on_click(move |_e, _w, cx| {
+                        m2.update(cx, |t, cx| {
+                            t.app.controller.toggle_favorite(&r2);
+                            cx.notify();
+                        })
+                    }))
+                    .separator()
+                    .item(gpui_kit::component::menu::PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| {
+                        let text = st_core::security::redact_url(&r3.url);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        m3.update(cx, |t, cx| {
+                            t.app.controller.set_status("URL copied", false, Some(3));
+                            cx.notify();
+                        })
+                    }));
+                if !r.homepage.is_empty() {
+                    menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Open website").on_click(move |_e, _w, cx| cx.open_url(&r4.homepage)));
+                }
+                if in_local {
+                    menu = menu.separator().item(gpui_kit::component::menu::PopupMenuItem::new("Remove").on_click(move |_e, _w, cx| {
+                        m5.update(cx, |t, cx| {
+                            t.app.controller.remove_local(&r5.url);
+                            cx.notify();
+                        })
+                    }));
+                }
+                menu
+            }));
+        });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter stations, or press Enter to search the directory"));
         cx.subscribe(&search, |this, input, ev: &InputEvent, cx| match ev {
             InputEvent::Change => {
@@ -148,6 +196,18 @@ impl RootView {
             let _ = self.app.controller.deps().settings.set("theme", serde_json::Value::String(id.to_string()));
             cx.refresh_windows();
         }
+    }
+
+    /// Two level bars (left/right) with a peak tick, on a dB scale from -60 to 0 (plan 4.16, simplified).
+    fn vu_meter(t: &st_ui::Tokens, levels: Option<[f32; 4]>) -> impl IntoElement {
+        let [l, r, lp, rp] = levels.unwrap_or([-100.0; 4]);
+        let frac = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        let bar = |level: f32, peak: f32| {
+            let (w, p) = (frac(level) * 90.0, frac(peak) * 90.0);
+            let col = if level > -3.0 { color([205, 50, 45]) } else if level > -12.0 { color([210, 150, 60]) } else { color([80, 230, 150]) };
+            div().w(px(90.0)).h(px(6.0)).bg(t.groove).relative().child(div().absolute().left_0().top_0().h_full().w(px(w)).bg(col)).child(div().absolute().top_0().h_full().w(px(2.0)).left(px(p.min(88.0))).bg(t.text))
+        };
+        div().flex().flex_col().gap(px(2.0)).child(bar(l, lp)).child(bar(r, rp))
     }
 
     fn pane_header(t: &st_ui::Tokens, text: &str) -> impl IntoElement {
@@ -272,6 +332,7 @@ impl Render for RootView {
             })))
             .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(v.player_text.clone()))
             .child(div().text_color(t.dim).whitespace_nowrap().child(v.stream_info.clone()))
+            .when(v.visualization == "vu" && playing, |d| d.child(Self::vu_meter(&t, v.levels)))
             .child(div().w(px(120.0)).child(Slider::new(&self.volume)));
         let station_pane = div()
             .flex_1()

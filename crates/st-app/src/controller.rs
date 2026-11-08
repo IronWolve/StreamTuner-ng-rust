@@ -77,6 +77,8 @@ pub struct View {
     pub volume: u8,
     pub normalize: bool,
     pub no_engine: Option<String>,
+    pub levels: Option<[f32; 4]>,
+    pub visualization: String,
     pub extra_columns: Vec<st_core::ExtraColumn>,
 }
 
@@ -136,6 +138,7 @@ pub struct Controller {
     pending_play: bool,
     last_np: String,
     pub song_history: Vec<(String, String)>,
+    meter_on: bool,
     status_expires: Option<Instant>,
     pub view: View,
 }
@@ -192,6 +195,7 @@ impl Controller {
         let normalize = d.settings.get_bool("normalize", false);
         d.player.set_volume(volume as i32);
         d.player.set_normalize(normalize);
+        let visualization = d.settings.get_str("visualization", "vu");
         let no_engine = if d.player.available() { None } else { Some(d.player.error()) };
         let view = View {
             services: Vec::new(),
@@ -214,6 +218,8 @@ impl Controller {
             volume,
             normalize,
             no_engine: no_engine.clone(),
+            levels: None,
+            visualization,
             extra_columns: Vec::new(),
         };
         let mut c = Controller {
@@ -236,6 +242,7 @@ impl Controller {
             pending_play: false,
             last_np: String::new(),
             song_history: Vec::new(),
+            meter_on: false,
             status_expires: None,
             view,
         };
@@ -657,6 +664,23 @@ impl Controller {
             changed = true;
             self.handle(ev);
         }
+        // the meter reads the adapter's cached snapshot, only while a visualisation is on and a stream plays
+        let want = self.view.playing.is_some() && self.view.visualization != "off";
+        if want != self.meter_on {
+            self.meter_on = want;
+            self.d.player.set_meter(want);
+            if !want {
+                self.view.levels = None;
+                changed = true;
+            }
+        }
+        if want {
+            let lv = self.d.player.snapshot().levels;
+            if lv != self.view.levels {
+                self.view.levels = lv;
+                changed = true;
+            }
+        }
         changed
     }
 
@@ -972,6 +996,11 @@ impl Controller {
         self.view.playing = None;
         self.play_started = None;
         self.set_status("Stopped", false, None);
+    }
+
+    pub fn set_visualization(&mut self, mode: &str) {
+        self.view.visualization = mode.to_string();
+        let _ = self.d.settings.set("visualization", Value::String(mode.to_string()));
     }
 
     pub fn set_volume(&mut self, v: i32) {

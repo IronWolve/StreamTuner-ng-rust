@@ -2,8 +2,10 @@
 //! station URL; a permutation `order` maps displayed rows to `rows`, rebuilt when the data, sort or filter change.
 
 use crate::theme::tokens;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use std::rc::Rc;
 use st_core::pyutil::thousands;
 use st_core::security::redact_url;
 use st_core::{ExtraColumn, ExtraValue, Row};
@@ -62,6 +64,8 @@ pub enum TableEvent {
 }
 
 pub type FavFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// Builds the right-click menu of a row.
+pub type MenuFn = Rc<dyn Fn(PopupMenu, &Row, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 pub struct StationTable {
     rows: Arc<Vec<Row>>,
@@ -77,6 +81,7 @@ pub struct StationTable {
     is_fav: FavFn,
     visible_cols: Vec<String>,
     last_click: Option<(usize, std::time::Instant)>,
+    menu: Option<MenuFn>,
 }
 
 impl EventEmitter<TableEvent> for StationTable {}
@@ -106,7 +111,12 @@ impl StationTable {
             is_fav,
             visible_cols: Vec::new(),
             last_click: None,
+            menu: None,
         }
+    }
+
+    pub fn set_context_menu(&mut self, f: MenuFn) {
+        self.menu = Some(f);
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -364,7 +374,7 @@ impl Render for StationTable {
                         let url = r.url.clone();
                         let row_for_click = r.clone();
                         let row_for_ctx = r.clone();
-                        div()
+                        let el = div()
                             .id(("row", vi))
                             .flex()
                             .flex_row()
@@ -392,6 +402,14 @@ impl Render for StationTable {
                                     cx.emit(TableEvent::Context(row_for_ctx.clone(), ev.position));
                                 }),
                             )
+                            ;
+                        match this.menu.clone() {
+                            Some(f) => {
+                                let row = r.clone();
+                                el.context_menu(move |menu, window, cx| f(menu, &row, window, cx)).into_any_element()
+                            }
+                            None => el.into_any_element(),
+                        }
                     })
                     .collect::<Vec<_>>()
             }),
