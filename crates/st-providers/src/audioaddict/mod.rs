@@ -67,6 +67,7 @@ impl Default for AudioAddict {
 impl Provider for AudioAddict {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "AudioAddict");
+        m.set_fields(&["genre", "format", "description"]);
         m.description = "AudioAddict family \u{2014} DI.FM, RadioTunes, JazzRadio, RockRadio, ClassicalRadio, ZenRadio.".into();
         m.homepage = "https://www.audioaddict.com/".into();
         m.priority = Priority::Optional;

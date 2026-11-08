@@ -203,6 +203,7 @@ impl Default for TuneIn {
 impl Provider for TuneIn {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "TuneIn");
+        m.set_fields(&["bitrate", "format", "description", "playing"]);
         m.description = "TuneIn directory (OPML / Radio Time) \u{2014} global stations & shows.".into();
         m.homepage = "https://tunein.com/".into();
         m.priority = Priority::Standard;

@@ -233,7 +233,7 @@ impl RootView {
         let title = meta.as_ref().map(|m| m.title.clone()).unwrap_or_default();
         let extras = meta.map(|m| m.extra_columns).unwrap_or_default();
         let saved = self.field_filters.get(&cid).cloned().unwrap_or_default();
-        let offered: Vec<String> = self.table.read(cx).field_choices().into_iter().map(|(k, _, _)| k).collect();
+        let offered: Vec<String> = self.field_choices(cx).into_iter().map(|(k, _, _)| k).collect();
         let me = cx.entity();
         let mut spec = self.dialog_spec("fields", format!("Fields \u{2014} {title}"), (780.0, 640.0), (560.0, 360.0));
         spec.scroll = false;

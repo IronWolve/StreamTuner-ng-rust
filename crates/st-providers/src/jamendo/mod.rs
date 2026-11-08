@@ -45,6 +45,7 @@ fn first_text(v: &Value, key: &str) -> Option<String> {
 impl Provider for Jamendo {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "Jamendo");
+        m.set_fields(&["genre", "format"]);
         m.description = "Creative-Commons music radios \u{2014} free, artist-friendly.".into();
         m.homepage = "https://www.jamendo.com/".into();
         m.priority = Priority::Standard;

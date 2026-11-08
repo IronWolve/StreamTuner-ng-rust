@@ -192,6 +192,7 @@ impl Default for Shoutcast {
 impl Provider for Shoutcast {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "Shoutcast");
+        m.set_fields(&["genre", "bitrate", "format", "listeners", "playing"]);
         m.description = "Shoutcast directory \u{2014} with live listener counts.".into();
         m.homepage = "https://directory.shoutcast.com/".into();
         m.priority = Priority::Standard;

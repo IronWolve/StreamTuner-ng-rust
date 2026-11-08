@@ -289,6 +289,10 @@ impl RootView {
         if self.app.controller.view.current_service != self.extra_cid {
             self.extra_cid = self.app.controller.view.current_service.clone();
             self.apply_hidden_extra(cx);
+            if let Some(cid) = self.extra_cid.clone() {
+                let extras = self.app.controller.deps().host.columns_for(&cid);
+                self.table.update(cx, |t, cx| t.set_extra_columns(extras, cx));
+            }
             self.apply_feed_columns(cx);
             self.apply_field_filters(cx);
             self.icons.set_current_service(self.extra_cid.as_deref().unwrap_or(""));

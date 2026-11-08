@@ -30,6 +30,7 @@ pub struct Fip;
 impl Provider for Fip {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "FIP");
+        m.set_fields(&["genre", "format", "country"]);
         m.description = "FIP (Radio France) \u{2014} eclectic French public radio + themed webradios.".into();
         m.homepage = "https://www.fip.fr/".into();
         m.priority = Priority::Standard;

@@ -302,20 +302,9 @@ impl StationTable {
         cx.notify();
     }
 
-    /// The fields this feed offers, for the header menu and the Fields box: Station, the built-in fields that any loaded
-    /// row fills (or that are shown now), and every extra field the feed declares. Before any row has loaded, all
-    /// built-ins are listed.
-    pub fn field_choices(&self) -> Vec<(String, String, bool)> {
-        let shown: Vec<String> = self.visible().iter().map(|c| col_key(&c.col)).collect();
-        let nothing_loaded = self.rows.is_empty();
-        self.columns
-            .iter()
-            .filter(|c| match &c.col {
-                Col::Title | Col::Extra(_) => true,
-                col => nothing_loaded || self.has_data(col) || shown.contains(&col_key(col)),
-            })
-            .map(|c| (col_key(&c.col), c.label.clone(), shown.contains(&col_key(&c.col))))
-            .collect()
+    /// The keys of the columns shown now.
+    pub fn shown_keys(&self) -> Vec<String> {
+        self.visible().iter().map(|c| col_key(&c.col)).collect()
     }
 
     /// Default widths and order for every column, keeping which columns are shown.

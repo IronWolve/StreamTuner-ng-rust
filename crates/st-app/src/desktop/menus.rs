@@ -27,7 +27,7 @@ fn check(label: &str, on: bool, me: &Me, f: impl Fn(&mut RootView, &mut Window, 
 /// One checkable item per field of the feed on screen (Station locked on), then Fields... and Reset; built each time the
 /// menu opens, so it follows the feed.
 pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu {
-    let choices = me.read(cx).table.read(cx).field_choices();
+    let choices = me.read(cx).field_choices(cx);
     for (key, label, shown) in choices {
         if key == "title" {
             menu = menu.item(PopupMenuItem::new(label).checked(true).disabled(true));

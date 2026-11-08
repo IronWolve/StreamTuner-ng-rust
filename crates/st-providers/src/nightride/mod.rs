@@ -27,6 +27,7 @@ pub struct Nightride;
 impl Provider for Nightride {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "Nightride.FM");
+        m.set_fields(&["genre", "format"]);
         m.description = "Nightride.FM \u{2014} synthwave / darksynth / retrowave radio (ad-free).".into();
         m.homepage = "https://nightride.fm/".into();
         m.priority = Priority::Standard;

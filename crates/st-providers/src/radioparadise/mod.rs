@@ -49,6 +49,7 @@ impl Default for RadioParadise {
 impl Provider for RadioParadise {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "Radio Paradise");
+        m.set_fields(&["genre", "format", "listeners"]);
         m.description = "Hand-curated, listener-supported radio \u{2014} every channel & quality.".into();
         m.homepage = "https://radioparadise.com/".into();
         m.priority = Priority::Standard;
