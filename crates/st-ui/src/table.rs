@@ -118,6 +118,19 @@ pub fn local_time(text: &str) -> String {
     format_time_in(text, &chrono::Local).unwrap_or_else(|| text.to_string())
 }
 
+/// The index of the column a header dropped at `at` (pixels from the left of the columns) goes before: in the left half
+/// of a column means before it, in the right half after it. Station stays first; the count means the end.
+fn boundary_at(widths: &[f32], at: f32) -> usize {
+    let mut edge = 0.0;
+    for (i, w) in widths.iter().enumerate() {
+        if at < edge + w / 2.0 {
+            return i.max(1);
+        }
+        edge += w;
+    }
+    widths.len()
+}
+
 /// What a field holds; it decides the filter control the Fields box offers for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
@@ -252,6 +265,10 @@ pub struct StationTable {
     /// A header drag that may reorder a column: (key, mouse x at the start, past the 6 px threshold).
     reorder: Option<(String, f32, bool)>,
     suppress_click: bool,
+    /// Where the mouse is (window x) while a header drag is on.
+    drag_x: f32,
+    /// The saved order of the columns (all keys); columns that are created later take their place from it.
+    order_hint: Vec<String>,
     menu: Option<MenuFn>,
     header_menu: Option<HeaderMenuFn>,
     icons: Option<IconFn>,
@@ -294,6 +311,8 @@ impl StationTable {
             resizing: None,
             reorder: None,
             suppress_click: false,
+            drag_x: 0.0,
+            order_hint: Vec::new(),
             menu: None,
             header_menu: None,
             icons: None,
@@ -344,6 +363,7 @@ impl StationTable {
             c.width = defaults.iter().find(|d| d.col == c.col).map_or(100.0, |d| d.width);
         }
         self.width_hint.clear();
+        self.order_hint.clear();
         cx.notify();
     }
 
@@ -362,23 +382,33 @@ impl StationTable {
         self.width_hint = w.to_vec();
         for c in &mut self.columns {
             if let Some((_, px)) = w.iter().find(|(k, _)| *k == col_key(&c.col)) {
-                c.width = px.clamp(30.0, 1200.0);
+                c.width = px.clamp(30.0, 3000.0);
             }
         }
         cx.notify();
     }
 
-    /// Built-in column keys in their current order, for `ui_columns.order`.
+    /// Every column's key in its current order (built-ins and the feed's own fields), for the saved layout.
     pub fn order(&self) -> Vec<String> {
-        self.columns.iter().filter(|c| !matches!(c.col, Col::Extra(_))).map(|c| col_key(&c.col)).collect()
+        self.columns.iter().map(|c| col_key(&c.col)).collect()
     }
 
-    /// Apply a saved order to the built-in columns (unknown or missing keys are ignored; title stays first).
+    /// Apply a saved order. Columns it names come first in its order, the others follow in the order they have; Station
+    /// stays first. A column that is created later (the feed's own fields) is placed by the same order.
     pub fn set_order(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        self.order_hint = keys.to_vec();
+        self.apply_order();
+        cx.notify();
+    }
+
+    fn apply_order(&mut self) {
+        if self.order_hint.is_empty() {
+            return;
+        }
         let mut rest: Vec<ColumnDef> = std::mem::take(&mut self.columns);
         let mut out: Vec<ColumnDef> = Vec::new();
-        for k in keys {
-            if let Some(i) = rest.iter().position(|c| col_key(&c.col) == *k && !matches!(c.col, Col::Extra(_))) {
+        for k in &self.order_hint {
+            if let Some(i) = rest.iter().position(|c| col_key(&c.col) == *k) {
                 out.push(rest.remove(i));
             }
         }
@@ -388,38 +418,87 @@ impl StationTable {
             out.insert(0, t);
         }
         self.columns = out;
+    }
+
+    /// A column's width as drawn: the last shown column also stretches to fill the pane, so that is the width a drag on
+    /// its edge has to start from.
+    fn drawn_width(&self, key: &str) -> f32 {
+        let vis = self.visible();
+        let Some(i) = vis.iter().position(|c| col_key(&c.col) == key) else { return 100.0 };
+        let w = vis[i].width;
+        if i + 1 == vis.len() {
+            let view: f32 = self.hscroll.bounds().size.width.into();
+            let before: f32 = vis[..i].iter().map(|c| c.width).sum();
+            w.max(view - before)
+        } else {
+            w
+        }
+    }
+
+    /// Where a dragged column would be dropped for a mouse at window x: the index of the shown column it goes before
+    /// (the count of columns means the end). Station stays first.
+    fn boundary_for(&self, widths: &[f32], x: f32) -> usize {
+        let left: f32 = self.hscroll.bounds().origin.x.into();
+        let scrolled: f32 = self.hscroll.offset().x.into();
+        boundary_at(widths, x - left - scrolled)
+    }
+
+    /// Move a column to go before the shown column at `boundary` (or last). False when nothing changes.
+    fn drop_column(&mut self, key: &str, boundary: usize) -> bool {
+        let vis = self.visible();
+        let Some(from_v) = vis.iter().position(|c| col_key(&c.col) == key) else { return false };
+        if key == "title" || boundary == from_v || boundary == from_v + 1 {
+            return false;
+        }
+        let before = vis.get(boundary).map(|c| col_key(&c.col));
+        let last = vis.last().map(|c| col_key(&c.col));
+        let Some(from) = self.columns.iter().position(|c| col_key(&c.col) == key) else { return false };
+        let moved = self.columns.remove(from);
+        let to = match before {
+            Some(k) => self.columns.iter().position(|c| col_key(&c.col) == k).unwrap_or(self.columns.len()),
+            None => last.and_then(|k| self.columns.iter().position(|c| col_key(&c.col) == k)).map_or(self.columns.len(), |i| i + 1),
+        };
+        self.columns.insert(to.min(self.columns.len()), moved);
+        self.order_hint = self.order();
+        true
+    }
+
+    /// The mouse moved with the button held: widen or narrow the column, or carry a dragged header.
+    fn drag_to(&mut self, x: f32, cx: &mut Context<Self>) {
+        self.drag_x = x;
+        if let Some((_, x0, active)) = self.reorder.as_mut() {
+            if !*active && (x - *x0).abs() > 6.0 {
+                *active = true;
+                self.suppress_click = true;
+            }
+        }
+        if let Some((key, x0, w0)) = self.resizing.clone() {
+            let w = (w0 + x - x0).clamp(30.0, 3000.0);
+            if let Some(c) = self.columns.iter_mut().find(|c| col_key(&c.col) == key) {
+                c.width = w;
+            }
+        }
         cx.notify();
     }
 
-    /// Drop the dragged column where the pointer left it: before the first visible column whose right edge lies past
-    /// the dragged column's new centre. Station stays first.
-    fn finish_reorder(&mut self, key: &str, dx: f32) -> bool {
-        let vis = self.visible();
-        let Some(from_v) = vis.iter().position(|c| col_key(&c.col) == key) else { return false };
-        if key == "title" {
-            return false;
+    /// The button was let go (anywhere): finish a resize or drop the dragged header.
+    fn drag_end(&mut self, x: f32, cx: &mut Context<Self>) {
+        self.drag_x = x;
+        if self.resizing.take().is_some() {
+            cx.emit(TableEvent::ColumnsChanged);
         }
-        let left: f32 = vis[..from_v].iter().map(|c| c.width).sum();
-        let centre = left + vis[from_v].width / 2.0 + dx;
-        let mut edge = 0.0;
-        let mut target_v = vis.len() - 1;
-        for (i, c) in vis.iter().enumerate() {
-            edge += c.width;
-            if centre < edge {
-                target_v = i;
-                break;
+        if let Some((key, _, active)) = self.reorder.take() {
+            if active {
+                let vis = self.visible();
+                let last = vis.len().saturating_sub(1);
+                let widths: Vec<f32> = vis.iter().enumerate().map(|(i, c)| if i == last { self.drawn_width(&col_key(&c.col)) } else { c.width }).collect();
+                let boundary = self.boundary_for(&widths, x);
+                if self.drop_column(&key, boundary) {
+                    cx.emit(TableEvent::ColumnsChanged);
+                }
             }
         }
-        let target_v = target_v.max(1);
-        if target_v == from_v {
-            return false;
-        }
-        let target_key = col_key(&vis[target_v].col);
-        let Some(from) = self.columns.iter().position(|c| col_key(&c.col) == key) else { return false };
-        let moved = self.columns.remove(from);
-        let to = self.columns.iter().position(|c| col_key(&c.col) == target_key).map_or(self.columns.len(), |i| if target_v > from_v { i + 1 } else { i });
-        self.columns.insert(to.min(self.columns.len()), moved);
-        true
+        cx.notify();
     }
 
     /// Reset columns: default widths, order and automatic visibility.
@@ -439,6 +518,8 @@ impl StationTable {
         self.visible_cols.clear();
         self.hidden_extra.clear();
         self.feed_cols = None;
+        self.width_hint.clear();
+        self.order_hint.clear();
         cx.notify();
     }
 
@@ -467,6 +548,7 @@ impl StationTable {
             let width = self.width_hint.iter().find(|(k, _)| *k == key).or_else(|| kept.iter().find(|(k, _)| *k == key)).map_or(100.0, |(_, w)| *w);
             self.columns.push(ColumnDef { col: Col::Extra(e.key.clone()), label: e.label.clone(), width, numeric: matches!(e.kind, st_core::ExtraKind::Int | st_core::ExtraKind::Float) });
         }
+        self.apply_order();
         cx.notify();
     }
 
@@ -763,8 +845,21 @@ impl Render for StationTable {
         let sort = self.sort.clone();
         let last = cols.len().saturating_sub(1);
         let header_menu = self.header_menu.clone();
+        // while a header is carried: which column it is, where it would land and the label that follows the mouse
+        let dragged: Option<String> = self.reorder.as_ref().filter(|(_, _, active)| *active).map(|(k, _, _)| k.clone());
+        let drawn: Vec<f32> = cols.iter().enumerate().map(|(i, c)| if i == last { self.drawn_width(&col_key(&c.col)) } else { c.width }).collect();
+        let drop_x: Option<f32> = dragged.as_ref().map(|_| drawn[..self.boundary_for(&drawn, self.drag_x).min(drawn.len())].iter().sum());
+        let ghost: Option<(f32, f32, String)> = dragged.as_ref().and_then(|k| {
+            let i = cols.iter().position(|c| col_key(&c.col) == *k)?;
+            let left: f32 = self.hscroll.bounds().origin.x.into();
+            let scrolled: f32 = self.hscroll.offset().x.into();
+            Some((self.drag_x - left - scrolled - drawn[i] / 2.0, drawn[i], cols[i].label.clone()))
+        });
+        let dragging = self.resizing.is_some() || self.reorder.is_some();
+        let me = cx.entity();
         let header = div()
             .id("table-header")
+            .relative()
             .flex()
             .flex_row()
             .h(px(HEADER_HEIGHT))
@@ -781,9 +876,11 @@ impl Render for StationTable {
                     Some(false) => format!("{} \u{25b4}", c.label),
                     None => c.label.clone(),
                 };
+                let being_dragged = dragged.as_deref() == Some(key.as_str());
                 let cell = div()
                     .id(("hdr", i))
                     .relative()
+                    .when(being_dragged, |d| d.opacity(0.4))
                     .h_full()
                     .flex()
                     .items_center()
@@ -801,9 +898,11 @@ impl Render for StationTable {
                         MouseButton::Left,
                         cx.listener({
                             let key = col_key(&c.col);
-                            move |this, ev: &MouseDownEvent, _w, _cx| {
+                            move |this, ev: &MouseDownEvent, _w, cx| {
                                 this.suppress_click = false;
                                 this.reorder = Some((key.clone(), ev.position.x.into(), false));
+                                this.drag_x = ev.position.x.into();
+                                cx.notify();
                             }
                         }),
                     )
@@ -820,7 +919,12 @@ impl Render for StationTable {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
                                     let x: f32 = ev.position.x.into();
-                                    this.resizing = Some((key.clone(), x, width));
+                                    // start from the width the column is drawn at (the last one stretches), not the stored one
+                                    let drawn_now = this.drawn_width(&key);
+                                    this.resizing = Some((key.clone(), x, drawn_now));
+                                    this.reorder = None;
+                                    this.drag_x = x;
+                                    cx.notify();
                                     cx.stop_propagation();
                                 }),
                             ),
@@ -838,7 +942,11 @@ impl Render for StationTable {
                         this.set_sort(next, cx);
                     }));
                 cell.into_any_element()
-            }));
+            }))
+            .when_some(drop_x, |d, x| d.child(div().absolute().top_0().left(px((x - 1.0).max(0.0))).w(px(2.0)).h_full().bg(t.accent)))
+            .when_some(ghost, |d, (x, w, label)| {
+                d.child(div().absolute().top_0().left(px(x.max(0.0))).w(px(w)).h_full().flex().items_center().justify_center().bg(t.on).text_color(t.on_text).opacity(0.85).child(label))
+            });
         let header = match header_menu {
             Some(f) => header.context_menu(move |menu, window, cx| f(menu, window, cx)).into_any_element(),
             None => header.into_any_element(),
@@ -956,37 +1064,33 @@ impl Render for StationTable {
             .border_1()
             .border_color(t.panel2)
             .relative()
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
-                if let Some((_, x0, active)) = this.reorder.as_mut() {
-                    let x: f32 = ev.position.x.into();
-                    if !*active && (x - *x0).abs() > 6.0 {
-                        *active = true;
-                        this.suppress_click = true;
-                    }
-                }
-                if let Some((key, x0, w0)) = this.resizing.clone() {
-                    let x: f32 = ev.position.x.into();
-                    let w = (w0 + x - x0).clamp(30.0, 1200.0);
-                    if let Some(c) = this.columns.iter_mut().find(|c| col_key(&c.col) == key) {
-                        c.width = w;
-                    }
-                    cx.notify();
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, ev: &MouseUpEvent, _w, cx| {
-                    if this.resizing.take().is_some() {
-                        cx.emit(TableEvent::ColumnsChanged);
-                    }
-                    if let Some((key, x0, active)) = this.reorder.take() {
-                        let x: f32 = ev.position.x.into();
-                        if active && this.finish_reorder(&key, x - x0) {
-                            cx.emit(TableEvent::ColumnsChanged);
-                            cx.notify();
+            // a drag of a header or of a header's edge follows the mouse over the whole window, not just over the table
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        if dragging {
+                            let moving = me.clone();
+                            window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _w, cx| {
+                                if phase != DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let x: f32 = ev.position.x.into();
+                                let held = ev.pressed_button == Some(MouseButton::Left);
+                                moving.update(cx, |this, cx| if held { this.drag_to(x, cx) } else { this.drag_end(x, cx) });
+                            });
+                            let done = me.clone();
+                            window.on_mouse_event(move |ev: &MouseUpEvent, phase, _w, cx| {
+                                if phase == DispatchPhase::Bubble && ev.button == MouseButton::Left {
+                                    let x: f32 = ev.position.x.into();
+                                    done.update(cx, |this, cx| this.drag_end(x, cx));
+                                }
+                            });
                         }
-                    }
-                }),
+                    },
+                )
+                .absolute()
+                .size_0(),
             )
             .child(
                 div()
