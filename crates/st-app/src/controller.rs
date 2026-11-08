@@ -380,8 +380,12 @@ impl Controller {
     // ------------------------------------------------------------------ status and services
 
     pub fn set_status(&mut self, text: &str, error: bool, secs: Option<u64>) {
+        self.set_status_for(text, error, secs.map(Duration::from_secs));
+    }
+
+    pub fn set_status_for(&mut self, text: &str, error: bool, keep: Option<Duration>) {
         self.view.status = StatusLine { text: text.to_string(), error, seq: self.view.status.seq + 1 };
-        self.status_expires = secs.map(|s| Instant::now() + Duration::from_secs(s));
+        self.status_expires = keep.map(|d| Instant::now() + d);
     }
 
     fn redact(&self, text: &str) -> String {

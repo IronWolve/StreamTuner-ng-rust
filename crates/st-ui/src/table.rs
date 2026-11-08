@@ -392,6 +392,12 @@ impl StationTable {
         }
     }
 
+    /// Next or previous row of the visible, sorted and filtered list; clamped, no wrap. Returns the row now selected.
+    pub fn select_relative(&mut self, delta: isize, cx: &mut Context<Self>) -> Option<Row> {
+        self.move_selection(delta, cx);
+        self.selected_row()
+    }
+
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.order.is_empty() {
             return;

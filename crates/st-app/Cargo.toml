@@ -22,6 +22,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 sha1 = "0.10"
 url = "2"
 regex = "1"
+notify-rust = "4"
 st-ui = { path = "../st-ui", optional = true }
 gpui-kit = { version = "=0.9.0", default-features = false, features = ["component", "assets"], optional = true }
 
@@ -33,3 +34,9 @@ desktop = ["dep:st-ui", "dep:gpui-kit"]
 name = "streamtuner-ng"
 path = "src/main.rs"
 required-features = ["desktop"]
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.21"
+global-hotkey = "0.9"
+raw-window-handle = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

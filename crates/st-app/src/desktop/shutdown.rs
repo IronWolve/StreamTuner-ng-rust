@@ -45,6 +45,17 @@ impl RootView {
     /// One attempt to close. `false` keeps the window open while writes are still pending; the attempt repeats every
     /// 50 ms until they finish or the 5 s deadline passes.
     pub(crate) fn try_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.try_close_as(window, cx, false)
+    }
+
+    /// `real_quit` is a Quit from the menu, Ctrl+Q or the tray: it never hides to the tray.
+    fn try_close_as(&mut self, window: &mut Window, cx: &mut Context<Self>, real_quit: bool) -> bool {
+        // close-to-tray: only when enabled, a tray exists and is shown, and this is not a real quit; nothing is saved
+        if !real_quit && self.app.controller.deps().settings.get_bool("tray_close", false) && self.integration.tray_visible() {
+            self.window_hidden = true;
+            super::integration::set_window_visible(window, false);
+            return false;
+        }
         let now = Instant::now();
         if self.closing.is_none() {
             self.save_layout(window, cx);
@@ -79,7 +90,7 @@ impl RootView {
             cx.background_executor().timer(Duration::from_millis(50)).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.retry_pending = false;
-                if this.try_close(window, cx) {
+                if this.try_close_as(window, cx, true) {
                     cx.quit();
                 }
             });
@@ -89,7 +100,7 @@ impl RootView {
 
     /// Quit (menu, Ctrl+Q): a real quit through the same sequence.
     pub(crate) fn quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.try_close(window, cx) {
+        if self.try_close_as(window, cx, true) {
             cx.quit();
         }
     }

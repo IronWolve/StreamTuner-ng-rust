@@ -25,6 +25,7 @@ use std::time::Duration;
 mod dialogs;
 mod files;
 mod icons_ui;
+mod integration;
 mod menus;
 mod options;
 mod prefs;
@@ -32,7 +33,7 @@ mod shutdown;
 mod sidebar;
 mod wallpaper;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -74,6 +75,8 @@ pub struct RootView {
     pub(crate) shut: bool,
     pub(crate) wp: wallpaper::WallpaperState,
     pub(crate) icons: Arc<icons_ui::IconManager>,
+    pub(crate) integration: integration::Integration,
+    pub(crate) window_hidden: bool,
     icon_repaint_at: Option<std::time::Instant>,
     art_url: String,
 }
@@ -187,9 +190,9 @@ impl RootView {
         })
         .detach();
         // the poll loop: drains finished background work every 40 ms and runs the 1 s status tick
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(40)).await;
-            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+            if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
                 break;
             }
         })
@@ -205,6 +208,10 @@ impl RootView {
             let threads = app.controller.deps().settings.get_int("io_threads", 4).clamp(1, 32) as usize;
             Arc::new(icons_ui::IconManager::new(crate::icons::IconStore::new(&root, app.http.clone()), app.controller.deps().settings.clone(), threads))
         };
+        let integration = {
+            let s = app.controller.deps().settings.clone();
+            integration::Integration::new(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"))
+        };
         table.update(cx, |t, _| {
             let m = me.clone();
             t.set_header_menu(std::rc::Rc::new(move |menu, _w, cx| menus::columns_items(menu, &m, cx)));
@@ -212,7 +219,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, icon_repaint_at: None, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, window_hidden: false, icon_repaint_at: None, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -229,7 +236,7 @@ impl RootView {
         }
     }
 
-    fn tick(&mut self, cx: &mut Context<Self>) {
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ticks += 1;
         let mut changed = self.app.controller.pump();
         if self.poll_wallpaper() {
@@ -292,6 +299,19 @@ impl RootView {
         } else if !self.level_hist.is_empty() {
             self.level_hist.clear();
         }
+        for (title, body) in self.app.controller.take_notifications() {
+            integration::notify(&title, &body);
+        }
+        if self.ticks % 25 == 2 {
+            let s = self.app.controller.deps().settings.clone();
+            let favs: Vec<String> = self.app.controller.deps().bookmarks.favorites().iter().take(25).map(|r| r.title.clone()).collect();
+            let np = if self.app.controller.view.playing.is_some() { self.app.controller.view.player_text.clone() } else { "Stopped".to_string() };
+            self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &favs);
+        }
+        for ev in self.integration.poll() {
+            self.on_integration(ev, window, cx);
+            changed = true;
+        }
         let rev = self.app.controller.view.rows_rev;
         if rev != self.last_rev {
             self.last_rev = rev;
@@ -306,6 +326,45 @@ impl RootView {
         if changed {
             cx.notify();
         }
+    }
+
+    fn on_integration(&mut self, ev: integration::UiEvent, window: &mut Window, cx: &mut Context<Self>) {
+        use integration::{MediaKey, UiEvent};
+        match ev {
+            UiEvent::ToggleWindow => {
+                self.window_hidden = !self.window_hidden;
+                integration::set_window_visible(window, !self.window_hidden);
+            }
+            UiEvent::PlayStop | UiEvent::Media(MediaKey::PlayPause) => self.toggle_play(cx),
+            UiEvent::Stop | UiEvent::Media(MediaKey::Stop) => self.app.controller.stop(),
+            UiEvent::Favorite(i) => {
+                let favs = self.app.controller.deps().bookmarks.favorites();
+                if let Some(r) = favs.get(i).cloned() {
+                    self.app.controller.play(&r);
+                }
+            }
+            UiEvent::Media(MediaKey::Next) => self.play_relative(1, cx),
+            UiEvent::Media(MediaKey::Prev) => self.play_relative(-1, cx),
+            UiEvent::Quit => self.quit_app(window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Next or previous visible row, without wrapping: selects it and plays it.
+    fn play_relative(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let row = self.table.update(cx, |t, cx| t.select_relative(delta, cx));
+        if let Some(r) = row {
+            self.app.controller.play(&r);
+        }
+    }
+
+    /// Volume ±5 with the status text for 1.5 s.
+    fn nudge_volume(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let v = (self.app.controller.view.volume as i32 + delta).clamp(0, 100);
+        self.app.controller.set_volume(v);
+        self.volume.update(cx, |s, cx| s.set_value(v as f32, window, cx));
+        self.app.controller.set_status_for(&format!("Volume {v}%"), false, Some(Duration::from_millis(1500)));
+        cx.notify();
     }
 
     fn on_table(&mut self, ev: &TableEvent, cx: &mut Context<Self>) {
@@ -695,6 +754,8 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
             .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
+            .on_action(cx.listener(|this, _: &VolumeUp, w, cx| this.nudge_volume(5, w, cx)))
+            .on_action(cx.listener(|this, _: &VolumeDown, w, cx| this.nudge_volume(-5, w, cx)))
             .child(menubar)
             .child(
                 div()
@@ -735,6 +796,8 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-.", StopPlayback, None),
             KeyBinding::new("ctrl-space", TogglePlay, None),
             KeyBinding::new("ctrl-p", TogglePlay, None),
+            KeyBinding::new("ctrl-up", VolumeUp, None),
+            KeyBinding::new("ctrl-down", VolumeDown, None),
             KeyBinding::new("escape", ClearSearch, Some("Root")),
         ]);
         let Some((app, themes, theme_id)) = holder.lock().unwrap().take() else { return };
