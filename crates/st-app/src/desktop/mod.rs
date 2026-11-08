@@ -260,6 +260,10 @@ impl RootView {
             self.reapply_appearance(cx);
             let v = self.app.controller.deps().settings.get_int("volume", 70).clamp(0, 100);
             self.app.controller.set_volume(v as i32);
+            // a restored backup's thread count applies at once (13.1 #17)
+            let threads = self.app.controller.deps().settings.get_int("io_threads", 4).clamp(1, 32) as usize;
+            self.app.controller.set_io_threads(threads);
+            self.icons.set_threads(threads);
             self.apply_columns_from_settings(cx);
             changed = true;
         }
