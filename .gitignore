@@ -1,0 +1,16 @@
+# Deny-all allowlist: everything is ignored unless named below.
+# Add each new tracked file or directory by name; build-support/check_tracked.sh lists anything still ignored.
+*
+!.gitignore
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!README.md
+!LICENSE
+!NOTICE
+!crates/
+!crates/*/
+!crates/*/Cargo.toml
+!crates/*/src/
+!crates/*/src/**/
+!crates/*/src/**/*.rs

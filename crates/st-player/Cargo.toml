@@ -1,0 +1,9 @@
+[package]
+name = "st-player"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+st-core = { path = "../st-core" }
