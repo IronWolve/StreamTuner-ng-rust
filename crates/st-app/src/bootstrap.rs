@@ -32,6 +32,7 @@ pub struct App {
 
 /// Build the application on an opened data folder.
 pub fn open(root: &Path, data: Option<DataDir>, player: Option<Arc<dyn Player>>) -> App {
+    st_theme::write_example_theme(&root.join("themes"));
     let files = Files::new(root);
     let mut errs: Vec<String> = Vec::new();
     let protection = check_protection(root);

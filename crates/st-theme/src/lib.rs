@@ -239,6 +239,21 @@ pub fn theme_file_text(t: &Theme) -> String {
     ascii_escaped(&serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default())
 }
 
+/// The starter file `themes/_example.json`: a copy of Dracula named for copying, rewritten at every start unless it is
+/// a symbolic link. A name that starts with an underscore is never loaded as a theme.
+pub fn write_example_theme(themes_dir: &Path) {
+    let dest = themes_dir.join("_example.json");
+    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        return;
+    }
+    let mut t = find(&builtin_themes(), "dracula");
+    t.label = "My Theme (copy me, drop the underscore)".to_string();
+    t.wallpaper = None;
+    if std::fs::create_dir_all(themes_dir).is_ok() {
+        let _ = std::fs::write(dest, theme_file_text(&t));
+    }
+}
+
 /// Options: Import theme. Reads a theme file (at most 64 KiB, not a symlink), validates it, and writes the normalised
 /// copy into `themes_dir` as `<stem>.json`; a stem that is a built-in id gets `-custom` appended.
 pub fn import_theme_file(path: &Path, themes_dir: &Path) -> Result<Theme, String> {

@@ -90,6 +90,9 @@ pub struct View {
     pub notice_tip: String,
     /// When `rows` grew by appending (`rows_append_rev == rows_rev`), the length before: the table extends instead of rebuilding.
     pub rows_append_base: usize,
+    /// Bumped on every service or category selection; the window then applies `default_sort` (plan 4.9).
+    pub sort_epoch: u64,
+    pub default_sort: Option<(String, bool)>,
     pub rows_append_rev: u64,
     /// A search view is on screen (the Back to category button shows).
     pub in_search: bool,
@@ -275,6 +278,8 @@ impl Controller {
             extra_columns: Vec::new(),
             notice_tip: String::new(),
             rows_append_base: 0,
+            sort_epoch: 0,
+            default_sort: None,
             rows_append_rev: u64::MAX,
             in_search: false,
         };
@@ -448,6 +453,13 @@ impl Controller {
         self.view.notice_tip.clear();
     }
 
+    /// A selection resets the table to the provider's default sort, or the natural order.
+    fn reset_sort(&mut self) {
+        let spec = self.view.current_service.as_deref().and_then(|c| self.d.host.meta(c)).and_then(|m| m.default_sort);
+        self.view.default_sort = spec.map(|s| (s.column, s.descending));
+        self.view.sort_epoch += 1;
+    }
+
     pub fn select_service(&mut self, cid: &str) {
         self.cancel_load();
         self.svc_gen += 1;
@@ -465,6 +477,7 @@ impl Controller {
         v.can_retry = false;
         v.categories_loading = true;
         v.extra_columns = self.d.host.columns_for(cid);
+        self.reset_sort();
         let svc = self.svc_gen;
         let cached = self.cat_mem.get(cid).cloned();
         let direct = cid == FAVORITES || cid == LOCAL;
@@ -525,6 +538,7 @@ impl Controller {
     pub fn select_category(&mut self, cat: &str) {
         let Some(cid) = self.view.current_service.clone() else { return };
         self.cancel_load();
+        self.reset_sort();
         self.view_gen += 1;
         self.retain_buf.clear();
         self.live_buf.clear();
@@ -1750,8 +1764,16 @@ impl Controller {
     }
 
     pub fn remove_local(&mut self, url: &str) {
-        if self.d.local.remove(url).is_ok() && self.view.current_service.as_deref() == Some(LOCAL) {
+        let title = self.d.local.rows().iter().find(|r| r.url == url).map(|r| r.title.clone()).unwrap_or_default();
+        if self.d.local.remove(url).is_err() {
+            return;
+        }
+        let msg = format!("Removed from Local: {title}");
+        if self.view.current_service.as_deref() == Some(LOCAL) {
             self.select_category("My Stations");
+            self.hold_notice(&msg);
+        } else {
+            self.set_status(&msg, false, Some(3));
         }
     }
 

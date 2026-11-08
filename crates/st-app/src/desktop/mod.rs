@@ -85,6 +85,7 @@ pub struct RootView {
     pub(crate) integration: integration::Integration,
     pub(crate) window_hidden: bool,
     icon_repaint_at: Option<std::time::Instant>,
+    sort_seen: u64,
     art_url: String,
 }
 
@@ -226,7 +227,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, window_hidden: false, icon_repaint_at: None, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, window_hidden: false, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -310,6 +311,11 @@ impl RootView {
         for ev in self.integration.poll() {
             self.on_integration(ev, window, cx);
             changed = true;
+        }
+        if self.app.controller.view.sort_epoch != self.sort_seen {
+            self.sort_seen = self.app.controller.view.sort_epoch;
+            let ds = self.app.controller.view.default_sort.clone();
+            self.table.update(cx, |t, cx| t.default_sort(ds.as_ref().map(|(c, d)| (c.as_str(), *d)), cx));
         }
         let rev = self.app.controller.view.rows_rev;
         if rev != self.last_rev {
@@ -597,7 +603,7 @@ impl Render for RootView {
                 cx.notify();
             })))
             .child(Button::new("addstation").label("Add station\u{2026}").disabled(self.app.controller.batch_pending).on_click(cx.listener(|this, _e, w, cx| this.add_station_dialog(w, cx))))
-            .child(Button::new("fav").label("\u{2605} Favorite").when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
+            .child(Button::new("fav").label("\u{2605} Favorite").disabled(self.table.read(cx).selected_row().is_none()).when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
                     this.toggle_favorite_row(&r);
                     cx.notify();
