@@ -111,6 +111,9 @@ pub struct StationTable {
     hidden_extra: Vec<String>,
     /// A header-edge drag: (column key, mouse x at the start, width at the start).
     resizing: Option<(String, f32, f32)>,
+    /// A header drag that may reorder a column: (key, mouse x at the start, past the 6 px threshold).
+    reorder: Option<(String, f32, bool)>,
+    suppress_click: bool,
     menu: Option<MenuFn>,
     header_menu: Option<HeaderMenuFn>,
     icons: Option<IconFn>,
@@ -144,6 +147,8 @@ impl StationTable {
             visible_cols: Vec::new(),
             hidden_extra: Vec::new(),
             resizing: None,
+            reorder: None,
+            suppress_click: false,
             menu: None,
             header_menu: None,
             icons: None,
@@ -188,9 +193,71 @@ impl StationTable {
         cx.notify();
     }
 
-    /// Reset columns: default widths, automatic visibility.
+    /// Built-in column keys in their current order, for `ui_columns.order`.
+    pub fn order(&self) -> Vec<String> {
+        self.columns.iter().filter(|c| !matches!(c.col, Col::Extra(_))).map(|c| col_key(&c.col)).collect()
+    }
+
+    /// Apply a saved order to the built-in columns (unknown or missing keys are ignored; title stays first).
+    pub fn set_order(&mut self, keys: &[String], cx: &mut Context<Self>) {
+        let mut rest: Vec<ColumnDef> = std::mem::take(&mut self.columns);
+        let mut out: Vec<ColumnDef> = Vec::new();
+        for k in keys {
+            if let Some(i) = rest.iter().position(|c| col_key(&c.col) == *k && !matches!(c.col, Col::Extra(_))) {
+                out.push(rest.remove(i));
+            }
+        }
+        out.extend(rest);
+        if let Some(i) = out.iter().position(|c| c.col == Col::Title) {
+            let t = out.remove(i);
+            out.insert(0, t);
+        }
+        self.columns = out;
+        cx.notify();
+    }
+
+    /// Drop the dragged column where the pointer left it: before the first visible column whose right edge lies past
+    /// the dragged column's new centre. Station stays first.
+    fn finish_reorder(&mut self, key: &str, dx: f32) -> bool {
+        let vis = self.visible();
+        let Some(from_v) = vis.iter().position(|c| col_key(&c.col) == key) else { return false };
+        if key == "title" {
+            return false;
+        }
+        let left: f32 = vis[..from_v].iter().map(|c| c.width).sum();
+        let centre = left + vis[from_v].width / 2.0 + dx;
+        let mut edge = 0.0;
+        let mut target_v = vis.len() - 1;
+        for (i, c) in vis.iter().enumerate() {
+            edge += c.width;
+            if centre < edge {
+                target_v = i;
+                break;
+            }
+        }
+        let target_v = target_v.max(1);
+        if target_v == from_v {
+            return false;
+        }
+        let target_key = col_key(&vis[target_v].col);
+        let Some(from) = self.columns.iter().position(|c| col_key(&c.col) == key) else { return false };
+        let moved = self.columns.remove(from);
+        let to = self.columns.iter().position(|c| col_key(&c.col) == target_key).map_or(self.columns.len(), |i| if target_v > from_v { i + 1 } else { i });
+        self.columns.insert(to.min(self.columns.len()), moved);
+        true
+    }
+
+    /// Reset columns: default widths, order and automatic visibility.
     pub fn reset_columns(&mut self, cx: &mut Context<Self>) {
         let defaults = builtin_columns();
+        let mut ordered: Vec<ColumnDef> = Vec::new();
+        for d in &defaults {
+            if let Some(i) = self.columns.iter().position(|c| c.col == d.col) {
+                ordered.push(self.columns.remove(i));
+            }
+        }
+        ordered.append(&mut self.columns);
+        self.columns = ordered;
         for c in &mut self.columns {
             c.width = defaults.iter().find(|d| d.col == c.col).map_or(100.0, |d| d.width);
         }
@@ -467,6 +534,16 @@ impl Render for StationTable {
                     .when(i == last, |d| d.flex_1().min_w(px(width)))
                     .when(i != last, |d| d.flex_none().w(px(width)))
                     .child(label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener({
+                            let key = col_key(&c.col);
+                            move |this, ev: &MouseDownEvent, _w, _cx| {
+                                this.suppress_click = false;
+                                this.reorder = Some((key.clone(), ev.position.x.into(), false));
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .id(("grip", i))
@@ -486,6 +563,9 @@ impl Render for StationTable {
                             ),
                     )
                     .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        if std::mem::take(&mut this.suppress_click) {
+                            return;
+                        }
                         let next = match &this.sort {
                             Some((s, desc)) if *s == col => Some((col.clone(), !*desc)),
                             _ => Some((col.clone(), false)),
@@ -597,6 +677,13 @@ impl Render for StationTable {
             .border_color(t.panel2)
             .overflow_x_hidden()
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                if let Some((_, x0, active)) = this.reorder.as_mut() {
+                    let x: f32 = ev.position.x.into();
+                    if !*active && (x - *x0).abs() > 6.0 {
+                        *active = true;
+                        this.suppress_click = true;
+                    }
+                }
                 if let Some((key, x0, w0)) = this.resizing.clone() {
                     let x: f32 = ev.position.x.into();
                     let w = (w0 + x - x0).clamp(30.0, 1200.0);
@@ -608,9 +695,16 @@ impl Render for StationTable {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _ev, _w, cx| {
+                cx.listener(|this, ev: &MouseUpEvent, _w, cx| {
                     if this.resizing.take().is_some() {
                         cx.emit(TableEvent::ColumnsChanged);
+                    }
+                    if let Some((key, x0, active)) = this.reorder.take() {
+                        let x: f32 = ev.position.x.into();
+                        if active && this.finish_reorder(&key, x - x0) {
+                            cx.emit(TableEvent::ColumnsChanged);
+                            cx.notify();
+                        }
                     }
                 }),
             )

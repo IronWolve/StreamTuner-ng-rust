@@ -86,7 +86,11 @@ impl OptionsView {
         cx.subscribe(&threads, |this, _s, ev: &SliderEvent, cx| {
             if let SliderEvent::Change(v) = ev {
                 let n = v.start().round() as i64;
-                this.root.update(cx, |r, _| r.put("io_threads", json!(n)));
+                this.root.update(cx, |r, _| {
+                    r.put("io_threads", json!(n));
+                    r.app.controller.set_io_threads(n as usize);
+                    r.icons.set_threads(n as usize);
+                });
                 cx.notify();
             }
         })

@@ -20,7 +20,7 @@ struct State {
 
 pub struct Pool {
     name: &'static str,
-    max_threads: usize,
+    max_threads: std::sync::atomic::AtomicUsize,
     max_queue: usize,
     state: Arc<(Mutex<State>, Condvar)>,
 }
@@ -29,7 +29,7 @@ impl Pool {
     pub fn new(name: &'static str, max_threads: usize) -> Pool {
         Pool {
             name,
-            max_threads,
+            max_threads: std::sync::atomic::AtomicUsize::new(max_threads),
             max_queue: 128,
             state: Arc::new((Mutex::new(State { queue: BTreeMap::new(), len: 0, threads: 0, idle: 0, stop: false }), Condvar::new())),
         }
@@ -44,7 +44,7 @@ impl Pool {
         }
         g.queue.entry(priority).or_default().push_back(Box::new(job));
         g.len += 1;
-        if g.idle == 0 && g.threads < self.max_threads {
+        if g.idle == 0 && g.threads < self.max_threads.load(std::sync::atomic::Ordering::SeqCst) {
             g.threads += 1;
             let st = self.state.clone();
             let name = format!("{}-{}", self.name, g.threads);
@@ -54,6 +54,11 @@ impl Pool {
         }
         cv.notify_one();
         Ok(())
+    }
+
+    /// Resize the pool: new work may use up to `n` threads at once (running threads finish their jobs).
+    pub fn set_max_threads(&self, n: usize) {
+        self.max_threads.store(n.clamp(1, 32), std::sync::atomic::Ordering::SeqCst);
     }
 
     pub fn pending(&self) -> usize {

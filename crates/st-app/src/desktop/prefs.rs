@@ -32,7 +32,8 @@ impl RootView {
         let t = st_theme::find(&self.themes, &s.get_str("theme", "dark"));
         self.theme_id = t.id.clone();
         let fam = s.get_str("app_font_family", "");
-        let fam = if fam.is_empty() || !st_theme::valid_font_family(&fam) { None } else { Some(fam) };
+        // with no configured family Windows uses Segoe UI; elsewhere the system font stays
+        let fam = if fam.is_empty() || !st_theme::valid_font_family(&fam) { cfg!(windows).then(|| "Segoe UI".to_string()) } else { Some(fam) };
         self.font_px = s.get_int("app_font_size", 14).clamp(8, 28) as f32;
         self.sync_wallpaper(cx);
         let wp = self.wallpaper_active();
@@ -67,7 +68,9 @@ impl RootView {
         let names: Vec<String> = s.get("visible_columns", &json!([])).as_array().map(|a| a.iter().filter_map(|x| x.as_str()).filter(|n| BUILTIN_KEYS.contains(n)).map(str::to_string).collect()).unwrap_or_default();
         let widths: Vec<(String, f32)> = s.get("ui_columns", &json!({})).get("widths").and_then(Value::as_object).map(|m| m.iter().filter_map(|(k, v)| v.as_i64().map(|w| (k.clone(), w as f32))).collect()).unwrap_or_default();
         let hidden = self.app.controller.view.current_service.clone().map(|c| self.hidden_extra_for(&c)).unwrap_or_default();
+        let order: Vec<String> = s.get("ui_columns", &json!({})).get("order").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default();
         self.table.update(cx, |t, cx| {
+            t.set_order(&order, cx);
             t.set_visible_columns(names, cx);
             t.set_widths(&widths, cx);
             t.set_hidden_extra(hidden, cx);
@@ -129,7 +132,8 @@ impl RootView {
 
     pub(crate) fn save_column_widths(&mut self, cx: &mut Context<Self>) {
         let widths: serde_json::Map<String, Value> = self.table.read(cx).widths().into_iter().filter(|(k, _)| !k.starts_with("x:")).map(|(k, w)| (k, json!(w.round() as i64))).collect();
-        self.put("ui_columns", json!({ "order": BUILTIN_KEYS, "widths": widths }));
+        let order = self.table.read(cx).order();
+        self.put("ui_columns", json!({ "order": order, "widths": widths }));
     }
 
     // ---------------------------------------------------------------- wallpaper

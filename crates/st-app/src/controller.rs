@@ -1577,6 +1577,11 @@ impl Controller {
         let _ = self.d.settings.set("visualization", Value::String(mode.to_string()));
     }
 
+    /// Options: Icon fetch threads. The io pool is resized at once.
+    pub fn set_io_threads(&mut self, n: usize) {
+        self.io.set_max_threads(n);
+    }
+
     pub fn set_volume(&mut self, v: i32) {
         let v = v.clamp(0, 100);
         self.view.volume = v as u8;

@@ -87,6 +87,10 @@ impl IconManager {
         }
     }
 
+    pub fn set_threads(&self, n: usize) {
+        self.pool.set_max_threads(n);
+    }
+
     pub fn refresh_mode(&self) {
         let m = IconMode::from_setting(&self.settings.get_str("station_icon_mode", "small"));
         self.st.lock().unwrap().mode = m;
