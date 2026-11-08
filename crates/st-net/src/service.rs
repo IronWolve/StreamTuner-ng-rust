@@ -2,7 +2,6 @@
 
 use crate::gate::{GateResolver, GATE_MESSAGE};
 use serde_json::Value;
-use st_core::identity;
 use st_core::security::{redact_url, valid_url};
 use st_core::urlparse::{quote_plus, urlsplit};
 use std::collections::VecDeque;
@@ -13,7 +12,8 @@ use std::time::{Duration, Instant};
 use ureq::unversioned::transport::DefaultConnector;
 
 /// The browser-style user agent some directories insist on.
-pub const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36";
+/// The one `User-Agent` of every automatic request and of the audio engine: a generic Firefox on Windows, on every platform (owner decision, 2026-11-08).
+pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_TEXT: u64 = 4 << 20;
 pub const MAX_BYTES: u64 = 32 << 20;
@@ -146,7 +146,7 @@ fn build_agent(allow_all: bool) -> ureq::Agent {
         .max_redirects(0)
         .http_status_as_error(false)
         .proxy(None)
-        .user_agent(identity::user_agent())
+        .user_agent(BROWSER_UA)
         .accept("*/*")
         .build();
     ureq::Agent::with_parts(config, DefaultConnector::default(), GateResolver::new(allow_all))

@@ -21,7 +21,6 @@ pub const CACHE_FILES: usize = 4096;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 pub const MISS_TTL: Duration = Duration::from_secs(86_400);
 const MIN_BODY: usize = 70;
-const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36";
 
 /// Options → Station icons: Off (service logos only), On (up to 1024 px), Downscaled (64 px, the default).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,33 +326,29 @@ impl IconStore {
 
     // ------------------------------------------------------------ network
 
-    fn opts(&self, browser: bool, cancel: Option<&CancelToken>) -> RequestOptions {
-        let mut o = RequestOptions { timeout: FETCH_TIMEOUT, max_bytes: MAX_ICON_BYTES, cancel: cancel.cloned(), ..RequestOptions::default() };
-        if browser {
-            o.headers.push(("User-Agent".into(), BROWSER_UA.into()));
-        }
-        o
+    fn opts(&self, cancel: Option<&CancelToken>) -> RequestOptions {
+        RequestOptions { timeout: FETCH_TIMEOUT, max_bytes: MAX_ICON_BYTES, cancel: cancel.cloned(), ..RequestOptions::default() }
     }
 
     fn get_bytes(&self, url: &str, cancel: Option<&CancelToken>) -> Option<Vec<u8>> {
         if !valid_url(url, false, true, false) {
             return None;
         }
-        self.http.get_bytes(url, &self.opts(false, cancel)).ok()
+        self.http.get_bytes(url, &self.opts(cancel)).ok()
     }
 
     fn get_html(&self, url: &str, cancel: Option<&CancelToken>) -> Option<String> {
         if !valid_url(url, false, true, false) {
             return None;
         }
-        let mut o = self.opts(true, cancel);
+        let mut o = self.opts(cancel);
         o.max_bytes = 4 << 20;
         self.http.get_text(url, &o).ok()
     }
 
     /// The page's own icon: the first `<link rel="…icon…">`, else `/favicon.ico`.
     fn fetch_service_icon(&self, home: &str, cancel: Option<&CancelToken>) -> Option<Vec<u8>> {
-        let mut o = self.opts(false, cancel);
+        let mut o = self.opts(cancel);
         o.max_bytes = 4 << 20;
         let html = self.http.get_text(home, &o).unwrap_or_default();
         let href = re_link().find_iter(&html).filter(|m| re_rel_icon().is_match(m.as_str())).find_map(|m| re_href().captures(m.as_str()).map(|c| c[1].to_string())).and_then(|h| join(home, &h)).or_else(|| site_root(home).map(|r| format!("{r}/favicon.ico")))?;
@@ -416,7 +411,7 @@ impl IconStore {
                 None => return String::new(),
             }
         }
-        let mut o = self.opts(true, cancel);
+        let mut o = self.opts(cancel);
         o.headers.push(("Icy-MetaData".into(), "1".into()));
         o.header_only = true;
         let home = self.http.request(&server, &o).ok().and_then(|r| r.header("icy-url").map(str::to_string)).unwrap_or_default();

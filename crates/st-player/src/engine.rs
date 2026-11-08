@@ -22,6 +22,8 @@ pub struct EngineConfig {
     pub library: Option<PathBuf>,
     /// The CA bundle for TLS on Linux (the system file when found).
     pub ca_file: Option<PathBuf>,
+    /// The `User-Agent` of the engine's own stream requests (the app passes its one agent).
+    pub user_agent: Option<String>,
 }
 
 enum Cmd {
@@ -208,6 +210,9 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
         // scripts and ytdl are disabled when the build knows the options (a minimal build does not)
         let _ = mpv.set_option("load-scripts", "no");
         let _ = mpv.set_option("ytdl", "no");
+        if let Some(ua) = &cfg.user_agent {
+            let _ = mpv.set_option("user-agent", ua);
+        }
         if cfg!(target_os = "linux") {
             let ca = cfg.ca_file.clone().or_else(|| ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"].iter().map(PathBuf::from).find(|p| p.exists()));
             if let Some(ca) = ca {
