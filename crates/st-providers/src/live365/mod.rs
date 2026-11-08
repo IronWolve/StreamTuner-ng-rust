@@ -113,7 +113,7 @@ impl Default for Live365 {
 impl Provider for Live365 {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "Live365");
-        m.set_fields(&["genre", "bitrate", "format"]);
+        m.set_fields(&[]);
         m.description = "Live365 \u{2014} independent stations (full directory via the public sitemap).".into();
         m.homepage = "https://live365.com/".into();
         m.priority = Priority::Standard;

@@ -97,7 +97,7 @@ impl Default for Litt {
 impl Provider for Litt {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "LITT Live");
-        m.set_fields(&["genre", "format", "description"]);
+        m.set_fields(&["genre", "description"]);
         m.description = "LITT Live (Dash Radio) \u{2014} celebrity & DJ-curated live stations.".into();
         m.homepage = "https://littlive.com/".into();
         m.priority = Priority::Standard;

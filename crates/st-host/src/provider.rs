@@ -56,9 +56,10 @@ pub struct ProviderMeta {
     pub icon_emoji: Option<String>,
     pub options_spec: Vec<OptionSpec>,
     pub extra_columns: Vec<ExtraColumn>,
-    /// The built-in fields (column keys such as `genre`, `bitrate`, `format`) this feed fills: its table offers these and
-    /// `extra_columns` as columns to switch on. Empty: every built-in field (Favorites, Local).
-    pub fields: Vec<String>,
+    /// The built-in fields (column keys such as `genre`, `bitrate`, `format`) this feed's own data really carries: its
+    /// table offers these and `extra_columns` as columns to switch on. A value the app only assumes (a fixed codec or
+    /// country) is not a field. `Some(empty)`: none; `None`: not declared, every built-in field (Favorites, Local).
+    pub fields: Option<Vec<String>>,
     pub local_files: bool,
     pub test_only: bool,
     pub overrides_page: bool,
@@ -67,7 +68,7 @@ pub struct ProviderMeta {
 impl ProviderMeta {
     /// Declare the built-in fields this feed fills.
     pub fn set_fields(&mut self, keys: &[&str]) {
-        self.fields = keys.iter().map(|k| k.to_string()).collect();
+        self.fields = Some(keys.iter().map(|k| k.to_string()).collect());
     }
 
     pub fn new(id: &str, title: &str) -> ProviderMeta {
@@ -90,7 +91,7 @@ impl ProviderMeta {
             icon_emoji: None,
             options_spec: Vec::new(),
             extra_columns: Vec::new(),
-            fields: Vec::new(),
+            fields: None,
             local_files: false,
             test_only: false,
             overrides_page: false,

@@ -60,29 +60,29 @@ impl RootView {
         v.get(cid).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     }
 
-    /// Every field the feed on screen offers as a column, with whether it shows now: Station, the built-in fields this feed
-    /// fills (its own declaration, not what the loaded rows happen to contain), its own extra fields, and the URL. Nothing
-    /// from other feeds.
-    pub(crate) fn field_choices(&self, cx: &gpui_kit::App) -> Vec<(String, String, bool)> {
+    /// The column keys the feed on screen offers: Station, the built-in fields its data really carries (its declaration,
+    /// not what the loaded rows happen to hold), its own extra fields and the URL. Nothing from other feeds.
+    pub(crate) fn offered_keys(&self) -> Vec<(String, String)> {
         let host = self.app.controller.deps().host.clone();
         let cid = self.app.controller.view.current_service.clone().unwrap_or_default();
-        let declared: Option<Vec<String>> = host.meta(&cid).map(|m| m.fields).filter(|f| !f.is_empty());
-        let shown = self.table.read(cx).shown_keys();
-        let mut out: Vec<(String, String, bool)> = Vec::new();
+        let declared: Option<Vec<String>> = host.meta(&cid).and_then(|m| m.fields);
+        let mut out: Vec<(String, String)> = Vec::new();
         for c in st_ui::table::builtin_columns() {
             let key = st_ui::table::col_key(&c.col);
-            let offered = key == "title" || key == "url" || declared.as_ref().is_none_or(|d| d.contains(&key));
-            if offered {
-                let on = key == "title" || shown.contains(&key);
-                out.push((key, c.label.clone(), on));
+            if key == "title" || key == "url" || declared.as_ref().is_none_or(|d| d.contains(&key)) {
+                out.push((key, c.label.clone()));
             }
         }
         for e in host.columns_for(&cid) {
-            let key = format!("x:{}", e.key);
-            let on = shown.contains(&key);
-            out.push((key, e.label.clone(), on));
+            out.push((format!("x:{}", e.key), e.label.clone()));
         }
         out
+    }
+
+    /// Every field the feed on screen offers as a column, with whether it shows now.
+    pub(crate) fn field_choices(&self, cx: &gpui_kit::App) -> Vec<(String, String, bool)> {
+        let shown = self.table.read(cx).shown_keys();
+        self.offered_keys().into_iter().map(|(key, label)| { let on = key == "title" || shown.contains(&key); (key, label, on) }).collect()
     }
 
     /// The columns the user chose for one feed (`feed_columns[cid]`, column keys), if they chose any.
@@ -108,9 +108,13 @@ impl RootView {
     /// Give the table the columns, widths and order of the feed on screen (also when switching feeds).
     pub(crate) fn apply_feed_columns(&mut self, cx: &mut Context<Self>) {
         let cid = self.app.controller.view.current_service.clone();
-        let chosen = cid.as_deref().and_then(|c| self.feed_columns_for(c));
+        // a choice saved while the feed offered more (or before it declared its fields) keeps only what it offers now
+        let offered: Vec<String> = self.offered_keys().into_iter().map(|(k, _)| k).collect();
+        let chosen = cid.as_deref().and_then(|c| self.feed_columns_for(c)).map(|list| list.into_iter().filter(|k| offered.contains(k)).collect::<Vec<String>>());
         let layout = cid.as_deref().and_then(|c| self.feed_layout_for(c));
+        let declared: Option<Vec<String>> = cid.as_deref().and_then(|c| self.app.controller.deps().host.meta(c)).and_then(|m| m.fields);
         self.table.update(cx, |t, cx| {
+            t.set_offered(declared, cx);
             t.set_feed_columns(chosen, cx);
             t.reset_layout(cx);
             if let Some((widths, order)) = layout {
