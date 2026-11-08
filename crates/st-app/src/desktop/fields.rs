@@ -2,6 +2,7 @@
 //! and a filter that suits its kind. Filters belong to the feed and last for the session; they narrow the stations
 //! loaded so far, and combine with each other and with the quick filter box.
 
+use super::movable::{movable, DragPos};
 use super::options::list_max;
 use super::RootView;
 use gpui_kit::component::button::Button;
@@ -9,6 +10,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
@@ -32,6 +34,7 @@ pub struct FieldsView {
     root: Entity<RootView>,
     cid: String,
     fields: Vec<Field>,
+    scroll: ScrollHandle,
     /// False while the box is being built: the values put into the inputs then are not edits.
     pub(crate) live: bool,
 }
@@ -90,7 +93,7 @@ impl FieldsView {
             };
             fields.push(Field { key, label, kind, inputs, picked });
         }
-        FieldsView { root, cid, fields, live: false }
+        FieldsView { root, cid, fields, scroll: ScrollHandle::new(), live: false }
     }
 
     /// The filters the inputs hold now (empty ones left out).
@@ -215,7 +218,12 @@ impl Render for FieldsView {
             .gap_2()
             .child(div().text_color(t.dim).child("Tick a field to show it as a column. Type in a field to narrow the list; filters combine, and apply to the stations loaded so far."))
             .child(div().font_weight(FontWeight::BOLD).child(summary))
-            .child(div().id("fields-scroll").max_h(px(body_max)).overflow_y_scroll().pr_2().flex().flex_col().gap_2().children(rows))
+            .child(
+                div()
+                    .relative()
+                    .child(div().id("fields-scroll").max_h(px(body_max)).overflow_y_scroll().track_scroll(&self.scroll).pr_4().flex().flex_col().gap_2().children(rows))
+                    .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always))),
+            )
     }
 }
 
@@ -233,9 +241,10 @@ impl RootView {
         window.defer(cx, move |_w, cx| ready.update(cx, |v, _| v.live = true));
         let window_w: f32 = window.viewport_size().width.into();
         let card_w = (window_w * 0.7).clamp(640.0, 900.0);
+        let pos = DragPos::default();
         window.open_dialog(cx, move |dialog, _w, _cx| {
             let clear = view.clone();
-            dialog.title(format!("Fields \u{2014} {title}")).w(px(card_w)).child(view.clone()).footer(
+            movable(dialog, format!("Fields \u{2014} {title}"), &pos).w(px(card_w)).child(view.clone()).footer(
                 DialogFooter::new()
                     .child(Button::new("fld-clear").label("Clear filters").on_click(move |_, window, cx| clear.update(cx, |v, cx| v.clear(window, cx))))
                     .child(Button::new("fld-close").label("Close").on_click(move |_, window, cx| window.close_dialog(cx))),

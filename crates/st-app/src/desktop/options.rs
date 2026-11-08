@@ -7,6 +7,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Disableable as _;
@@ -31,6 +32,7 @@ pub struct OptionsView {
     fonts: Vec<String>,
     dim: Entity<SliderState>,
     threads: Entity<SliderState>,
+    scroll: ScrollHandle,
 }
 
 /// The tallest a dropdown list may be: most of the window, so long lists (themes, fonts) show many entries at once.
@@ -101,7 +103,7 @@ impl OptionsView {
             }
         })
         .detach();
-        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads }
+        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, scroll: ScrollHandle::new() }
     }
 
     /// Saved on Enter, on losing focus and when the dialog closes; the value is stripped.
@@ -537,6 +539,11 @@ impl Render for OptionsView {
                 this.tab = *ix;
                 cx.notify();
             })).children(TABS.iter().map(|l| Tab::new().label(*l))))
-            .child(div().id("opt-scroll").max_h(px(body_max)).overflow_y_scroll().pr_2().child(body))
+            .child(
+                div()
+                    .relative()
+                    .child(div().id("opt-scroll").max_h(px(body_max)).overflow_y_scroll().track_scroll(&self.scroll).pr_4().child(body))
+                    .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always))),
+            )
     }
 }

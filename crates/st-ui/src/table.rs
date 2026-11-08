@@ -3,6 +3,7 @@
 
 use crate::theme::tokens;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -210,6 +211,12 @@ pub struct StationTable {
     field_filters: Vec<(Col, FieldFilter)>,
     selected: Option<String>,
     scroll: UniformListScrollHandle,
+    /// Horizontal scrolling of the header and the rows together, for when the columns are wider than the pane.
+    hscroll: ScrollHandle,
+    /// The column the last click was in: letters typed afterwards jump to its entries.
+    find_col: Col,
+    typed: String,
+    typed_at: Option<std::time::Instant>,
     focus: FocusHandle,
     is_fav: FavFn,
     visible_cols: Vec<String>,
@@ -250,6 +257,10 @@ impl StationTable {
             field_filters: Vec::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
+            hscroll: ScrollHandle::new(),
+            find_col: Col::Title,
+            typed: String::new(),
+            typed_at: None,
             focus: cx.focus_handle(),
             is_fav,
             visible_cols: Vec::new(),
@@ -627,6 +638,50 @@ impl StationTable {
         self.selected_row()
     }
 
+    /// What a row holds in a column, as typed: lower case, numbers as plain digits (blank for 0).
+    fn match_text(r: &Row, c: &Col) -> String {
+        let num = |n: u32| if n > 0 { n.to_string() } else { String::new() };
+        match c {
+            Col::Bitrate => num(r.bitrate),
+            Col::Listeners => num(r.listeners),
+            Col::Votes => num(r.votes),
+            other => Self::key_text(r, other),
+        }
+    }
+
+    /// Type-ahead: letters typed within a second pick the first entry of the clicked column that starts with them; the
+    /// same letter again steps on to the next entry that starts with it.
+    fn type_ahead(&mut self, typed: &str, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if self.typed_at.is_none_or(|t| now.duration_since(t) > std::time::Duration::from_millis(1000)) {
+            self.typed.clear();
+        }
+        self.typed_at = Some(now);
+        self.typed.push_str(&typed.to_lowercase());
+        let first = self.typed.chars().next();
+        let n_typed = self.typed.chars().count();
+        let repeated = n_typed > 1 && self.typed.chars().all(|c| Some(c) == first);
+        let prefix: String = if repeated { first.into_iter().collect() } else { self.typed.clone() };
+        let n = self.order.len();
+        if n == 0 {
+            return;
+        }
+        let cur = self.selected.as_ref().and_then(|u| self.order.iter().position(|i| &self.rows[*i as usize].url == u));
+        // a first or repeated letter looks after the selected row; a longer prefix may stay on it
+        let start = match cur {
+            None => 0,
+            Some(i) if n_typed == 1 || repeated => i + 1,
+            Some(i) => i,
+        };
+        let col = self.find_col.clone();
+        let hit = (0..n).map(|k| (start + k) % n).find(|vi| Self::match_text(&self.rows[self.order[*vi] as usize], &col).starts_with(&prefix));
+        if let Some(vi) = hit {
+            let url = self.rows[self.order[vi] as usize].url.clone();
+            self.select_url(Some(url), cx);
+            self.scroll.scroll_to_item(vi, ScrollStrategy::Nearest);
+        }
+    }
+
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.order.is_empty() {
             return;
@@ -712,10 +767,12 @@ impl Render for StationTable {
                                 }),
                             ),
                     )
-                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                    .on_click(cx.listener(move |this, _ev, w, cx| {
                         if std::mem::take(&mut this.suppress_click) {
                             return;
                         }
+                        this.find_col = col.clone();
+                        w.focus(&this.focus, cx);
                         let next = match &this.sort {
                             Some((s, desc)) if *s == col => Some((col.clone(), !*desc)),
                             _ => Some((col.clone(), false)),
@@ -765,6 +822,13 @@ impl Render for StationTable {
                                     .border_color(t.grid)
                                     .overflow_hidden()
                                     .whitespace_nowrap()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener({
+                                            let col = c.col.clone();
+                                            move |this, _ev: &MouseDownEvent, _w, _cx| this.find_col = col.clone()
+                                        }),
+                                    )
                                     .children(icon.map(|i| gpui_kit::img(ImageSource::Render(i)).w(px(16.0)).h(px(16.0)).flex_none().object_fit(ObjectFit::Contain)))
                                     .child(this.cell(r, &c.col));
                                 if ci + 1 == cols2.len() { cell.flex_1().min_w(px(c.width)) } else { cell.flex_none().w(px(c.width)) }
@@ -817,7 +881,15 @@ impl Render for StationTable {
                         cx.emit(TableEvent::Activate(r));
                     }
                 }
-                _ => {}
+                _ => {
+                    let m = &ev.keystroke.modifiers;
+                    if !(m.control || m.alt || m.platform) {
+                        if let Some(c) = ev.keystroke.key_char.as_deref().filter(|c| c.chars().count() == 1 && c.chars().all(char::is_alphanumeric)) {
+                            let c = c.to_string();
+                            this.type_ahead(&c, cx);
+                        }
+                    }
+                }
             }))
             .size_full()
             .flex()
@@ -825,7 +897,7 @@ impl Render for StationTable {
             .bg(t.panel)
             .border_1()
             .border_color(t.panel2)
-            .overflow_x_hidden()
+            .relative()
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                 if let Some((_, x0, active)) = this.reorder.as_mut() {
                     let x: f32 = ev.position.x.into();
@@ -858,8 +930,34 @@ impl Render for StationTable {
                     }
                 }),
             )
-            .child(header)
-            .child(list)
+            .child(
+                div()
+                    .id("table-x")
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.0))
+                    .overflow_x_scroll()
+                    .track_scroll(&self.hscroll)
+                    .child(div().min_w(px(total_w)).h_full().flex().flex_col().child(header).child(list)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(HEADER_HEIGHT))
+                    .right_0()
+                    .bottom(Scrollbar::width())
+                    .w(Scrollbar::width())
+                    .child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always).viewport_from_layout()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right(Scrollbar::width())
+                    .bottom_0()
+                    .h(Scrollbar::width())
+                    .child(Scrollbar::horizontal(&self.hscroll).mode(ScrollbarMode::Always).viewport_from_layout()),
+            )
     }
 }
 

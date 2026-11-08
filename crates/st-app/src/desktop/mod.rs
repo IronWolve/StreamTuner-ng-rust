@@ -28,6 +28,7 @@ mod files;
 mod icons_ui;
 mod integration;
 mod menus;
+mod movable;
 mod options;
 mod prefs;
 mod shutdown;
