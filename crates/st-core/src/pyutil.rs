@@ -1,0 +1,103 @@
+//! Small helpers that reproduce the exact behaviour of the Python string and number
+//! functions the original relies on (`str.strip`, `int()`, `float()`, `repr(float)`).
+
+/// Characters Python's `str.isspace()` accepts (Unicode White_Space plus U+001C..U+001F).
+pub fn is_py_space(c: char) -> bool {
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+}
+
+/// `str.strip()` with no argument.
+pub fn strip(s: &str) -> &str {
+    s.trim_matches(is_py_space)
+}
+
+/// `str.lstrip(chars)` with an explicit character set.
+pub fn lstrip_chars<'a>(s: &'a str, chars: &str) -> &'a str {
+    s.trim_start_matches(|c: char| chars.contains(c))
+}
+
+/// Cut to at most `n` code points (Python slicing `s[:n]`).
+pub fn cut(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => s[..i].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// Replace every `[\x00-\x1f\x7f]` with a space.
+pub fn control_to_space(s: &str) -> String {
+    s.chars()
+        .map(|c| if (c as u32) < 0x20 || c as u32 == 0x7f { ' ' } else { c })
+        .collect()
+}
+
+/// Python `int(str)`: optional surrounding whitespace, sign, ASCII digits with single
+/// underscores between digits. Saturates far outside any range the callers use.
+pub fn int_from_str(s: &str) -> Option<i128> {
+    let t = strip(s);
+    let (neg, digits) = match t.as_bytes().first()? {
+        b'+' => (false, &t[1..]),
+        b'-' => (true, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+        return None;
+    }
+    let mut v: i128 = 0;
+    for b in digits.bytes() {
+        if b == b'_' {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as i128);
+        if v > 1_000_000_000_000_000_000_000_000_000 {
+            v = 1_000_000_000_000_000_000_000_000_000;
+        }
+    }
+    Some(if neg { -v } else { v })
+}
+
+/// Python `float(str)` for the shapes the original can meet (no underscore forms).
+pub fn float_from_str(s: &str) -> Option<f64> {
+    let t = strip(s);
+    if t.is_empty() {
+        return None;
+    }
+    t.parse::<f64>().ok()
+}
+
+/// Python `repr(float)` / `str(float)`.
+pub fn float_repr(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    if x == 0.0 {
+        return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+    }
+    // Shortest round-trip digits and decimal exponent from Rust's `{:e}`.
+    let e = format!("{:e}", x.abs());
+    let (mant, exp) = e.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let sign = if x < 0.0 { "-" } else { "" };
+    if (-4..16).contains(&exp) {
+        if exp >= 0 {
+            let int_len = exp as usize + 1;
+            if digits.len() <= int_len {
+                format!("{sign}{digits}{}.0", "0".repeat(int_len - digits.len()))
+            } else {
+                format!("{sign}{}.{}", &digits[..int_len], &digits[int_len..])
+            }
+        } else {
+            format!("{sign}0.{}{digits}", "0".repeat((-exp - 1) as usize))
+        }
+    } else {
+        let m = if digits.len() > 1 { format!("{}.{}", &digits[..1], &digits[1..]) } else { digits };
+        format!("{sign}{m}e{}{:02}", if exp < 0 { '-' } else { '+' }, exp.abs())
+    }
+}

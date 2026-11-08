@@ -1,1 +1,15 @@
-//! st-core: see docs/plan.md section 9.2 for this crate's responsibility.
+//! st-core: rows, validators, redaction, identity, result types. GUI-free, no I/O.
+//! See docs/plan.md section 9.2.
+
+pub mod identity;
+pub mod pyutil;
+pub mod result;
+pub mod row;
+pub mod security;
+pub mod urlparse;
+
+pub use result::{CallResult, Page, Status};
+pub use row::{ExtraColumn, ExtraKind, ExtraValue, Row, station_row, station_rows};
+
+#[cfg(test)]
+include!("lib.tests.rs");

@@ -1,0 +1,281 @@
+//! Validation and redaction at the untrusted station/data boundaries (GUI-free).
+//! A line-by-line port of the original's `security.py`; every function keeps its
+//! behaviour, including the edge cases the acceptance tests pin.
+
+use crate::pyutil::{self, cut};
+use crate::urlparse::{parse_qsl, quote, urlencode, urlsplit, urlunsplit};
+use serde_json::{Map, Value};
+
+pub const NETWORK_SCHEMES: [&str; 4] = ["http", "https", "icy", "mmsh"];
+pub const AUDIOADDICT_DOMAINS: [&str; 6] =
+    ["di.fm", "radiotunes.com", "jazzradio.com", "rockradio.com", "classicalradio.com", "zenradio.com"];
+pub const MAX_URL: usize = 8192;
+pub const MAX_ROWS: usize = 100_000;
+pub const MAX_IMPORT_BYTES: u64 = 32 << 20;
+pub const MAX_STORE_BYTES: u64 = 128 << 20;
+pub const MAX_CACHE_BYTES: u64 = 64 << 20;
+pub const MAX_CACHE_DISK_BYTES: u64 = 256 << 20;
+pub const MAX_CACHE_FILES: usize = 256;
+pub const MAX_EXTRA_COLUMNS: usize = 8;
+pub const MAX_EXTRA_TEXT: usize = 256;
+pub const RESERVED_ROW_KEYS: [&str; 16] = [
+    "title", "url", "homepage", "genre", "playing", "description", "listeners", "votes", "country", "bitrate", "format",
+    "favicon", "listformat", "favourite", "deleted", "extra",
+];
+
+/// `[a-zA-Z0-9_][a-zA-Z0-9_-]{0,63}` (full match).
+pub fn valid_id(value: &str) -> bool {
+    let n = value.chars().count();
+    if value.is_empty() || n > 64 || value.len() != n {
+        return false;
+    }
+    let mut it = value.chars();
+    let first = it.next().unwrap();
+    (first.is_ascii_alphanumeric() || first == '_') && it.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Case-insensitive search for `password|passwd|secret|token|authorization|credential|listen.?key|api.?key`.
+pub fn is_secret_key(value: &str) -> bool {
+    let s = value.to_lowercase();
+    for w in ["password", "passwd", "secret", "token", "authorization", "credential"] {
+        if s.contains(w) {
+            return true;
+        }
+    }
+    let chars: Vec<char> = s.chars().collect();
+    for stem in ["listen", "api"] {
+        let st: Vec<char> = stem.chars().collect();
+        let key: Vec<char> = "key".chars().collect();
+        for i in 0..chars.len() {
+            if chars[i..].starts_with(&st) {
+                let j = i + st.len();
+                if chars[j..].starts_with(&key) {
+                    return true;
+                }
+                // `.?` matches exactly one character that is not a newline.
+                if j < chars.len() && chars[j] != '\n' && chars[j + 1..].starts_with(&key) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Python's `urlsplit` plus the checks of `valid_url`; the flags mirror the keyword arguments.
+pub fn valid_url(value: &str, token: bool, web: bool, local: bool) -> bool {
+    if value.is_empty() || value.chars().count() > MAX_URL {
+        return false;
+    }
+    if value.chars().any(|c| (c as u32) <= 32 || c as u32 == 127) || value.contains('\\') {
+        return false;
+    }
+    let Ok(url) = urlsplit(value) else { return false };
+    if url.scheme == "file" {
+        return local
+            && !web
+            && (url.netloc.is_empty() || url.netloc == "localhost")
+            && url.path.starts_with('/')
+            && url.query.is_empty()
+            && url.fragment.is_empty();
+    }
+    let Some(host) = url.hostname() else { return false };
+    if url.has_userinfo() {
+        return false;
+    }
+    let port = match url.port() {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if let Some(p) = port {
+        if !(1..=65535).contains(&p) {
+            return false;
+        }
+    }
+    if token && url.scheme == "audioaddict" {
+        let path_ok = url.path.len() > 1
+            && url.path.starts_with('/')
+            && url.path[1..].chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        return AUDIOADDICT_DOMAINS.contains(&host.as_str()) && port.is_none() && path_ok && url.query.is_empty() && url.fragment.is_empty();
+    }
+    if web {
+        url.scheme == "http" || url.scheme == "https"
+    } else {
+        NETWORK_SCHEMES.contains(&url.scheme.as_str())
+    }
+}
+
+/// Remove legacy AudioAddict keys before persistence or display.
+pub fn tokenized_url(value: &str) -> String {
+    if let Ok(url) = urlsplit(value) {
+        let host = url.hostname().unwrap_or_default();
+        if let Some(rest) = host.strip_prefix("prem") {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 && rest[digits..].starts_with('.') {
+                let domain = &rest[digits + 1..];
+                if !domain.is_empty() && !domain.contains('\n') && AUDIOADDICT_DOMAINS.contains(&domain) {
+                    let channel = url.path.strip_suffix("_hi").or_else(|| url.path.strip_suffix("_aac")).unwrap_or(&url.path);
+                    let result = format!("audioaddict://{domain}{channel}");
+                    if valid_url(&result, true, false, false) {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+    value.to_string()
+}
+
+pub fn redact_url(value: &str) -> String {
+    let value = tokenized_url(value);
+    match urlsplit(&value) {
+        Err(_) => "[invalid URL]".to_string(),
+        Ok(url) => {
+            if url.scheme.is_empty() || url.netloc.is_empty() {
+                return value;
+            }
+            let q = if url.query.is_empty() { "" } else { "REDACTED" };
+            urlunsplit(&url.scheme, url.host_without_userinfo(), &url.path, q, "")
+        }
+    }
+}
+
+fn replace_secrets(text: &str, secrets: &[String], marker: &str) -> String {
+    let mut text = text.to_string();
+    for s in secrets {
+        if !s.is_empty() {
+            text = text.replace(s.as_str(), marker).replace(&quote(s), marker);
+        }
+    }
+    text
+}
+
+/// `re.sub(r'(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+', f, text, flags=re.I)`.
+fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let lower: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let starts = |at: usize, word: &str| -> bool {
+        let w: Vec<char> = word.chars().collect();
+        lower.len() >= at + w.len() && lower[at..at + w.len()] == w[..]
+    };
+    while i < chars.len() {
+        let mut matched = 0usize;
+        for scheme in ["https", "http", "icy", "mmsh", "audioaddict"] {
+            if starts(i, scheme) && starts(i + scheme.len(), "://") {
+                matched = scheme.len() + 3;
+                break;
+            }
+        }
+        if matched > 0 {
+            let mut j = i + matched;
+            while j < chars.len() && !is_url_stop(chars[j].1) {
+                j += 1;
+            }
+            if j > i + matched {
+                let start = chars[i].0;
+                let end = if j < chars.len() { chars[j].0 } else { text.len() };
+                out.push_str(&f(&text[start..end]));
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i].1);
+        i += 1;
+    }
+    out
+}
+
+fn is_url_stop(c: char) -> bool {
+    pyutil::is_py_space(c) || matches!(c, '<' | '>' | '"' | '\'')
+}
+
+pub fn redact_text(value: &str, secrets: &[String]) -> String {
+    map_urls(&replace_secrets(value, secrets, "[redacted]"), &redact_url)
+}
+
+pub fn export_url(value: &str) -> String {
+    let value = tokenized_url(value);
+    match urlsplit(&value) {
+        Err(_) => "[invalid URL]".to_string(),
+        Ok(url) => {
+            if url.scheme.is_empty() || url.netloc.is_empty() {
+                return value;
+            }
+            let host = url.host_without_userinfo();
+            if !url.query.is_empty() && url.query.split('&').any(|p| !p.contains('=')) {
+                return urlunsplit(&url.scheme, host, &url.path, "REDACTED", "");
+            }
+            let mut pairs = Vec::new();
+            for (k, v) in parse_qsl(&url.query) {
+                let kl = k.to_lowercase();
+                let private = is_secret_key(&k)
+                    || ["key", "auth", "sig", "signature", "jwt", "session", "ticket"].contains(&kl.as_str());
+                let nv = if private || v.is_empty() { "[redacted]".to_string() } else { v };
+                pairs.push((k, nv));
+            }
+            urlunsplit(&url.scheme, host, &url.path, &urlencode(&pairs), "")
+        }
+    }
+}
+
+pub fn export_text(value: &str, secrets: &[String]) -> String {
+    map_urls(&replace_secrets(value, secrets, "[redacted]"), &export_url)
+}
+
+pub fn csv_cell(value: &str, secrets: &[String]) -> String {
+    let text = export_text(value, secrets);
+    let probe = pyutil::lstrip_chars(&text, " \t\r\n\u{feff}\u{0b}\u{0c}\0");
+    let suspicious = probe.starts_with(['=', '+', '-', '@']);
+    if suspicious || text.starts_with(['\t', '\r', '\n']) { format!("'{text}") } else { text }
+}
+
+/// Scrub a JSON value for backups: depth limit, secret keys removed, strings exported.
+pub fn scrub_data(value: &Value, depth: usize, secrets: &[String]) -> Value {
+    if depth > 20 {
+        return Value::Null;
+    }
+    match value {
+        Value::Object(m) => {
+            let mut out = Map::new();
+            for (k, v) in m {
+                if !is_secret_key(k) {
+                    out.insert(k.clone(), scrub_data(v, depth + 1, secrets));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(a) => Value::Array(a.iter().take(MAX_ROWS).map(|v| scrub_data(v, depth + 1, secrets)).collect()),
+        Value::String(s) => Value::String(export_text(s, secrets)),
+        other => other.clone(),
+    }
+}
+
+/// `[a-z][a-z0-9_]{0,23}` (full match).
+pub fn valid_extra_key(key: &str) -> bool {
+    let n = key.len();
+    if n == 0 || n > 24 || !key.is_ascii() {
+        return false;
+    }
+    let b = key.as_bytes();
+    b[0].is_ascii_lowercase() && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+/// `reject_reason` for a row refused by the host (short, credential-free).
+pub fn reject_reason(candidate: &Value) -> String {
+    let Some(obj) = candidate.as_object() else { return "row is not a dict".into() };
+    let url = match obj.get("url") {
+        Some(Value::String(s)) if !pyutil::strip(s).is_empty() => pyutil::strip(s).to_string(),
+        _ => return "missing url".into(),
+    };
+    let scheme = urlsplit(&url).map(|u| u.scheme).unwrap_or_default();
+    if !scheme.is_empty() && !NETWORK_SCHEMES.contains(&scheme.as_str()) {
+        let mut m = format!("unsupported URL scheme '{}'", cut(&scheme, 20));
+        if scheme == "file" {
+            m.push_str(" (set local_files = True on the plugin to allow file://)");
+        }
+        return m;
+    }
+    "invalid url".into()
+}
