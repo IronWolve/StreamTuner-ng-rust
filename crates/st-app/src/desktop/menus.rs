@@ -90,6 +90,7 @@ impl RootView {
                 for (label, mode) in [("Off", "off"), ("VU Meter", "vu"), ("Level history", "spectrogram")] {
                     sub = sub.item(check(label, viz == mode, &mv, move |t, _w, cx| {
                         t.app.controller.set_visualization(mode);
+                        t.viz_width = super::viz_ui::VIZ_W;
                         cx.notify();
                     }));
                 }

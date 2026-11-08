@@ -31,6 +31,7 @@ mod options;
 mod prefs;
 mod shutdown;
 mod sidebar;
+mod viz_ui;
 mod wallpaper;
 
 actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown]);
@@ -66,7 +67,13 @@ pub struct RootView {
     pub(crate) search_scope: Scope,
     pub(crate) filter_seq: u64,
     pub(crate) font_px: f32,
-    pub(crate) level_hist: Vec<f32>,
+    pub(crate) vu: st_ui::viz::VuState,
+    pub(crate) hist: st_ui::viz::LevelHistory,
+    pub(crate) hist_img: Option<Arc<RenderImage>>,
+    pub(crate) viz_width: f32,
+    pub(crate) viz_drag: Option<f32>,
+    pub(crate) viz_last: std::time::Instant,
+    pub(crate) win_w: f32,
     data_rev_seen: u64,
     extra_cid: Option<String>,
     dragging: Option<u8>,
@@ -219,7 +226,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, window_hidden: false, icon_repaint_at: None, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, window_hidden: false, icon_repaint_at: None, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -288,16 +295,8 @@ impl RootView {
             self.table.update(cx, |_, cx| cx.notify());
             changed = true;
         }
-        if self.app.controller.view.visualization == "spectrogram" && self.app.controller.view.playing.is_some() {
-            let lv = self.app.controller.view.levels.unwrap_or([-100.0; 4]);
-            let frac = ((lv[0].max(lv[1]) + 60.0) / 60.0).clamp(0.0, 1.0);
-            self.level_hist.push(frac);
-            if self.level_hist.len() > 150 {
-                self.level_hist.remove(0);
-            }
+        if self.update_viz(window, cx) {
             changed = true;
-        } else if !self.level_hist.is_empty() {
-            self.level_hist.clear();
         }
         for (title, body) in self.app.controller.take_notifications() {
             integration::notify(&title, &body);
@@ -475,27 +474,6 @@ impl RootView {
         cx.notify();
     }
 
-    /// Two level bars (left/right) with a peak tick, on a dB scale from -60 to 0 (plan 4.16, simplified).
-    fn vu_meter(t: &st_ui::Tokens, levels: Option<[f32; 4]>) -> impl IntoElement {
-        let [l, r, lp, rp] = levels.unwrap_or([-100.0; 4]);
-        let frac = |db: f32| ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-        let bar = |level: f32, peak: f32| {
-            let (w, p) = (frac(level) * 90.0, frac(peak) * 90.0);
-            let col = if level > -3.0 { color([205, 50, 45]) } else if level > -12.0 { color([210, 150, 60]) } else { color([80, 230, 150]) };
-            div().w(px(90.0)).h(px(6.0)).bg(t.groove).relative().child(div().absolute().left_0().top_0().h_full().w(px(w)).bg(col)).child(div().absolute().top_0().h_full().w(px(2.0)).left(px(p.min(88.0))).bg(t.text))
-        };
-        div().flex().flex_col().gap(px(2.0)).child(bar(l, lp)).child(bar(r, rp))
-    }
-
-    /// 150 px of recent levels, newest at the right (plan 4.16, simplified).
-    fn level_history(t: &st_ui::Tokens, hist: &[f32]) -> impl IntoElement {
-        let bars = (0..150usize).map(|i| {
-            let v = if hist.len() >= 150 - i { hist[hist.len() - (150 - i)] } else { 0.0 };
-            div().w(px(1.0)).h(px((v * 24.0).max(1.0))).bg(if v > 0.95 { color([205, 50, 45]) } else if v > 0.8 { color([210, 150, 60]) } else { color([80, 230, 150]) })
-        });
-        div().w(px(150.0)).h(px(24.0)).flex().flex_row().items_end().bg(t.groove).children(bars)
-    }
-
     /// The now-playing artwork: bottom-left of the Services pane, 56 to 140 px wide, hidden when art is off or nothing plays.
     fn art_box(&self, t: &st_ui::Tokens) -> Option<AnyElement> {
         if !self.app.controller.deps().settings.get_bool("show_album_art", true) || self.art_url.is_empty() {
@@ -649,11 +627,6 @@ impl Render for RootView {
             .bg(t.panel2)
             .text_color(t.text)
             .child(Button::new("play").label(if playing { "\u{25a0}" } else { "\u{25b6}" }).tooltip("Play / Stop").w(px(40.0)).when(playing, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| this.toggle_play(cx))))
-            .child(Button::new("norm").label("Norm").tooltip("Normalize loudness \u{2014} even out the volume between stations").when(v.normalize, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
-                let on = !this.app.controller.view.normalize;
-                this.app.controller.set_normalize(on);
-                cx.notify();
-            })))
             .child({
                 let me = cx.entity();
                 let np = div().id("now-playing").flex_1().overflow_hidden().whitespace_nowrap().child(v.player_text.clone()).tooltip(|window, cx| Tooltip::new("Right-click for track options (copy, info, website)").build(window, cx));
@@ -676,10 +649,16 @@ impl Render for RootView {
                     menu
                 })
             })
-            .child(div().text_color(t.dim).whitespace_nowrap().child(v.stream_info.clone()))
-            .when(v.visualization == "vu" && playing, |d| d.child(Self::vu_meter(&t, v.levels)))
-            .when(v.visualization == "spectrogram" && playing, |d| d.child(Self::level_history(&t, &self.level_hist)))
-            .child(div().w(px(120.0)).child(Slider::new(&self.volume)));
+            .when(v.visualization == "vu" && playing, |d| d.child(self.vu_element()))
+            .when(v.visualization == "spectrogram" && playing, |d| d.child(self.history_element(cx)))
+            .child(div().w(px(1.0)).h_full().my(px(3.0)).mx(px(6.0)).flex_none().bg(color([120, 120, 120])))
+            .child(div().flex_none().child("Vol"))
+            .child(div().w(px(120.0)).flex_none().child(Slider::new(&self.volume)))
+            .child(Button::new("norm").label("Norm").tooltip("Normalize loudness \u{2014} even out the volume between stations").when(v.normalize, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
+                let on = !this.app.controller.view.normalize;
+                this.app.controller.set_normalize(on);
+                cx.notify();
+            })));
         let station_pane = div()
             .flex_1()
             .min_w(px(0.0))
@@ -737,7 +716,7 @@ impl Render for RootView {
             .bg(t.panel)
             .text_color(if v.status.error { color([205, 50, 45]) } else { t.text })
             .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(v.status.text.clone()))
-            .when(v.no_engine.is_some() && !playing, |d| d.child(div().text_color(t.dim).child("\u{26a0} no audio engine")));
+            .child(div().text_color(t.dim).whitespace_nowrap().child(if playing { v.stream_info.clone() } else if v.no_engine.is_some() { "\u{26a0} no audio engine".to_string() } else { String::new() }));
         div()
             .size_full()
             .flex()
@@ -747,17 +726,22 @@ impl Render for RootView {
             .text_size(px(self.font_px))
             .key_context("Root")
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                if this.viz_drag.is_some() {
+                    this.drag_viz(ev.position.x.into());
+                    cx.notify();
+                }
                 if let Some(which) = this.dragging {
                     let x: f32 = ev.position.x.into();
                     if which == 0 {
-                        this.services_w = (x - MARGIN).clamp(100.0, 420.0);
+                        this.services_w = (x - MARGIN).clamp(0.0, 2000.0);
                     } else {
-                        this.categories_w = (x - MARGIN - this.services_w - HANDLE).clamp(100.0, 420.0);
+                        this.categories_w = (x - MARGIN - this.services_w - HANDLE).clamp(0.0, 2000.0);
                     }
                     cx.notify();
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _e, window, _cx| {
+                this.viz_drag = None;
                 if this.dragging.take().is_some() {
                     let total: f32 = window.bounds().size.width.into();
                     let rest = (total - 2.0 * MARGIN - 2.0 * HANDLE - this.services_w - this.categories_w).max(0.0);

@@ -109,6 +109,11 @@ pub fn to_render_image(mut img: RgbaImage) -> Arc<RenderImage> {
     Arc::new(RenderImage::new(vec![Frame::new(img)]))
 }
 
+/// A texture from BGRA bytes (`w` x `h`, row-major), for pictures drawn every frame.
+pub fn bgra_image(w: u32, h: u32, bytes: Vec<u8>) -> Option<Arc<RenderImage>> {
+    RgbaImage::from_raw(w, h, bytes).map(|i| Arc::new(RenderImage::new(vec![Frame::new(i)])))
+}
+
 pub fn render_image_from_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     decode(bytes).map(to_render_image)
 }

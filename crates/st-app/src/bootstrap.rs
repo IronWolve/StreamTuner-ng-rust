@@ -10,7 +10,15 @@ use st_store::paths::DataDir;
 use st_store::secrets::{check_protection, Secrets};
 use st_store::settings::Settings;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+static NULL_AUDIO: AtomicBool = AtomicBool::new(false);
+
+/// `--null-audio`: the engine plays into a null output (headless checks; nothing is heard).
+pub fn set_null_audio(on: bool) {
+    NULL_AUDIO.store(on, Ordering::SeqCst);
+}
 
 /// Everything created at start; the data folder keeps its instance lock for as long as this lives.
 pub struct App {
@@ -35,7 +43,7 @@ pub fn open(root: &Path, data: Option<DataDir>, player: Option<Arc<dyn Player>>)
     let http = Arc::new(HttpService::new());
     let host = Arc::new(Controller::make_host(&settings, &secrets, http.clone()));
     let _ = Controller::register_builtin(&host, &bookmarks, &local);
-    let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig::default())));
+    let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig { audio_driver: NULL_AUDIO.load(Ordering::SeqCst).then(|| "null".to_string()), ..EngineConfig::default() })));
     let disk = DiskCache::new(root);
     let controller = Controller::new(Deps { host, player, settings, bookmarks, local, disk, files });
     App { controller, data, load_errors: errs, themes_dir: root.join("themes"), http }

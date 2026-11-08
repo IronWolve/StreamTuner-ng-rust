@@ -171,13 +171,15 @@ impl RootView {
         };
         {
             let submit = submit.clone();
-            cx.subscribe_in(&input, window, move |_this, _i, ev: &InputEvent, window, cx| {
+            window.subscribe(&input, cx, move |_i, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     submit(window, cx);
                 }
             })
             .detach();
         }
+        let focus = input.clone();
+        window.defer(cx, move |window, cx| focus.update(cx, |i, cx| i.focus(window, cx)));
         window.open_dialog(cx, move |dialog, _w, _cx| {
             let submit = submit.clone();
             dialog.title("Open Location").w(px(454.0)).child(div().flex().flex_col().gap_2().child("Enter a stream URL to play:").child(div().min_w(px(400.0)).child(Input::new(&input))).child(problem.clone())).footer(
@@ -196,13 +198,15 @@ impl RootView {
         let body = cx.new(|_| AddStationBody { root, name: name_in, url: url_in.clone(), batch_text, batch: false, problem });
         {
             let body2 = body.clone();
-            cx.subscribe_in(&url_in, window, move |_this, _i, ev: &InputEvent, window, cx| {
+            window.subscribe(&url_in, cx, move |_i, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     body2.update(cx, |b, cx| b.submit(window, cx));
                 }
             })
             .detach();
         }
+        let focus_name = body.read(cx).name.clone();
+        window.defer(cx, move |window, cx| focus_name.update(cx, |i, cx| i.focus(window, cx)));
         window.open_dialog(cx, move |dialog, _w, _cx| dialog.title("Add Stations to Local").w(px(540.0)).child(body.clone()));
     }
 
@@ -359,13 +363,15 @@ impl RootView {
         };
         {
             let save = save.clone();
-            cx.subscribe_in(&input, window, move |_this, _i, ev: &InputEvent, window, cx| {
+            window.subscribe(&input, cx, move |_i, ev: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = ev {
                     save(window, cx);
                 }
             })
             .detach();
         }
+        let focus = input.clone();
+        window.defer(cx, move |window, cx| focus.update(cx, |i, cx| i.focus(window, cx)));
         window.open_dialog(cx, move |dialog, _w, _cx| {
             let save = save.clone();
             dialog.title(label.clone()).w(px(420.0)).child(div().flex().flex_col().gap_2().child(format!("{label}:")).child(Input::new(&input))).footer(DialogFooter::new().child(cancel_button("sec-cancel")).child(Button::new("sec-ok").label("OK").primary().on_click(move |_, window, cx| save(window, cx))))
