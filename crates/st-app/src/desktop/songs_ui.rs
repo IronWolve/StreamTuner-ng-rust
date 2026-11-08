@@ -275,10 +275,15 @@ impl SongHistoryView {
             return;
         }
         let cur = self.selected.and_then(|s| entries.iter().position(|e| *e == s));
-        let next = match cur {
-            None => if delta >= 0 { 0 } else { entries.len() - 1 },
-            Some(i) => (i as isize + delta).clamp(0, entries.len() as isize - 1) as usize,
+        let last = entries.len() as isize - 1;
+        // with nothing selected a move down starts above the first row and a move up below the last, so Down and
+        // Page Down land on the first rows, Up on the last, End on the last and Home on the first
+        let from = match cur {
+            Some(i) => i as isize,
+            None if delta >= 0 => -1,
+            None => last + 1,
         };
+        let next = (from + delta).clamp(0, last) as usize;
         let line = entries[next];
         self.select(Some(line), cx);
         // show the heading too when the row is the first of its day
