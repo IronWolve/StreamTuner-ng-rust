@@ -23,12 +23,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod dialogs;
+mod dialogwin;
 mod fields;
 mod files;
 mod icons_ui;
 mod integration;
 mod menus;
-mod movable;
 mod options;
 mod prefs;
 mod shutdown;
@@ -79,6 +79,8 @@ pub struct RootView {
     pub(crate) viz_drag: Option<f32>,
     pub(crate) viz_last: std::time::Instant,
     pub(crate) win_w: f32,
+    /// The main window's bounds as of the last frame, for centring dialog windows over it.
+    pub(crate) win_bounds: Bounds<Pixels>,
     data_rev_seen: u64,
     extra_cid: Option<String>,
     dragging: Option<u8>,
@@ -244,7 +246,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -557,6 +559,7 @@ impl RootView {
 
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.win_bounds = window.bounds();
         let t = tokens(cx).clone();
         let v = self.app.controller.view.clone();
         window.set_window_title(identity::APP_NAME);
@@ -914,7 +917,8 @@ pub fn run(data: DataDir) -> ExitCode {
             let _ = handle.update(cx, |_, window, cx| root.update(cx, |this, cx| this.open_tray_menu(300, 260, window, cx)));
         }
         cx.on_window_closed(|cx, _id| {
-            if cx.windows().is_empty() {
+            // the app ends with its main window: dialog windows alone do not keep it running
+            if cx.windows().iter().all(|w| dialogwin::is_dialog(cx, w.window_id())) {
                 cx.quit();
             }
         })

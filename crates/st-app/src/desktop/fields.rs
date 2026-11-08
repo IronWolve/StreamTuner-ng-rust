@@ -2,17 +2,15 @@
 //! and a filter that suits its kind. Filters belong to the feed and last for the session; they narrow the stations
 //! loaded so far, and combine with each other and with the quick filter box.
 
-use super::movable::{movable, DragPos};
+use super::dialogwin::{self, buttons, Builder, Parts, Reuse};
 use super::options::list_max;
 use super::RootView;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_core::compat::thousands;
@@ -148,7 +146,7 @@ impl Render for FieldsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx).clone();
         let window_h: f32 = window.viewport_size().height.into();
-        let body_max = (window_h - 300.0).max(240.0);
+        let body_max = (window_h - 200.0).max(160.0);
         let (choices, (shown, total)) = {
             let r = self.root.read(cx);
             let table = r.table.read(cx);
@@ -228,8 +226,8 @@ impl Render for FieldsView {
 }
 
 impl RootView {
-    /// The Fields box of the feed on screen (right-clicking a feed switches to it first).
-    pub(crate) fn fields_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The Fields window of the feed on screen (right-clicking a feed switches to it first).
+    pub(crate) fn fields_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(cid) = self.app.controller.view.current_service.clone() else { return };
         let meta = self.app.controller.deps().host.meta(&cid);
         let title = meta.as_ref().map(|m| m.title.clone()).unwrap_or_default();
@@ -237,19 +235,23 @@ impl RootView {
         let saved = self.field_filters.get(&cid).cloned().unwrap_or_default();
         let offered: Vec<String> = self.table.read(cx).field_choices().into_iter().map(|(k, _, _)| k).collect();
         let me = cx.entity();
-        let view = cx.new(|cx| FieldsView::new(me, cid, offered, extras, saved, window, cx));
-        let ready = view.clone();
-        window.defer(cx, move |_w, cx| ready.update(cx, |v, _| v.live = true));
-        let window_w: f32 = window.viewport_size().width.into();
-        let card_w = (window_w * 0.7).clamp(640.0, 900.0);
-        let pos = DragPos::default();
-        window.open_dialog(cx, move |dialog, _w, cx| {
-            let clear = view.clone();
-            movable(dialog, format!("Fields \u{2014} {title}"), &pos, cx).w(px(card_w)).child(view.clone()).footer(
-                DialogFooter::new()
-                    .child(Button::new("fld-clear").label("Clear filters").on_click(move |_, window, cx| clear.update(cx, |v, cx| v.clear(window, cx))))
-                    .child(Button::new("fld-close").label("Close").on_click(move |_, window, cx| window.close_dialog(cx))),
-            )
+        let mut spec = self.dialog_spec("fields", format!("Fields \u{2014} {title}"), (780.0, 640.0), (560.0, 360.0));
+        spec.scroll = false;
+        spec.reuse = Reuse::Replace;
+        dialogwin::open(cx, spec, move |window, cx| -> Builder {
+            let view = cx.new(|cx| FieldsView::new(me, cid, offered, extras, saved, window, cx));
+            let ready = view.clone();
+            window.defer(cx, move |_w, cx| ready.update(cx, |v, _| v.live = true));
+            Box::new(move |_w, _cx| {
+                let clear = view.clone();
+                Parts {
+                    body: view.clone().into_any_element(),
+                    footer: Some(buttons(vec![
+                        Button::new("fld-clear").label("Clear filters").on_click(move |_, window, cx| clear.update(cx, |v, cx| v.clear(window, cx))).into_any_element(),
+                        Button::new("fld-close").label("Close").on_click(|_, window, _| window.remove_window()).into_any_element(),
+                    ])),
+                }
+            })
         });
     }
 

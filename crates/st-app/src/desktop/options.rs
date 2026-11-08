@@ -103,7 +103,18 @@ impl OptionsView {
             }
         })
         .detach();
+        // the listen key is saved when the window goes, however it is closed
+        cx.on_release(|this, cx| this.flush_key(cx)).detach();
         OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, scroll: ScrollHandle::new() }
+    }
+
+    /// Save a changed listen key without a view context (the window is closing).
+    fn flush_key(&mut self, cx: &mut App) {
+        if !self.key_dirty {
+            return;
+        }
+        let text = self.key.read(cx).value().trim().to_string();
+        let _ = self.root.update(cx, |r, _| r.app.controller.deps().settings.set("audioaddict_listen_key", Value::String(text)));
     }
 
     /// Saved on Enter, on losing focus and when the dialog closes; the value is stripped.
@@ -523,7 +534,7 @@ impl Render for OptionsView {
         // the card grows with the tab's contents; it scrolls only when the window is too short to show them all
         // (title bar, tab bar, footer and the card's top margin take about 215 px)
         let window_h: f32 = window.viewport_size().height.into();
-        let body_max = (window_h - 215.0).max(300.0);
+        let body_max = (window_h - 150.0).max(160.0);
         let body = match self.tab {
             0 => self.plugins_tab(&t, cx),
             1 => self.themes_tab(&t, cx),
