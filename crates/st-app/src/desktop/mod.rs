@@ -31,6 +31,7 @@ mod icons_ui;
 mod integration;
 mod menus;
 mod options;
+mod panes;
 mod prefs;
 mod shutdown;
 mod sidebar;
@@ -38,7 +39,7 @@ mod traymenu;
 mod viz_ui;
 mod wallpaper;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -81,8 +82,13 @@ pub struct RootView {
     pub(crate) viz_last: std::time::Instant,
     pub(crate) win_w: f32,
     /// Scroll positions of the Services and Categories lists.
-    svc_scroll: ScrollHandle,
-    cats_scroll: ScrollHandle,
+    pub(crate) svc_scroll: ScrollHandle,
+    pub(crate) cats_scroll: ScrollHandle,
+    /// Keyboard focus of the two lists, and their type-ahead.
+    pub(crate) svc_focus: FocusHandle,
+    pub(crate) cat_focus: FocusHandle,
+    pub(crate) svc_typed: panes::TypeAhead,
+    pub(crate) cat_typed: panes::TypeAhead,
     /// The main window's bounds as of the last frame, for centring dialog windows over it.
     pub(crate) win_bounds: Bounds<Pixels>,
     data_rev_seen: u64,
@@ -250,7 +256,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: ScrollHandle::new(), win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: ScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -528,8 +534,9 @@ impl RootView {
         Some(div().absolute().left(px(6.0)).bottom(px(6.0)).w(px(w)).p(px(1.0)).bg(t.panel).border_1().border_color(t.popup_border).rounded(px(6.0)).overflow_hidden().child(img(ImageSource::Render(image)).w(px(w - 2.0)).object_fit(ObjectFit::Contain)).into_any_element())
     }
 
-    fn pane_header(t: &st_ui::Tokens, text: &str) -> impl IntoElement {
-        div().h(px(PANE_HEADER_H)).w_full().px_2().flex().items_center().bg(t.panel2).text_color(t.text).font_weight(FontWeight::BOLD).child(text.to_string())
+    /// A pane's heading; the pane that has the keyboard shows an accent line under it.
+    fn pane_header(t: &st_ui::Tokens, text: &str, focused: bool) -> impl IntoElement {
+        div().h(px(PANE_HEADER_H)).w_full().px_2().flex().items_center().bg(t.panel2).text_color(t.text).font_weight(FontWeight::BOLD).border_b_2().border_color(if focused { t.accent } else { t.panel2 }).child(text.to_string())
     }
 
     fn service_row(&self, i: usize, s: &ServiceEntry, selected: bool, t: &st_ui::Tokens, cx: &mut Context<Self>) -> impl IntoElement {
@@ -759,14 +766,27 @@ impl Render for RootView {
                     .bg(t.panel)
                     .border_1()
                     .border_color(t.panel2)
-                    .child(Self::pane_header(&t, "Services"))
+                    .child(Self::pane_header(&t, "Services", self.svc_focus.is_focused(window)))
                     .child(
                         div()
                             .relative()
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .child(div().id("svcs").absolute().top_0().left_0().right_0().bottom_0().overflow_y_scroll().track_scroll(&self.svc_scroll).children(services))
+                            .child(div()
+                                    .id("svcs")
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .track_focus(&self.svc_focus)
+                                    .key_context("PaneList")
+                                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.list_key(0, ev, w, cx)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _e: &MouseDownEvent, w, cx| w.focus(&this.svc_focus, cx)))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.svc_scroll)
+                                    .children(services))
                             .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.svc_scroll).mode(ScrollbarMode::Scrolling))),
                     )
                     .children(self.art_box(&t)),
@@ -783,14 +803,28 @@ impl Render for RootView {
                     .bg(t.panel)
                     .border_1()
                     .border_color(t.panel2)
-                    .child(Self::pane_header(&t, "Categories"))
+                    .child(Self::pane_header(&t, "Categories", self.cat_focus.is_focused(window)))
                     .child(
                         div()
                             .relative()
                             .flex_1()
                             .min_h(px(0.0))
                             .w_full()
-                            .child(div().id("cats").absolute().top_0().left_0().right_0().bottom_0().overflow_y_scroll().track_scroll(&self.cats_scroll).pr(Scrollbar::width()).children(categories))
+                            .child(div()
+                                    .id("cats")
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom_0()
+                                    .track_focus(&self.cat_focus)
+                                    .key_context("PaneList")
+                                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.list_key(1, ev, w, cx)))
+                                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _e: &MouseDownEvent, w, cx| w.focus(&this.cat_focus, cx)))
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.cats_scroll)
+                                    .pr(Scrollbar::width())
+                                    .children(categories))
                             .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.cats_scroll).mode(ScrollbarMode::Always))),
                     ),
             )
@@ -900,6 +934,8 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &MenuHelp, w, cx| this.open_menu_later(5, w, cx)))
             .on_action(cx.listener(|this, _: &VolumeUp, w, cx| this.nudge_volume(5, w, cx)))
             .on_action(cx.listener(|this, _: &VolumeDown, w, cx| this.nudge_volume(-5, w, cx)))
+            .on_action(cx.listener(|this, _: &NextPane, w, cx| this.cycle_pane(false, w, cx)))
+            .on_action(cx.listener(|this, _: &PrevPane, w, cx| this.cycle_pane(true, w, cx)))
             .child(menubar)
             .child(
                 div()
@@ -951,6 +987,13 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-up", VolumeUp, None),
             KeyBinding::new("ctrl-down", VolumeDown, None),
             KeyBinding::new("escape", ClearSearch, Some("Root")),
+            // Tab moves between the three panes (the kit's own Tab is for the dialogs' fields); F6 does it from anywhere
+            KeyBinding::new("tab", NextPane, Some("PaneList")),
+            KeyBinding::new("shift-tab", PrevPane, Some("PaneList")),
+            KeyBinding::new("tab", NextPane, Some("StationTable")),
+            KeyBinding::new("shift-tab", PrevPane, Some("StationTable")),
+            KeyBinding::new("f6", NextPane, None),
+            KeyBinding::new("shift-f6", PrevPane, None),
         ]);
         let Some((app, themes, theme_id)) = holder.lock().unwrap().take() else { return };
         let t = st_theme::find(&themes, &theme_id);

@@ -852,8 +852,9 @@ impl StationTable {
 }
 
 impl Render for StationTable {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx).clone();
+        let focused = self.focus.is_focused(window);
         let cols = self.visible();
         let total_w: f32 = cols.iter().map(|c| c.width).sum();
         let sort = self.sort.clone();
@@ -1076,7 +1077,7 @@ impl Render for StationTable {
             .flex_col()
             .bg(t.panel)
             .border_1()
-            .border_color(t.panel2)
+            .border_color(if focused { t.accent } else { t.panel2 })
             .relative()
             // a drag of a header or of a header's edge follows the mouse over the whole window, not just over the table
             .child(
