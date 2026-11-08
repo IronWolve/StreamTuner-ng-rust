@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::unversioned::transport::DefaultConnector;
 
+/// The browser-style user agent some directories insist on.
+pub const BROWSER_UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36";
 pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_TEXT: u64 = 4 << 20;
 pub const MAX_BYTES: u64 = 32 << 20;

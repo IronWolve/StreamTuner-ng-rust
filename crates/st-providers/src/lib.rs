@@ -4,5 +4,7 @@ pub mod fip;
 pub mod jamendo;
 pub mod litt;
 pub mod nightride;
+pub mod radiobrowser;
 pub mod radioparadise;
+pub mod shoutcast;
 pub mod somafm;

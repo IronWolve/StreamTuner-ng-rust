@@ -1,0 +1,347 @@
+//! RadioBrowser: the anchor directory. Free, about 50,000 stations, open API, no key.
+//!
+//! Endpoints (`https://<mirror>.api.radio-browser.info/json/...`): mirrors are discovered once per session from
+//! `all.api.radio-browser.info/json/servers` (5 s; names must match `^[a-z0-9-]+\.api\.radio-browser\.info$`), shuffled,
+//! and each call tries the last-good mirror first and at most 3 mirrors in total. Shapes read: `tags` (`name`),
+//! `countries` (`name`, `iso_3166_1`, `stationcount`), and station pages (`name`, `url_resolved`/`url`, `homepage`,
+//! `favicon`, `tags`, `country`, `votes`, `clickcount`, `bitrate`, `codec`, `language`, `state`).
+//! Replicated quirks: the discovery flag is set before the attempt, so a failed discovery is never retried in the session
+//! (the fallback mirror `de1` is used); the hidden setting `radiobrowser_srv` is tried first until discovery succeeds;
+//! a station page that is not a list is an error; a search ignores the category and searches the whole directory.
+
+use serde_json::Value;
+use st_core::pyutil::{py_str, py_truthy, strip, title_case};
+use st_core::urlparse::quote;
+use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
+use st_host::{CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, SortSpec};
+use st_net::NetError;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub const ID: &str = "radiobrowser";
+const TOP: &str = "\u{2605} Top 1000";
+const ALL: &str = "\u{2605} All Stations";
+const COUNTRY: &str = "Country: ";
+const MIN_COUNTRY_STATIONS: i64 = 10;
+const MAX_MIRRORS_PER_CALL: usize = 3;
+const ALL_LIMIT: usize = 100_000;
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct State {
+    order: Vec<String>,
+    discovered: bool,
+    good: Option<String>,
+    countries: Option<HashMap<String, String>>,
+    primed: bool,
+}
+
+pub struct RadioBrowser {
+    /// Where the mirror list is discovered (tests point it elsewhere).
+    discovery_url: String,
+    /// `Some(base)` bypasses discovery and uses `{base}/json/{endpoint}` (tests).
+    fixed_base: Option<String>,
+    state: Mutex<State>,
+}
+
+impl RadioBrowser {
+    pub fn new() -> RadioBrowser {
+        RadioBrowser { discovery_url: "https://all.api.radio-browser.info/json/servers".into(), fixed_base: None, state: Mutex::new(State::default()) }
+    }
+
+    /// Tests: talk to one fixed base URL such as `http://127.0.0.1:1234`.
+    pub fn with_fixed_base(base: &str) -> RadioBrowser {
+        RadioBrowser { fixed_base: Some(base.trim_end_matches('/').into()), ..RadioBrowser::new() }
+    }
+
+    fn shuffle(items: &mut [String]) {
+        let mut x = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(88172645463325252, |d| d.as_nanos() as u64) | 1;
+        for i in (1..items.len()).rev() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            items.swap(i, (x % (i as u64 + 1)) as usize);
+        }
+    }
+
+    fn valid_mirror_name(name: &str) -> bool {
+        let Some(label) = name.strip_suffix(".api.radio-browser.info") else { return false };
+        !label.is_empty() && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+
+    /// GET `<mirror>/json/<endpoint>` with failover; raises the last error only if every mirror fails.
+    fn get(&self, ctx: &CallContext, endpoint: &str, params: Vec<(String, String)>, timeout: Option<Duration>) -> ProviderResult<Value> {
+        let origin = "radiobrowser::get";
+        let timeout = timeout.unwrap_or(Duration::from_secs(8));
+        let mk = |url: String| {
+            let mut o = ctx.request();
+            o.timeout = timeout;
+            o.params = params.clone();
+            (url, o)
+        };
+        if let Some(base) = &self.fixed_base {
+            let (url, o) = mk(format!("{base}/json/{endpoint}"));
+            return ctx.http.get_json(&url, &o).map_err(|e| ProviderError::from_net(e, origin));
+        }
+        let (do_discover, pref) = {
+            let mut s = self.state.lock().unwrap();
+            if !s.primed {
+                s.primed = true;
+                s.order = vec!["de1".into()];
+                let pref = ctx.options.get("radiobrowser_srv");
+                if !pref.is_empty() {
+                    s.order.retain(|x| *x != pref);
+                    s.order.insert(0, pref.clone());
+                }
+            }
+            let d = !s.discovered;
+            s.discovered = true; // set before the attempt: a failed discovery is never retried
+            (d, ())
+        };
+        let _ = pref;
+        if do_discover {
+            let mut o = ctx.request();
+            o.timeout = Duration::from_secs(5);
+            match ctx.http.get_json(&self.discovery_url, &o) {
+                Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+                Err(_) => {}
+                Ok(Value::Array(list)) => {
+                    let mut names: Vec<String> = Vec::new();
+                    for r in &list {
+                        let n = r.get("name").map(|v| if let Value::String(s) = v { s.clone() } else { String::new() }).unwrap_or_default();
+                        if r.is_object() && !names.contains(&n) {
+                            names.push(n);
+                        }
+                    }
+                    let mut found: Vec<String> = names
+                        .iter()
+                        .filter(|n| Self::valid_mirror_name(n))
+                        .map(|n| n.trim_end_matches(".api.radio-browser.info").to_string())
+                        .collect();
+                    if !found.is_empty() {
+                        Self::shuffle(&mut found);
+                        self.state.lock().unwrap().order = found;
+                    }
+                }
+                Ok(_) => {}
+            }
+        }
+        let order: Vec<String> = {
+            let s = self.state.lock().unwrap();
+            match &s.good {
+                Some(g) => std::iter::once(g.clone()).chain(s.order.iter().filter(|x| *x != g).cloned()).collect(),
+                None => s.order.clone(),
+            }
+        };
+        let mut last: Option<ProviderError> = None;
+        for srv in order.iter().take(MAX_MIRRORS_PER_CALL) {
+            if ctx.cancel.is_cancelled() {
+                return Err(ProviderError { text: "request cancelled".into(), origin: None });
+            }
+            let (url, o) = mk(format!("https://{srv}.api.radio-browser.info/json/{endpoint}"));
+            match ctx.http.get_json(&url, &o) {
+                Ok(v) => {
+                    self.state.lock().unwrap().good = Some(srv.clone());
+                    return Ok(v);
+                }
+                Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+                Err(e) => last = Some(ProviderError::from_net(e, origin)),
+            }
+        }
+        Err(last.unwrap_or_else(|| ProviderError::new("RuntimeError", "no radio-browser mirror reachable", origin)))
+    }
+
+    fn country_map(&self, ctx: &CallContext, refresh: bool) -> ProviderResult<HashMap<String, String>> {
+        if !refresh {
+            if let Some(m) = self.state.lock().unwrap().countries.clone().filter(|m| !m.is_empty()) {
+                return Ok(m);
+            }
+        }
+        let data = self.get(ctx, "countries", vec![("hidebroken".into(), "true".into())], None)?;
+        let mut found = HashMap::new();
+        if let Value::Array(list) = data {
+            for c in list {
+                let (Some(name), Some(code)) = (c.get("name").and_then(Value::as_str), c.get("iso_3166_1").and_then(Value::as_str)) else { continue };
+                let count = c.get("stationcount").and_then(Value::as_i64);
+                if !strip(name).is_empty() && code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) && count.is_some_and(|n| n >= MIN_COUNTRY_STATIONS) {
+                    found.insert(format!("{COUNTRY}{}", st_core::pyutil::cut(strip(name), 80)), code.to_uppercase());
+                }
+            }
+        }
+        self.state.lock().unwrap().countries = Some(found.clone());
+        Ok(found)
+    }
+
+    fn language(v: Option<&Value>) -> String {
+        match v {
+            Some(Value::String(s)) => s.split(',').map(strip).filter(|p| !p.is_empty()).map(title_case).collect::<Vec<_>>().join(", "),
+            _ => String::new(),
+        }
+    }
+
+    fn map(data: &[Value]) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for s in data {
+            let Some(o) = s.as_object() else { continue };
+            let text = |k: &str| match o.get(k) {
+                Some(Value::String(t)) => t.clone(),
+                _ => String::new(),
+            };
+            let codec = match o.get("codec") {
+                Some(Value::String(c)) => c.to_lowercase(),
+                _ => String::new(),
+            };
+            let url = o.get("url_resolved").filter(|x| py_truthy(x)).or_else(|| o.get("url")).map(|v| if let Value::String(s) = v { s.clone() } else { String::new() }).unwrap_or_default();
+            let mut r = Row::make(&text("name"), &url);
+            r.homepage = text("homepage");
+            r.favicon = text("favicon");
+            r.genre = text("tags");
+            r.country = text("country");
+            r.votes = to_count(o.get("votes").filter(|x| py_truthy(x)));
+            r.listeners = to_count(o.get("clickcount").filter(|x| py_truthy(x)));
+            r.bitrate = to_count(o.get("bitrate").filter(|x| py_truthy(x)));
+            r.format = if codec.is_empty() { String::new() } else { format!("audio/{codec}") };
+            r.listformat = "srv".into();
+            r.extra.push(("language".into(), ExtraValue::Text(Self::language(o.get("language")))));
+            if let Some(v) = o.get("state") {
+                if matches!(v, Value::String(_) | Value::Number(_)) {
+                    r.extra.push(("state".into(), ExtraValue::Text(py_str(v))));
+                }
+            }
+            rows.push(r);
+        }
+        rows
+    }
+
+    fn page(raw: Value, offset: usize, requested: usize, ceiling: usize) -> ProviderResult<PageResult> {
+        let Value::Array(list) = raw else {
+            return Err(ProviderError::new("ValueError", "RadioBrowser returned an invalid station page", "radiobrowser::page"));
+        };
+        let raw_count = list.len();
+        let rows = Self::map(&list);
+        let has_more = raw_count > 0 && raw_count >= requested && offset + raw_count < ceiling;
+        Ok(PageResult::Page { rows, has_more, next_offset: has_more.then_some(offset + raw_count), complete: true, errors: Vec::new() })
+    }
+}
+
+impl Default for RadioBrowser {
+    fn default() -> Self {
+        RadioBrowser::new()
+    }
+}
+
+impl Provider for RadioBrowser {
+    fn meta(&self) -> ProviderMeta {
+        let mut m = ProviderMeta::new(ID, "RadioBrowser");
+        m.description = "Community directory, ~50k stations, open API, no key.".into();
+        m.homepage = "https://www.radio-browser.info/".into();
+        m.priority = Priority::Core;
+        m.has_search = true;
+        m.category_pins = vec![TOP.into(), ALL.into()];
+        m.all_category = Some(ALL.into());
+        m.listeners_category = Some("\u{2605} With Listeners".into());
+        m.page_size = Some(250);
+        m.page_batch_size = Some(1000);
+        m.overrides_page = true;
+        m.extra_columns = vec![
+            ExtraColumn { label: "Language".into(), key: "language".into(), kind: ExtraKind::Text },
+            ExtraColumn { label: "State".into(), key: "state".into(), kind: ExtraKind::Text },
+        ];
+        let _ = SortSpec { column: String::new(), descending: false };
+        m
+    }
+
+    fn update_categories(&self, ctx: &CallContext) -> ProviderResult<Vec<String>> {
+        let origin = "radiobrowser::update_categories";
+        let params = vec![
+            ("order".into(), "stationcount".into()),
+            ("reverse".into(), "true".into()),
+            ("hidebroken".into(), "true".into()),
+            ("limit".into(), "80".into()),
+        ];
+        let tags = self.get(ctx, "tags", params, None)?;
+        let list = match tags {
+            Value::Array(a) => a,
+            Value::Object(m) => {
+                if m.is_empty() { Vec::new() } else { return Err(ProviderError::new("AttributeError", "'str' object has no attribute 'get'", origin)) }
+            }
+            _ => return Err(ProviderError::new("TypeError", "tags is not iterable", origin)),
+        };
+        let mut names: Vec<String> = Vec::new();
+        for t in &list {
+            let Some(o) = t.as_object() else {
+                return Err(ProviderError::new("AttributeError", "tag has no attribute 'get'", origin));
+            };
+            match o.get("name") {
+                Some(v) if py_truthy(v) => match v {
+                    Value::String(s) => names.push(title_case(s)),
+                    _ => return Err(ProviderError::new("AttributeError", "name has no attribute 'title'", origin)),
+                },
+                _ => {}
+            }
+        }
+        names.sort();
+        names.dedup();
+        let mut countries: Vec<String> = match self.country_map(ctx, true) {
+            Ok(m) => m.into_keys().collect(),
+            Err(e) if e.text == "request cancelled" => return Err(e),
+            Err(_) => Vec::new(),
+        };
+        countries.sort();
+        names.extend(countries);
+        let mut out = vec![TOP.to_string(), ALL.to_string()];
+        out.extend(names);
+        Ok(out)
+    }
+
+    fn update_streams_page(&self, ctx: &CallContext, category: &str, offset: usize, limit: Option<usize>, search: Option<&str>) -> ProviderResult<PageResult> {
+        let limit = limit.filter(|l| *l > 0).unwrap_or(ALL_LIMIT);
+        let mut params = vec![
+            ("hidebroken".to_string(), "true".to_string()),
+            ("order".into(), "clickcount".into()),
+            ("reverse".into(), "true".into()),
+            ("limit".into(), limit.to_string()),
+            ("offset".into(), offset.to_string()),
+        ];
+        if let Some(q) = search.filter(|s| !s.is_empty()) {
+            params.push(("name".into(), q.to_string()));
+            let raw = self.get(ctx, "stations/search", params, Some(FETCH_TIMEOUT))?;
+            return Self::page(raw, offset, limit, ALL_LIMIT);
+        }
+        if category == TOP {
+            if offset >= 1000 {
+                return Self::page(Value::Array(Vec::new()), offset, 0, 1000);
+            }
+            let l = limit.min(1000 - offset);
+            params[3].1 = l.to_string();
+            let raw = self.get(ctx, "stations/topclick", params, Some(FETCH_TIMEOUT))?;
+            return Self::page(raw, offset, l, 1000);
+        }
+        let endpoint = if category == ALL {
+            "stations".to_string()
+        } else if category.starts_with(COUNTRY) {
+            let code = self.country_map(ctx, false)?.get(category).cloned();
+            match code {
+                Some(c) => format!("stations/bycountrycodeexact/{c}"),
+                None => {
+                    return Err(ProviderError::new(
+                        "ValueError",
+                        format!("Unknown RadioBrowser country: {}", st_core::pyutil::cut(category, 80)),
+                        "radiobrowser::update_streams_page",
+                    ))
+                }
+            }
+        } else {
+            format!("stations/bytag/{}", quote(&category.to_lowercase()))
+        };
+        let raw = self.get(ctx, &endpoint, params, Some(FETCH_TIMEOUT))?;
+        Self::page(raw, offset, limit, ALL_LIMIT)
+    }
+
+    fn update_streams(&self, ctx: &CallContext, category: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
+        match self.update_streams_page(ctx, category, 0, Some(ALL_LIMIT), search)? {
+            PageResult::Page { rows, .. } | PageResult::List(rows) => Ok(rows),
+        }
+    }
+}
