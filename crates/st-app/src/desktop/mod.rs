@@ -7,6 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Disableable as _;
@@ -79,6 +80,9 @@ pub struct RootView {
     pub(crate) viz_drag: Option<f32>,
     pub(crate) viz_last: std::time::Instant,
     pub(crate) win_w: f32,
+    /// Scroll positions of the Services and Categories lists.
+    svc_scroll: ScrollHandle,
+    cats_scroll: ScrollHandle,
     /// The main window's bounds as of the last frame, for centring dialog windows over it.
     pub(crate) win_bounds: Bounds<Pixels>,
     data_rev_seen: u64,
@@ -246,7 +250,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: ScrollHandle::new(), win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -743,9 +747,53 @@ impl Render for RootView {
             .w_full()
             .flex()
             .flex_row()
-            .child(div().w(px(self.services_w)).flex_none().h_full().relative().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Services")).children(services).children(self.art_box(&t)))
+            .child(
+                div()
+                    .w(px(self.services_w))
+                    .flex_none()
+                    .h_full()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.panel2)
+                    .child(Self::pane_header(&t, "Services"))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(div().id("svcs").absolute().top_0().left_0().right_0().bottom_0().overflow_y_scroll().track_scroll(&self.svc_scroll).children(services))
+                            .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.svc_scroll).mode(ScrollbarMode::Scrolling))),
+                    )
+                    .children(self.art_box(&t)),
+            )
             .child(div().id("h1").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(0))))
-            .child(div().w(px(self.categories_w)).flex_none().h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Categories")).child(div().id("cats").flex_1().overflow_y_scroll().children(categories)))
+            .child(
+                div()
+                    .w(px(self.categories_w))
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.panel2)
+                    .child(Self::pane_header(&t, "Categories"))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .child(div().id("cats").absolute().top_0().left_0().right_0().bottom_0().overflow_y_scroll().track_scroll(&self.cats_scroll).pr(Scrollbar::width()).children(categories))
+                            .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.cats_scroll).mode(ScrollbarMode::Always))),
+                    ),
+            )
             .child(div().id("h2").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(1))))
             .child(station_pane);
         let status = div()

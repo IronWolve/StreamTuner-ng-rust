@@ -1106,16 +1106,37 @@ impl Render for StationTable {
                 .absolute()
                 .size_0(),
             )
+            // the rows and columns scroll in their own area; the two scroll bars sit in strips of their own beside and below it,
+            // so the last row and the last column end before the bars instead of running under them
             .child(
                 div()
-                    .id("table-x")
                     .flex_1()
-                    .w_full()
                     .min_h(px(0.0))
-                    .overflow_x_scroll()
-                    .track_scroll(&self.hscroll)
-                    .child(div().min_w(px(total_w)).h_full().flex().flex_col().child(header).child(list)),
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_row()
+                            .child(
+                                div()
+                                    .id("table-x")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .h_full()
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.hscroll)
+                                    .child(div().min_w(px(total_w)).h_full().flex().flex_col().child(header).child(list)),
+                            )
+                            .child(div().w(Scrollbar::width()).flex_none().h_full()),
+                    )
+                    .child(div().h(Scrollbar::width()).flex_none().w_full()),
             )
+            .child(div().absolute().top_0().right_0().w(Scrollbar::width()).h(px(HEADER_HEIGHT)).bg(t.panel2))
             .child(
                 div()
                     .absolute()
