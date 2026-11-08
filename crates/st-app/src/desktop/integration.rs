@@ -126,9 +126,7 @@ mod sys {
         }
 
         pub fn set_favorites(&self, titles: &[String]) {
-            for it in self.favorites.items() {
-                let _ = self.favorites.remove(it.as_ref());
-            }
+            while self.favorites.remove_at(0).is_some() {}
             if titles.is_empty() {
                 let _ = self.favorites.append(&self.none_yet);
                 return;
@@ -241,9 +239,10 @@ impl Integration {
 /// Show or hide the main window (the tray's Show / Hide and close-to-tray).
 #[cfg(windows)]
 pub(crate) fn set_window_visible(window: &gpui_kit::Window, visible: bool) {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE};
-    let Ok(h) = window.window_handle() else { return };
+    // the trait method: the window also has an inherent `window_handle` of its own kind
+    let Ok(h) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(w) = h.as_raw() else { return };
     let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
     // SAFETY: the handle belongs to this live window

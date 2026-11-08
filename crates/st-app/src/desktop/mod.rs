@@ -782,7 +782,8 @@ pub fn run(data: DataDir) -> ExitCode {
     };
     let theme_id = app.controller.deps().settings.get_str("theme", "dark");
     let holder: Arc<Mutex<Option<(App, Vec<Theme>, String)>>> = Arc::new(Mutex::new(Some((app, builtin, theme_id))));
-    gpui_kit::application().run(move |cx| {
+    // the kit's bundled icons (check marks, arrows) are served from the embedded asset source
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-l", OpenLocation, None),
