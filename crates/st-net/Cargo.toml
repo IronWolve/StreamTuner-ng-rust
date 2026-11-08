@@ -7,3 +7,6 @@ rust-version.workspace = true
 
 [dependencies]
 st-core = { path = "../st-core" }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+url = "2"
+serde_json = { version = "1", features = ["preserve_order"] }

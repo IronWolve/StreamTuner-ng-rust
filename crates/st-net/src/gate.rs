@@ -1,0 +1,111 @@
+//! The public-address gate and the resolver that enforces it (plan 9.6, S7).
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::NextTimeout;
+
+fn public_v4(a: Ipv4Addr) -> bool {
+    let o = a.octets();
+    !(a.is_loopback()
+        || o[0] == 10
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 100 && (64..=127).contains(&o[1]))
+        || (o[0] == 169 && o[1] == 254)
+        || o[0] == 0
+        || o[0] >= 240
+        || a.is_multicast()
+        || a.is_broadcast())
+}
+
+fn public_v6(a: Ipv6Addr) -> bool {
+    let s = a.segments();
+    if a.is_loopback() || a.is_unspecified() || a.is_multicast() {
+        return false;
+    }
+    if s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80 {
+        return false; // fc00::/7 unique local, fe80::/10 link local
+    }
+    if let Some(v4) = a.to_ipv4_mapped() {
+        return public_v4(v4);
+    }
+    // 6to4 (2002::/16) embeds an IPv4 address in bits 16..48
+    if s[0] == 0x2002 {
+        return public_v4(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
+    }
+    // Teredo (2001:0000::/32): the client address is the bitwise inverse of the last 32 bits
+    if s[0] == 0x2001 && s[1] == 0 {
+        return public_v4(Ipv4Addr::new(!(s[6] >> 8) as u8, !s[6] as u8, !(s[7] >> 8) as u8, !s[7] as u8));
+    }
+    true
+}
+
+/// True when the address is a public unicast address.
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => public_v4(a),
+        IpAddr::V6(a) => public_v6(a),
+    }
+}
+
+/// Resolves with the system resolver, then keeps only public addresses (unless `allow_all`).
+/// The connection goes to the vetted address while the URL host is kept for SNI and `Host`.
+pub struct GateResolver {
+    inner: DefaultResolver,
+    pub allow_all: bool,
+    cache: Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>,
+}
+
+impl std::fmt::Debug for GateResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GateResolver").field("allow_all", &self.allow_all).finish()
+    }
+}
+
+pub const GATE_MESSAGE: &str = "Automatic directory/artwork requests require a public network address";
+
+impl GateResolver {
+    pub fn new(allow_all: bool) -> GateResolver {
+        GateResolver { inner: DefaultResolver::default(), allow_all, cache: Mutex::new(HashMap::new()) }
+    }
+}
+
+impl Resolver for GateResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let key = format!("{}:{}", uri.host().unwrap_or(""), uri.port_u16().unwrap_or(0));
+        if let Some((at, addrs)) = self.cache.lock().unwrap().get(&key) {
+            if at.elapsed() < Duration::from_secs(30) {
+                let mut out = self.inner.empty();
+                for a in addrs.iter().take(16) {
+                    out.push(*a);
+                }
+                if !out.is_empty() {
+                    return Ok(out);
+                }
+            }
+        }
+        let all = self.inner.resolve(uri, config, timeout)?;
+        let vetted: Vec<SocketAddr> = all.iter().copied().filter(|a| self.allow_all || is_public_ip(a.ip())).collect();
+        if vetted.is_empty() {
+            return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, GATE_MESSAGE)));
+        }
+        let mut c = self.cache.lock().unwrap();
+        if c.len() >= 256 {
+            c.clear();
+        }
+        c.insert(key, (Instant::now(), vetted.clone()));
+        let mut out = self.inner.empty();
+        for a in vetted.iter().take(16) {
+            out.push(*a);
+        }
+        Ok(out)
+    }
+}

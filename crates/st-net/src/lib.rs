@@ -1,1 +1,8 @@
-//! st-net: see docs/plan.md section 9.2 for this crate's responsibility.
+//! st-net: the one HTTP policy (plan 9.6): TLS verification, manual redirects, a public-address
+//! gate on every resolved answer, size caps, per-provider sessions and cancellation.
+
+mod gate;
+mod service;
+
+pub use gate::is_public_ip;
+pub use service::{CancelToken, HttpService, Method, NetError, RequestOptions, Response};

@@ -1,0 +1,342 @@
+//! `HttpService`: blocking HTTP with manual redirects, size caps and cancellation.
+
+use crate::gate::{GateResolver, GATE_MESSAGE};
+use serde_json::Value;
+use st_core::identity;
+use st_core::security::{redact_url, valid_url};
+use st_core::urlparse::{quote_plus, urlsplit};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use ureq::unversioned::transport::DefaultConnector;
+
+pub const MAX_REDIRECTS: usize = 5;
+pub const MAX_TEXT: u64 = 4 << 20;
+pub const MAX_BYTES: u64 = 32 << 20;
+const MAX_SESSIONS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    Get,
+    Post,
+}
+
+/// Cooperative cancellation shared with the caller (checked between hops and body chunks).
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> CancelToken {
+        CancelToken::default()
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// Errors, with the original's wording in `Display`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetError {
+    /// `RequestException: <Kind> fetching <redacted url>`
+    Request(String),
+    /// `ValueError: ...` (URL, redirect and size policy)
+    Value(String),
+    /// `OSError: ...` (the public-address gate)
+    Os(String),
+    TooManyRedirects,
+    Cancelled,
+    Deadline,
+}
+
+impl std::fmt::Display for NetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NetError::Request(m) => write!(f, "RequestException: {m}"),
+            NetError::Value(m) => write!(f, "ValueError: {m}"),
+            NetError::Os(m) => write!(f, "OSError: {m}"),
+            NetError::TooManyRedirects => f.write_str("TooManyRedirects: Too many redirects"),
+            NetError::Cancelled => f.write_str("request cancelled"),
+            NetError::Deadline => f.write_str("timed out"),
+        }
+    }
+}
+
+impl std::error::Error for NetError {}
+
+#[derive(Debug, Clone)]
+pub struct RequestOptions {
+    pub method: Method,
+    pub headers: Vec<(String, String)>,
+    pub params: Vec<(String, String)>,
+    pub form: Option<Vec<(String, String)>>,
+    pub json: Option<Value>,
+    pub timeout: Duration,
+    pub max_bytes: u64,
+    pub follow_redirects: bool,
+    pub provider: Option<String>,
+    pub cancel: Option<CancelToken>,
+    pub deadline: Option<Instant>,
+}
+
+impl Default for RequestOptions {
+    fn default() -> Self {
+        RequestOptions {
+            method: Method::Get,
+            headers: Vec::new(),
+            params: Vec::new(),
+            form: None,
+            json: None,
+            timeout: Duration::from_secs(10),
+            max_bytes: MAX_BYTES,
+            follow_redirects: true,
+            provider: None,
+            cancel: None,
+            deadline: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Response {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub url: String,
+    pub body: Vec<u8>,
+}
+
+impl Response {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    pub fn json(&self) -> Result<Value, NetError> {
+        serde_json::from_slice(&self.body).map_err(|e| NetError::Value(format!("JSONDecodeError: {e}")))
+    }
+}
+
+struct Sessions {
+    order: VecDeque<String>,
+    agents: Vec<(String, ureq::Agent)>,
+}
+
+pub struct HttpService {
+    allow_all: bool,
+    sessions: Mutex<Sessions>,
+}
+
+fn build_agent(allow_all: bool) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .user_agent(identity::user_agent())
+        .accept("*/*")
+        .build();
+    ureq::Agent::with_parts(config, DefaultConnector::default(), GateResolver::new(allow_all))
+}
+
+fn kind_of(e: &ureq::Error) -> (&'static str, Option<NetError>) {
+    use ureq::Error as E;
+    match e {
+        E::Timeout(_) => ("Timeout", None),
+        E::HostNotFound => ("ConnectionError", None),
+        E::Io(io) if io.to_string().contains(GATE_MESSAGE) => ("", Some(NetError::Os(GATE_MESSAGE.into()))),
+        E::Io(_) | E::ConnectionFailed => ("ConnectionError", None),
+        E::Tls(_) | E::Rustls(_) | E::Pem(_) => ("SSLError", None),
+        E::BadUri(_) | E::Http(_) => ("InvalidURL", None),
+        _ => ("RequestException", None),
+    }
+}
+
+impl HttpService {
+    pub fn new() -> HttpService {
+        HttpService { allow_all: false, sessions: Mutex::new(Sessions { order: VecDeque::new(), agents: Vec::new() }) }
+    }
+
+    /// Test hook: disable the public-address gate so a loopback test server is reachable.
+    pub fn without_gate_for_tests() -> HttpService {
+        HttpService { allow_all: true, ..HttpService::new() }
+    }
+
+    fn agent(&self, key: &str) -> ureq::Agent {
+        let mut s = self.sessions.lock().unwrap();
+        if let Some(pos) = s.order.iter().position(|k| k == key) {
+            let k = s.order.remove(pos).unwrap();
+            s.order.push_back(k);
+        } else {
+            s.order.push_back(key.to_string());
+            s.agents.push((key.to_string(), build_agent(self.allow_all)));
+            while s.order.len() > MAX_SESSIONS {
+                if let Some(old) = s.order.pop_front() {
+                    s.agents.retain(|(k, _)| *k != old);
+                }
+            }
+        }
+        s.agents.iter().find(|(k, _)| k == key).map(|(_, a)| a.clone()).expect("session exists")
+    }
+
+    fn check(opts: &RequestOptions) -> Result<(), NetError> {
+        if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(NetError::Cancelled);
+        }
+        if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+            return Err(NetError::Deadline);
+        }
+        Ok(())
+    }
+
+    pub fn request(&self, url: &str, opts: &RequestOptions) -> Result<Response, NetError> {
+        let agent = self.agent(opts.provider.as_deref().unwrap_or("-"));
+        let started = Instant::now();
+        let mut url = url.to_string();
+        let mut method = opts.method;
+        let mut headers = opts.headers.clone();
+        let mut params = opts.params.clone();
+        let mut form = opts.form.clone();
+        let mut json = opts.json.clone();
+        for attempt in 0..=MAX_REDIRECTS {
+            Self::check(opts)?;
+            if !valid_url(&url, false, true, false) {
+                return Err(NetError::Value("Invalid HTTP URL".into()));
+            }
+            let mut full = url.clone();
+            if !params.is_empty() {
+                let q = params.iter().map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v))).collect::<Vec<_>>().join("&");
+                full.push(if full.contains('?') { '&' } else { '?' });
+                full.push_str(&q);
+            }
+            let mut timeout = opts.timeout;
+            if let Some(d) = opts.deadline {
+                timeout = timeout.min(d.saturating_duration_since(Instant::now()));
+            }
+            let fail = |e: ureq::Error| -> NetError {
+                let (kind, special) = kind_of(&e);
+                special.unwrap_or_else(|| NetError::Request(format!("{kind} fetching {}", redact_url(&url))))
+            };
+            let result = match method {
+                Method::Get => {
+                    let mut r = agent.get(&full);
+                    for (k, v) in &headers {
+                        r = r.header(k, v);
+                    }
+                    r.config().timeout_global(Some(timeout)).build().call()
+                }
+                Method::Post => {
+                    let mut r = agent.post(&full);
+                    for (k, v) in &headers {
+                        r = r.header(k, v);
+                    }
+                    let r = r.config().timeout_global(Some(timeout)).build();
+                    if let Some(f) = &form {
+                        let pairs: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                        r.send_form(pairs)
+                    } else if let Some(j) = &json {
+                        r.header("Content-Type", "application/json").send(serde_json::to_vec(j).unwrap_or_default().as_slice())
+                    } else {
+                        r.send_empty()
+                    }
+                }
+            };
+            let mut resp = result.map_err(fail)?;
+            let status = resp.status().as_u16();
+            let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
+            let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308) && location.is_some();
+            if opts.follow_redirects && is_redirect {
+                if attempt == MAX_REDIRECTS {
+                    return Err(NetError::TooManyRedirects);
+                }
+                let base = url::Url::parse(&url).map_err(|_| NetError::Value("Invalid HTTP URL".into()))?;
+                let target = base.join(&location.unwrap()).map_err(|_| NetError::Value("Invalid HTTP URL".into()))?.to_string();
+                let from = urlsplit(&url).ok();
+                let to = urlsplit(&target).ok();
+                if from.as_ref().is_some_and(|f| f.scheme == "https") && to.as_ref().is_none_or(|t| t.scheme != "https") {
+                    return Err(NetError::Value("HTTPS redirect downgrade blocked".into()));
+                }
+                if from.as_ref().map(|f| f.netloc.clone()) != to.as_ref().map(|t| t.netloc.clone()) {
+                    headers.retain(|(k, _)| !["authorization", "cookie", "proxy-authorization"].contains(&k.to_lowercase().as_str()));
+                }
+                params.clear();
+                if status == 303 || (matches!(status, 301 | 302) && method == Method::Post) {
+                    method = Method::Get;
+                    form = None;
+                    json = None;
+                }
+                url = target;
+                continue;
+            }
+            if status >= 400 {
+                return Err(NetError::Request(format!("HTTPError fetching {}", redact_url(&url))));
+            }
+            let declared = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).map(str::to_string);
+            if let Some(n) = declared.as_deref().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+                if n.parse::<u64>().map_or(true, |n| n > opts.max_bytes) {
+                    return Err(NetError::Value("Response exceeds the size limit".into()));
+                }
+            }
+            let hdrs: Vec<(String, String)> = resp
+                .headers()
+                .iter()
+                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
+                .collect();
+            let elapsed_limit = {
+                let base = Duration::from_secs(10).max(opts.timeout * 2);
+                match opts.deadline {
+                    Some(d) => base.min(d.saturating_duration_since(started)),
+                    None => base,
+                }
+            };
+            let mut reader = resp.body_mut().as_reader();
+            let mut body = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                Self::check(opts)?;
+                let n = reader.read(&mut buf).map_err(|e| {
+                    if e.to_string().contains(GATE_MESSAGE) {
+                        NetError::Os(GATE_MESSAGE.into())
+                    } else {
+                        NetError::Request(format!("ConnectionError fetching {}", redact_url(&url)))
+                    }
+                })?;
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&buf[..n]);
+                if body.len() as u64 > opts.max_bytes {
+                    return Err(NetError::Value("Response exceeds the size limit".into()));
+                }
+                if started.elapsed() > elapsed_limit {
+                    return Err(NetError::Request(format!("Timeout fetching {}", redact_url(&url))));
+                }
+            }
+            return Ok(Response { status, headers: hdrs, url, body });
+        }
+        Err(NetError::TooManyRedirects)
+    }
+
+    pub fn get_text(&self, url: &str, opts: &RequestOptions) -> Result<String, NetError> {
+        let mut o = opts.clone();
+        o.max_bytes = o.max_bytes.min(MAX_TEXT);
+        Ok(self.request(url, &o)?.text())
+    }
+
+    pub fn get_json(&self, url: &str, opts: &RequestOptions) -> Result<Value, NetError> {
+        self.request(url, opts)?.json()
+    }
+
+    pub fn get_bytes(&self, url: &str, opts: &RequestOptions) -> Result<Vec<u8>, NetError> {
+        Ok(self.request(url, opts)?.body)
+    }
+}
+
+impl Default for HttpService {
+    fn default() -> Self {
+        HttpService::new()
+    }
+}
