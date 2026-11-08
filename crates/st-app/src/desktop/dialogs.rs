@@ -301,9 +301,10 @@ impl RootView {
 
     /// Station Info (plan 4.13.3).
     pub(crate) fn station_info_dialog(&mut self, row: Row, _window: &mut Window, cx: &mut Context<Self>) {
-        let labels: std::collections::HashMap<String, String> = {
+        let (labels, dates): (std::collections::HashMap<String, String>, std::collections::HashSet<String>) = {
             let host = self.app.controller.deps().host.clone();
-            host.ids().iter().filter_map(|id| host.meta(id)).flat_map(|m| m.extra_columns).map(|c| (c.key, c.label)).collect()
+            let cols: Vec<st_core::ExtraColumn> = host.ids().iter().filter_map(|id| host.meta(id)).flat_map(|m| m.extra_columns).collect();
+            (cols.iter().map(|c| (c.key.clone(), c.label.clone())).collect(), cols.iter().filter(|c| c.kind == st_core::ExtraKind::Date).map(|c| c.key.clone()).collect())
         };
         let title = if row.title.is_empty() { "Station".to_string() } else { row.title.clone() };
         let mut spec = self.dialog_spec("station-info", title, (620.0, 480.0), (380.0, 260.0));
@@ -326,6 +327,7 @@ impl RootView {
                 for (k, v) in &row.extra {
                     let label = labels.get(k).cloned().unwrap_or_else(|| st_core::compat::title_case(&k.replace('_', " ")));
                     let text = match v {
+                        st_core::ExtraValue::Text(s) if dates.contains(k) => st_ui::table::local_time(s),
                         st_core::ExtraValue::Text(s) => s.clone(),
                         st_core::ExtraValue::Int(i) => i.to_string(),
                         st_core::ExtraValue::Float(f) => f.to_string(),

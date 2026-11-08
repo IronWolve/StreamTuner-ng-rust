@@ -6558,6 +6558,7 @@ dependencies = [
 name = "st-ui"
 version = "2.0.1"
 dependencies = [
+ "chrono",
  "gpui-kit",
  "image",
  "st-core",

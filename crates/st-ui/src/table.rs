@@ -96,6 +96,28 @@ pub fn col_key(c: &Col) -> String {
     }
 }
 
+/// A moment as the machine writes it (`2026-11-06T18:02:59Z`, or `2026-11-06 18:02:59` in UTC), if it reads as one.
+fn parse_utc(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    let t = text.trim();
+    if let Ok(d) = chrono::DateTime::parse_from_rfc3339(t) {
+        return Some(d.with_timezone(&chrono::Utc));
+    }
+    chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok().map(|n| n.and_utc())
+}
+
+/// A moment in a given time zone as people read it: `2026-11-06 1:45PM`.
+pub fn format_time_in<Tz: chrono::TimeZone>(text: &str, tz: &Tz) -> Option<String>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    Some(parse_utc(text)?.with_timezone(tz).format("%Y-%m-%d %-I:%M%p").to_string())
+}
+
+/// A moment in the time zone of the computer it is shown on; text that is not a moment is shown as it came.
+pub fn local_time(text: &str) -> String {
+    format_time_in(text, &chrono::Local).unwrap_or_else(|| text.to_string())
+}
+
 /// What a field holds; it decides the filter control the Fields box offers for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
@@ -660,8 +682,10 @@ impl StationTable {
             Col::Playing => r.playing.clone(),
             Col::Url => redact_url(&r.url),
             Col::Extra(k) => {
-                let int = self.extra.iter().any(|e| &e.key == k && e.kind == st_core::ExtraKind::Int);
-                extra_text(r, k, int)
+                let kind = self.extra.iter().find(|e| &e.key == k).map(|e| e.kind);
+                let text = extra_text(r, k, kind == Some(st_core::ExtraKind::Int));
+                // dates are stored as UTC text; the table shows them in the computer's own time zone
+                if kind == Some(st_core::ExtraKind::Date) { local_time(&text) } else { text }
             }
         }
     }
