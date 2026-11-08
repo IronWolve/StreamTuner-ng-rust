@@ -8,3 +8,6 @@ rust-version.workspace = true
 [dependencies]
 st-core = { path = "../st-core" }
 st-net = { path = "../st-net" }
+indexmap = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = { version = "1", features = ["preserve_order"] }

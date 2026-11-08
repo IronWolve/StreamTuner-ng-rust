@@ -1,0 +1,543 @@
+//! The airlock (plan 8.3): every provider call goes through `PluginHost::call`.
+
+use crate::messages as msg;
+use crate::provider::{CallContext, OptionSource, PageResult, Provider, ProviderError};
+use indexmap::IndexMap;
+use st_core::row::{station_rows, valid_columns};
+use st_core::security::{is_secret_key, redact_text, valid_id, valid_url, MAX_ROWS};
+use st_core::{CallResult, ExtraColumn, Row, Status};
+use st_net::{CancelToken, HttpService};
+use std::collections::{BTreeSet, HashMap};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(12);
+pub const AUTO_DISABLE_THRESHOLD: u32 = 3;
+pub const LOG_KEEP: usize = 500;
+const REGULAR_SLOTS: usize = 14;
+const PLAYBACK_SLOTS: usize = 2;
+const TOTAL_SLOTS: usize = 16;
+
+/// The six whitelisted methods.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    UpdateCategories,
+    RefreshCategories,
+    UpdateStreams,
+    RefreshStreams,
+    UpdateStreamsPage,
+    ResolveUrl,
+}
+
+/// What a call returns.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallData {
+    Categories(Vec<String>),
+    Rows(Vec<Row>),
+    Resolved(Row),
+}
+
+/// One call request.
+#[derive(Clone)]
+pub struct Call {
+    pub cid: String,
+    pub method: Method,
+    pub category: String,
+    pub offset: usize,
+    pub limit: Option<usize>,
+    pub search: Option<String>,
+    pub row: Option<Row>,
+    pub timeout: Duration,
+    pub cancel: Option<CancelToken>,
+    pub playback: bool,
+}
+
+impl Call {
+    pub fn new(cid: &str, method: Method) -> Call {
+        Call {
+            cid: cid.into(),
+            method,
+            category: String::new(),
+            offset: 0,
+            limit: None,
+            search: None,
+            row: None,
+            timeout: DEFAULT_TIMEOUT,
+            cancel: None,
+            playback: method == Method::ResolveUrl,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Health {
+    pub status: Option<Status>,
+    pub message: String,
+    pub consecutive_errors: u32,
+    pub error_count: u32,
+    pub ok_count: u32,
+    pub auto_disabled: bool,
+    pub log: Vec<String>,
+    last_logged: String,
+}
+
+/// Persisted per-provider switches (`plugin_state`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PluginState {
+    pub enabled: Option<bool>,
+    pub visible: Option<bool>,
+}
+
+struct Entry {
+    provider: Arc<dyn Provider>,
+    default_off: bool,
+}
+
+#[derive(Default)]
+struct Slots {
+    regular: usize,
+    playback: usize,
+    total: usize,
+    per_regular: HashMap<String, usize>,
+    per_playback: HashMap<String, usize>,
+}
+
+struct Inner {
+    providers: IndexMap<String, Entry>,
+    health: HashMap<String, Health>,
+    state: HashMap<String, PluginState>,
+    slots: Slots,
+}
+
+type PersistFn = dyn Fn(&HashMap<String, PluginState>) + Send + Sync;
+
+pub struct PluginHost {
+    inner: Arc<Mutex<Inner>>,
+    http: Arc<HttpService>,
+    options: Arc<dyn OptionSource>,
+    persist: Arc<PersistFn>,
+    secrets: Arc<dyn Fn() -> Vec<String> + Send + Sync>,
+}
+
+/// Releases one lane reservation when the worker thread really exits.
+struct Reservation {
+    inner: Arc<Mutex<Inner>>,
+    cid: String,
+    playback: bool,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let s = &mut g.slots;
+        s.total = s.total.saturating_sub(1);
+        let (count, per) = if self.playback { (&mut s.playback, &mut s.per_playback) } else { (&mut s.regular, &mut s.per_regular) };
+        *count = count.saturating_sub(1);
+        if let Some(n) = per.get_mut(&self.cid) {
+            *n = n.saturating_sub(1);
+        }
+    }
+}
+
+fn panic_text(p: Box<dyn std::any::Any + Send>, origin: &str) -> String {
+    let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "panic".into());
+    format!("panic: {m}  [{origin}]")
+}
+
+enum Raw {
+    Categories(Vec<String>),
+    Rows(Vec<Row>),
+    Page(PageResult),
+    Resolved(Row),
+}
+
+impl PluginHost {
+    pub fn new(http: Arc<HttpService>, options: Arc<dyn OptionSource>, persist: Arc<PersistFn>) -> PluginHost {
+        PluginHost {
+            inner: Arc::new(Mutex::new(Inner {
+                providers: IndexMap::new(),
+                health: HashMap::new(),
+                state: HashMap::new(),
+                slots: Slots::default(),
+            })),
+            http,
+            options,
+            persist,
+            secrets: Arc::new(Vec::new),
+        }
+    }
+
+    /// Where the host asks for the secret values to redact from messages.
+    pub fn set_secret_source(&mut self, f: Arc<dyn Fn() -> Vec<String> + Send + Sync>) {
+        self.secrets = f;
+    }
+
+    /// Load the saved `plugin_state` (only valid ids are kept).
+    pub fn load_state(&self, saved: HashMap<String, PluginState>) {
+        let mut g = self.inner.lock().unwrap();
+        g.state = saved.into_iter().filter(|(k, _)| valid_id(k)).collect();
+    }
+
+    /// Register a provider. `default_off` is the per-release default-off table of D20.
+    pub fn register(&self, provider: Arc<dyn Provider>, default_off: bool) -> Result<(), String> {
+        let meta = provider.meta();
+        if !valid_id(&meta.id) {
+            return Err(format!("provider id {:?} is not valid", meta.id));
+        }
+        if meta.id == "bookmarks" || meta.id == "local" {
+            if !meta.test_only && !meta.id.is_empty() && meta.priority != crate::provider::Priority::Core {
+                return Err(format!("provider id {:?} is reserved", meta.id));
+            }
+        }
+        if is_secret_key(&meta.id) {
+            return Err(format!("provider id {:?} looks like a credential name", meta.id));
+        }
+        let mut g = self.inner.lock().unwrap();
+        g.health.entry(meta.id.clone()).or_default();
+        g.providers.insert(meta.id.clone(), Entry { provider, default_off });
+        Ok(())
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        self.inner.lock().unwrap().providers.keys().cloned().collect()
+    }
+
+    pub fn meta(&self, cid: &str) -> Option<crate::provider::ProviderMeta> {
+        self.inner.lock().unwrap().providers.get(cid).map(|e| e.provider.meta())
+    }
+
+    pub fn health(&self, cid: &str) -> Health {
+        self.inner.lock().unwrap().health.get(cid).cloned().unwrap_or_default()
+    }
+
+    pub fn is_enabled(&self, cid: &str) -> bool {
+        let g = self.inner.lock().unwrap();
+        match g.state.get(cid).and_then(|s| s.enabled) {
+            Some(v) => v,
+            None => g.providers.get(cid).is_some_and(|e| !e.default_off && e.provider.default_enabled()),
+        }
+    }
+
+    pub fn is_visible(&self, cid: &str) -> bool {
+        self.inner.lock().unwrap().state.get(cid).and_then(|s| s.visible).unwrap_or(true)
+    }
+
+    pub fn set_enabled(&self, cid: &str, on: bool) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.state.entry(cid.to_string()).or_default().enabled = Some(on);
+            if on {
+                if let Some(h) = g.health.get_mut(cid) {
+                    h.auto_disabled = false;
+                    h.consecutive_errors = 0;
+                }
+            }
+        }
+        self.persist_state();
+    }
+
+    pub fn set_visible(&self, cid: &str, on: bool) {
+        self.inner.lock().unwrap().state.entry(cid.to_string()).or_default().visible = Some(on);
+        self.persist_state();
+    }
+
+    /// Reload/Retry re-enables a provider that was auto-disabled in this session (and only that).
+    pub fn reenable_if_auto_disabled(&self, cid: &str) -> bool {
+        let was = self.inner.lock().unwrap().health.get(cid).is_some_and(|h| h.auto_disabled);
+        if was {
+            self.set_enabled(cid, true);
+        }
+        was
+    }
+
+    fn persist_state(&self) {
+        let snapshot = self.inner.lock().unwrap().state.clone();
+        (self.persist)(&snapshot);
+    }
+
+    /// The validated extra columns a provider declares (re-validated on every call).
+    pub fn columns_for(&self, cid: &str) -> Vec<ExtraColumn> {
+        let decl = self.meta(cid).map(|m| m.extra_columns).unwrap_or_default();
+        valid_columns(&decl, &mut Vec::new())
+    }
+
+    fn redact(&self, text: &str) -> String {
+        redact_text(text, &(self.secrets)())
+    }
+
+    fn log(h: &mut Health, message: &str) {
+        if message.is_empty() || message == h.last_logged {
+            return;
+        }
+        h.last_logged = message.to_string();
+        h.log.push(format!("{}  {message}", chrono::Local::now().format("%H:%M:%S")));
+        let extra = h.log.len().saturating_sub(LOG_KEEP);
+        h.log.drain(..extra);
+    }
+
+    fn record(&self, cid: &str, result: CallResult<CallData>) -> CallResult<CallData> {
+        let mut persist = false;
+        {
+            let mut g = self.inner.lock().unwrap();
+            let state_enabled_false = {
+                let h = g.health.entry(cid.to_string()).or_default();
+                h.status = Some(result.status);
+                h.message = result.message.clone();
+                if matches!(result.status, Status::Error | Status::Timeout) {
+                    h.consecutive_errors += 1;
+                    h.error_count += 1;
+                    Self::log(h, &result.message);
+                    if h.consecutive_errors >= AUTO_DISABLE_THRESHOLD && !h.auto_disabled {
+                        h.auto_disabled = true;
+                        h.message = msg::auto_disabled(h.consecutive_errors, &result.message);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    h.consecutive_errors = 0;
+                    h.ok_count += 1;
+                    if result.message.contains("rejected from") {
+                        Self::log(h, &result.message);
+                    }
+                    if result.status == Status::Partial {
+                        for e in result.errors.iter().take(5) {
+                            Self::log(h, &format!("partial: {e}"));
+                        }
+                    }
+                    false
+                }
+            };
+            if state_enabled_false {
+                g.state.entry(cid.to_string()).or_default().enabled = Some(false);
+                persist = true;
+            }
+        }
+        if persist {
+            self.persist_state();
+        }
+        result
+    }
+
+    fn fail(status: Status, message: &str) -> CallResult<CallData> {
+        let mut r = CallResult::new(status);
+        r.message = message.to_string();
+        r
+    }
+
+    /// Run one provider call behind the guard. Never panics, never blocks past the deadline.
+    pub fn call(&self, req: &Call) -> CallResult<CallData> {
+        let cid = req.cid.as_str();
+        let (provider, test_only) = {
+            let g = self.inner.lock().unwrap();
+            match g.providers.get(cid) {
+                None => return Self::fail(Status::Error, &format!("{}{cid}", msg::NO_SUCH_PLUGIN)),
+                Some(e) => (e.provider.clone(), e.provider.meta().test_only),
+            }
+        };
+        if !test_only && !self.is_enabled(cid) {
+            return Self::fail(Status::Disabled, msg::DISABLED);
+        }
+        // Capacity: per-provider cap 2 regular + 1 playback, then the lane's reserved slots, then the 16 total.
+        {
+            let mut g = self.inner.lock().unwrap();
+            let s = &mut g.slots;
+            let (per_limit, lane_used, lane_cap) =
+                if req.playback { (1, s.playback, PLAYBACK_SLOTS) } else { (2, s.regular, REGULAR_SLOTS) };
+            let per_used = if req.playback { s.per_playback.get(cid) } else { s.per_regular.get(cid) }.copied().unwrap_or(0);
+            if per_used >= per_limit || lane_used >= lane_cap {
+                return Self::fail(Status::Timeout, msg::STILL_RUNNING);
+            }
+            if s.total >= TOTAL_SLOTS {
+                return Self::fail(Status::Timeout, msg::CAPACITY_BUSY);
+            }
+            if req.playback {
+                s.playback += 1;
+                *s.per_playback.entry(cid.to_string()).or_default() += 1;
+            } else {
+                s.regular += 1;
+                *s.per_regular.entry(cid.to_string()).or_default() += 1;
+            }
+            s.total += 1;
+        }
+        let reservation = Reservation { inner: self.inner.clone(), cid: cid.to_string(), playback: req.playback };
+        let internal_cancel = CancelToken::new();
+        let deadline = Instant::now() + req.timeout;
+        let ctx = CallContext {
+            http: self.http.clone(),
+            cancel: internal_cancel.clone(),
+            deadline,
+            provider_id: cid.to_string(),
+            options: self.options.clone(),
+        };
+        let (tx, rx) = channel::<Result<Raw, ProviderError>>();
+        let job = req.clone();
+        let origin = format!("{}::{:?}", cid, job.method);
+        let spawn = std::thread::Builder::new().name(format!("lane-{cid}")).spawn(move || {
+            let _hold = reservation; // released when this thread really exits
+            let out = catch_unwind(AssertUnwindSafe(|| run_method(provider.as_ref(), &ctx, &job)));
+            let _ = tx.send(match out {
+                Ok(r) => r,
+                Err(p) => Err(ProviderError { text: panic_text(p, &origin), origin: None }),
+            });
+        });
+        if spawn.is_err() {
+            return Self::fail(Status::Busy, msg::QUEUE_FULL);
+        }
+        let external = req.cancel.clone();
+        let raw = loop {
+            if external.as_ref().is_some_and(CancelToken::is_cancelled) {
+                internal_cancel.cancel();
+                return self.record(cid, Self::fail(Status::Cancelled, msg::CANCELLED));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                internal_cancel.cancel();
+                return self.record(cid, Self::fail(Status::Timeout, &msg::timed_out(req.timeout.as_secs_f64())));
+            }
+            match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(r) => break r,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return self.record(cid, Self::fail(Status::Error, "worker ended without a result"));
+                }
+            }
+        };
+        if Instant::now() >= deadline {
+            internal_cancel.cancel();
+            return self.record(cid, Self::fail(Status::Timeout, &msg::timed_out(req.timeout.as_secs_f64())));
+        }
+        if external.as_ref().is_some_and(CancelToken::is_cancelled) {
+            internal_cancel.cancel();
+            return self.record(cid, Self::fail(Status::Cancelled, msg::CANCELLED));
+        }
+        match raw {
+            Err(e) => {
+                let mut m = e.text.clone();
+                if let Some(o) = &e.origin {
+                    if !m.contains("  [") {
+                        m.push_str(&format!("  [{o}]"));
+                    }
+                }
+                let m: String = self.redact(&m).chars().take(2048).collect();
+                self.record(cid, Self::fail(Status::Error, &m))
+            }
+            Ok(raw) => self.finish(req, raw),
+        }
+    }
+
+    fn finish(&self, req: &Call, raw: Raw) -> CallResult<CallData> {
+        let cid = req.cid.as_str();
+        let meta = self.meta(cid);
+        let local = meta.as_ref().is_some_and(|m| m.local_files);
+        match raw {
+            Raw::Categories(c) => {
+                let cats: Vec<String> = c.into_iter().take(MAX_ROWS).map(|s| st_core::pyutil::cut(&s, 256)).collect();
+                if cats.is_empty() {
+                    let mut r = CallResult::new(Status::Empty);
+                    r.data = Some(CallData::Categories(Vec::new()));
+                    r.message = msg::NO_RESULTS.into();
+                    return self.record(cid, r);
+                }
+                let mut r = CallResult::new(Status::Ok);
+                r.data = Some(CallData::Categories(cats));
+                self.record(cid, r)
+            }
+            Raw::Resolved(row) => {
+                if !valid_url(&row.url, false, false, local) {
+                    return self.record(cid, Self::fail(Status::Error, msg::INVALID_PLAYBACK_URL));
+                }
+                let mut r = CallResult::new(Status::Ok);
+                r.data = Some(CallData::Resolved(row));
+                self.record(cid, r)
+            }
+            Raw::Rows(_) | Raw::Page(_) => {
+                let (rows, has_more, next_offset, complete, errors) = match raw {
+                    Raw::Page(PageResult::Page { rows, has_more, next_offset, complete, errors }) => {
+                        if next_offset.is_some_and(|n| n <= req.offset) {
+                            return self.record(cid, Self::fail(Status::Error, msg::INVALID_PAGE_METADATA));
+                        }
+                        let mut next = next_offset;
+                        if has_more && next.is_none() {
+                            let step = req
+                                .limit
+                                .filter(|l| *l > 0)
+                                .or(meta.as_ref().and_then(|m| m.page_batch_size))
+                                .or(meta.as_ref().and_then(|m| m.page_size))
+                                .filter(|s| *s > 0)
+                                .unwrap_or(1);
+                            next = Some(req.offset + step);
+                        }
+                        (rows, Some(has_more), next, complete, errors)
+                    }
+                    Raw::Page(PageResult::List(rows)) => {
+                        let custom = meta.as_ref().is_some_and(|m| m.overrides_page);
+                        if custom {
+                            let more = !rows.is_empty();
+                            let next = if more { req.limit.filter(|l| *l > 0).map(|l| req.offset + l) } else { None };
+                            (rows, Some(more), next, true, Vec::new())
+                        } else {
+                            (rows, Some(false), None, true, Vec::new())
+                        }
+                    }
+                    Raw::Rows(rows) => (rows, None, None, true, Vec::new()),
+                    _ => unreachable!(),
+                };
+                let columns = self.columns_for(cid);
+                let json = serde_json::Value::Array(rows.iter().map(Row::to_value).collect());
+                let mut rejected = Vec::new();
+                let mut ignored = BTreeSet::new();
+                let data = station_rows(&json, local, Some(&mut rejected), Some(&columns), Some(&mut ignored));
+                if !ignored.is_empty() {
+                    let mut g = self.inner.lock().unwrap();
+                    if let Some(h) = g.health.get_mut(cid) {
+                        let names: Vec<_> = ignored.iter().take(8).cloned().collect();
+                        Self::log(h, &format!("row extra value(s) ignored, not declared in extra_columns: {}", names.join(", ")));
+                    }
+                }
+                let note: String = if rejected.is_empty() {
+                    String::new()
+                } else {
+                    self.redact(&msg::rejected(rejected.len(), cid, &rejected[0])).chars().take(512).collect()
+                };
+                let safe_errors: Vec<String> = errors
+                    .iter()
+                    .take(50)
+                    .map(|e| self.redact(&st_core::pyutil::cut(e, 2048)).chars().take(512).collect())
+                    .collect();
+                let mut r;
+                if !safe_errors.is_empty() || !complete {
+                    r = CallResult::new(Status::Partial);
+                    r.message = msg::partial(safe_errors.len());
+                    r.complete = false;
+                    r.errors = safe_errors;
+                } else if data.is_empty() {
+                    r = CallResult::new(Status::Empty);
+                    r.message = if note.is_empty() { msg::NO_RESULTS.into() } else { note };
+                } else {
+                    r = CallResult::new(Status::Ok);
+                    r.message = note;
+                }
+                r.data = Some(CallData::Rows(data));
+                r.has_more = has_more;
+                r.next_offset = next_offset.map(|n| n as u64);
+                self.record(cid, r)
+            }
+        }
+    }
+}
+
+fn run_method(p: &dyn Provider, ctx: &CallContext, j: &Call) -> Result<Raw, ProviderError> {
+    let search = j.search.as_deref();
+    Ok(match j.method {
+        Method::UpdateCategories | Method::RefreshCategories => Raw::Categories(p.update_categories(ctx)?),
+        Method::UpdateStreams | Method::RefreshStreams => Raw::Rows(p.update_streams(ctx, &j.category, search)?),
+        Method::UpdateStreamsPage => Raw::Page(p.update_streams_page(ctx, &j.category, j.offset, j.limit, search)?),
+        Method::ResolveUrl => {
+            let row = j.row.clone().unwrap_or_default();
+            Raw::Resolved(p.resolve_url(ctx, &row)?)
+        }
+    })
+}

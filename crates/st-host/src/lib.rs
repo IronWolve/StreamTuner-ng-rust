@@ -1,1 +1,9 @@
-//! st-host: see docs/plan.md section 9.2 for this crate's responsibility.
+//! st-host: the `Provider` trait and the airlock that wraps every provider call.
+//! GUI-free. See docs/plan.md sections 8.2, 8.3.
+
+mod host;
+pub mod messages;
+mod provider;
+
+pub use host::{Call, CallData, Health, Method, PluginHost, PluginState, AUTO_DISABLE_THRESHOLD, DEFAULT_TIMEOUT, LOG_KEEP};
+pub use provider::*;
