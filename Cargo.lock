@@ -5994,8 +5994,11 @@ name = "st-app"
 version = "2.0.1"
 dependencies = [
  "gpui-kit",
+ "image",
  "indexmap",
+ "regex",
  "serde_json",
+ "sha1",
  "st-core",
  "st-host",
  "st-net",
@@ -6004,6 +6007,7 @@ dependencies = [
  "st-store",
  "st-theme",
  "st-ui",
+ "url",
 ]
 
 [[package]]

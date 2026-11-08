@@ -18,6 +18,8 @@ pub struct App {
     pub data: Option<DataDir>,
     pub load_errors: Vec<String>,
     pub themes_dir: std::path::PathBuf,
+    /// The one HTTP service (shared with the provider host); icon fetches use it too.
+    pub http: Arc<HttpService>,
 }
 
 /// Build the application on an opened data folder.
@@ -31,10 +33,10 @@ pub fn open(root: &Path, data: Option<DataDir>, player: Option<Arc<dyn Player>>)
     let local = LocalStations::load(&files, &mut errs);
     files.enable_async();
     let http = Arc::new(HttpService::new());
-    let host = Arc::new(Controller::make_host(&settings, &secrets, http));
+    let host = Arc::new(Controller::make_host(&settings, &secrets, http.clone()));
     let _ = Controller::register_builtin(&host, &bookmarks, &local);
     let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig::default())));
     let disk = DiskCache::new(root);
     let controller = Controller::new(Deps { host, player, settings, bookmarks, local, disk, files });
-    App { controller, data, load_errors: errs, themes_dir: root.join("themes") }
+    App { controller, data, load_errors: errs, themes_dir: root.join("themes"), http }
 }

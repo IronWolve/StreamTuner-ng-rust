@@ -68,6 +68,8 @@ pub enum TableEvent {
 pub type FavFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Builds the right-click menu of a row.
 pub type MenuFn = Rc<dyn Fn(PopupMenu, &Row, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+/// The icon of a row, asked for only while the row is painted; `None` shows no icon.
+pub type IconFn = Arc<dyn Fn(&Row) -> Option<Arc<RenderImage>> + Send + Sync>;
 /// Builds the right-click menu of the header (the hidden-columns menu).
 pub type HeaderMenuFn = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
@@ -109,6 +111,7 @@ pub struct StationTable {
     resizing: Option<(String, f32, f32)>,
     menu: Option<MenuFn>,
     header_menu: Option<HeaderMenuFn>,
+    icons: Option<IconFn>,
 }
 
 impl EventEmitter<TableEvent> for StationTable {}
@@ -141,11 +144,16 @@ impl StationTable {
             resizing: None,
             menu: None,
             header_menu: None,
+            icons: None,
         }
     }
 
     pub fn set_context_menu(&mut self, f: MenuFn) {
         self.menu = Some(f);
+    }
+
+    pub fn set_icon_provider(&mut self, f: IconFn) {
+        self.icons = Some(f);
     }
 
     pub fn set_header_menu(&mut self, f: HeaderMenuFn) {
@@ -498,7 +506,19 @@ impl Render for StationTable {
                             .when(selected, |d| d.bg(t.on).text_color(t.on_text))
                             .when(!selected, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
                             .children(cols2.iter().enumerate().map(|(ci, c)| {
-                                let cell = div().h_full().flex().items_center().px_2().border_r_1().border_color(t.grid).overflow_hidden().whitespace_nowrap().child(this.cell(r, &c.col));
+                                let icon = if c.col == Col::Title { this.icons.as_ref().and_then(|f| f(r)) } else { None };
+                                let cell = div()
+                                    .h_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .px_2()
+                                    .border_r_1()
+                                    .border_color(t.grid)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .children(icon.map(|i| gpui_kit::img(ImageSource::Render(i)).w(px(16.0)).h(px(16.0)).flex_none().object_fit(ObjectFit::Contain)))
+                                    .child(this.cell(r, &c.col));
                                 if ci + 1 == cols2.len() { cell.flex_1().min_w(px(c.width)) } else { cell.flex_none().w(px(c.width)) }
                             }))
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {

@@ -24,6 +24,7 @@ use std::time::Duration;
 
 mod dialogs;
 mod files;
+mod icons_ui;
 mod menus;
 mod options;
 mod prefs;
@@ -72,6 +73,9 @@ pub struct RootView {
     pub(crate) retry_pending: bool,
     pub(crate) shut: bool,
     pub(crate) wp: wallpaper::WallpaperState,
+    pub(crate) icons: Arc<icons_ui::IconManager>,
+    icon_repaint_at: Option<std::time::Instant>,
+    art_url: String,
 }
 
 pub(crate) fn dot(status: Option<Status>) -> Hsla {
@@ -102,6 +106,7 @@ impl RootView {
                 let (m3, r3) = (m.clone(), r.clone());
                 let (m4, r4) = (m.clone(), r.clone());
                 let r6 = r.clone();
+                let (m7, r7) = (m.clone(), r.clone());
                 let (m5, r5) = (m.clone(), r.clone());
                 let mut menu = menu
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Play").on_click(move |_e, _w, cx| {
@@ -112,7 +117,7 @@ impl RootView {
                     }))
                     .item(gpui_kit::component::menu::PopupMenuItem::new(if is_fav { "Remove from Favorites" } else { "Add to Favorites" }).on_click(move |_e, _w, cx| {
                         m2.update(cx, |t, cx| {
-                            t.app.controller.toggle_favorite(&r2);
+                            t.toggle_favorite_row(&r2);
                             cx.notify();
                         })
                     }))
@@ -128,6 +133,14 @@ impl RootView {
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
                         let row = r6.clone();
                         m4.update(cx, |t, cx| t.station_info_dialog(row, window, cx));
+                    }))
+                    .item(gpui_kit::component::menu::PopupMenuItem::new("Recache icon").on_click(move |_e, _w, cx| {
+                        let row = r7.clone();
+                        m7.update(cx, |t, cx| {
+                            t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
+                            t.icons.recache(&row);
+                            cx.notify();
+                        });
                     }));
                 if st_core::security::valid_url(&r.homepage, false, true, false) {
                     menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Open Website").on_click(move |_e, _w, cx| cx.open_url(&r4.homepage)));
@@ -187,17 +200,33 @@ impl RootView {
             _ => (160.0, 170.0),
         };
         let me = cx.entity();
+        let icons = {
+            let root = app.themes_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            let threads = app.controller.deps().settings.get_int("io_threads", 4).clamp(1, 32) as usize;
+            Arc::new(icons_ui::IconManager::new(crate::icons::IconStore::new(&root, app.http.clone()), app.controller.deps().settings.clone(), threads))
+        };
         table.update(cx, |t, _| {
             let m = me.clone();
             t.set_header_menu(std::rc::Rc::new(move |menu, _w, cx| menus::columns_items(menu, &m, cx)));
+            let ic = icons.clone();
+            t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, icon_repaint_at: None, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
         view.reapply_appearance(cx);
         view
+    }
+
+    /// Toggle a favourite; a newly added one without an icon gets the derived icon's URL stamped on it later.
+    pub(crate) fn toggle_favorite_row(&mut self, row: &Row) {
+        let was = self.app.controller.is_favorite(&row.url);
+        self.app.controller.toggle_favorite(row);
+        if !was && row.favicon.is_empty() && self.app.controller.is_favorite(&row.url) {
+            self.icons.derive_for_favorite(row, self.app.controller.deps().bookmarks.clone());
+        }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -222,6 +251,35 @@ impl RootView {
         if self.app.controller.view.current_service != self.extra_cid {
             self.extra_cid = self.app.controller.view.current_service.clone();
             self.apply_hidden_extra(cx);
+            self.icons.set_current_service(self.extra_cid.as_deref().unwrap_or(""));
+        }
+        if self.ticks % 25 == 1 {
+            self.icons.refresh_mode();
+            let host = self.app.controller.deps().host.clone();
+            let wanted: Vec<(String, String)> = self.app.controller.view.services.iter().filter(|s| s.id != "bookmarks" && s.id != "local").filter_map(|s| host.meta(&s.id).map(|m| (s.id.clone(), m.homepage))).collect();
+            self.icons.request_services(&wanted);
+        }
+        let playing_url = self.app.controller.view.playing.as_ref().map(|p| p.row.url.clone()).unwrap_or_default();
+        if playing_url != self.art_url {
+            self.art_url = playing_url;
+            match self.app.controller.view.playing.as_ref() {
+                Some(p) => self.icons.request_art(&p.row),
+                None => self.icons.clear_art(),
+            }
+            changed = true;
+        }
+        let drained = self.icons.drain();
+        for m in drained.messages {
+            self.app.controller.set_status(&m, false, Some(5));
+            changed = true;
+        }
+        if drained.repaint && self.icon_repaint_at.is_none() {
+            self.icon_repaint_at = Some(std::time::Instant::now() + Duration::from_millis(150));
+        }
+        if self.icon_repaint_at.is_some_and(|t| std::time::Instant::now() >= t) {
+            self.icon_repaint_at = None;
+            self.table.update(cx, |_, cx| cx.notify());
+            changed = true;
         }
         if self.app.controller.view.visualization == "spectrogram" && self.app.controller.view.playing.is_some() {
             let lv = self.app.controller.view.levels.unwrap_or([-100.0; 4]);
@@ -366,6 +424,20 @@ impl RootView {
         div().w(px(150.0)).h(px(24.0)).flex().flex_row().items_end().bg(t.groove).children(bars)
     }
 
+    /// The now-playing artwork: bottom-left of the Services pane, 56 to 140 px wide, hidden when art is off or nothing plays.
+    fn art_box(&self, t: &st_ui::Tokens) -> Option<AnyElement> {
+        if !self.app.controller.deps().settings.get_bool("show_album_art", true) || self.art_url.is_empty() {
+            return None;
+        }
+        let image = self.icons.art_for(&self.art_url).or_else(|| {
+            let src = self.app.controller.view.playing.as_ref().map(|p| p.source.clone())?;
+            self.icons.service_image(&src)
+        })?;
+        let natural: f32 = i32::from(image.size(0).width) as f32;
+        let w = natural.clamp(56.0, 140.0);
+        Some(div().absolute().left(px(6.0)).bottom(px(6.0)).w(px(w)).p(px(1.0)).bg(t.panel).border_1().border_color(t.popup_border).rounded(px(6.0)).overflow_hidden().child(img(ImageSource::Render(image)).w(px(w - 2.0)).object_fit(ObjectFit::Contain)).into_any_element())
+    }
+
     fn pane_header(t: &st_ui::Tokens, text: &str) -> impl IntoElement {
         div().h(px(PANE_HEADER_H)).w_full().px_2().flex().items_center().bg(t.panel2).text_color(t.text).font_weight(FontWeight::BOLD).child(text.to_string())
     }
@@ -383,8 +455,12 @@ impl RootView {
             .items_center()
             .when(selected, |d| d.bg(t.on).text_color(t.on_text))
             .when(!selected, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
-            .child(div().size(px(8.0)).rounded_full().bg(dot(s.status)))
-            .child(div().overflow_hidden().whitespace_nowrap().child(format!("{} {}", s.icon.clone().unwrap_or_default(), s.title).trim().to_string()))
+            .child(match (self.icons.service_image(&s.id), s.icon.clone()) {
+                (Some(i), _) => img(ImageSource::Render(i)).w(px(18.0)).h(px(18.0)).flex_none().object_fit(ObjectFit::Contain).into_any_element(),
+                (None, Some(e)) => div().w(px(18.0)).h(px(18.0)).flex_none().flex().items_center().justify_center().child(e).into_any_element(),
+                (None, None) => div().w(px(18.0)).h(px(18.0)).flex_none().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(t.dim)).into_any_element(),
+            })
+            .child(div().overflow_hidden().whitespace_nowrap().child(s.title.clone()))
             .on_click(cx.listener(move |this, _e, _w, cx| {
                 this.app.controller.select_service(&id);
                 cx.notify();
@@ -473,7 +549,7 @@ impl Render for RootView {
             .child(Button::new("addstation").label("Add station\u{2026}").disabled(self.app.controller.batch_pending).on_click(cx.listener(|this, _e, w, cx| this.add_station_dialog(w, cx))))
             .child(Button::new("fav").label("\u{2605} Favorite").when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
-                    this.app.controller.toggle_favorite(&r);
+                    this.toggle_favorite_row(&r);
                     cx.notify();
                 }
             })))
@@ -553,7 +629,7 @@ impl Render for RootView {
             .w_full()
             .flex()
             .flex_row()
-            .child(div().w(px(self.services_w)).flex_none().h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Services")).children(services))
+            .child(div().w(px(self.services_w)).flex_none().h_full().relative().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Services")).children(services).children(self.art_box(&t)))
             .child(div().id("h1").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(0))))
             .child(div().w(px(self.categories_w)).flex_none().h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Categories")).child(div().id("cats").flex_1().overflow_y_scroll().children(categories)))
             .child(div().id("h2").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(1))))
@@ -609,7 +685,7 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &ToggleFavorite, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
-                    this.app.controller.toggle_favorite(&r);
+                    this.toggle_favorite_row(&r);
                     cx.notify();
                 }
             }))

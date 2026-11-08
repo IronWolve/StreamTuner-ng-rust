@@ -5,6 +5,7 @@ pub mod bootstrap;
 pub mod controller;
 #[cfg(feature = "desktop")]
 pub mod desktop;
+pub mod icons;
 pub mod list_providers;
 pub mod memcache;
 pub mod selftest;

@@ -6,3 +6,4 @@ pub mod theme;
 pub mod wallpaper;
 
 pub use theme::{apply as apply_theme, color, tokens, Tokens};
+pub use wallpaper::render_image_from_bytes;

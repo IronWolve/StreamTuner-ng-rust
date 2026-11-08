@@ -444,7 +444,11 @@ impl OptionsView {
                         this.set_data_msg(format!("Cleared {} station-cache file(s).", st_core::compat::thousands(n as u64)), cx);
                     })))
                     .child(Button::new("clr-icons").label("Clear icon cache").on_click(cx.listener(move |this, _e, _w, cx| {
-                        let n = r2.update(cx, |r, _| r.app.controller.clear_icon_cache());
+                        let n = r2.update(cx, |r, cx| {
+                            let n = r.icons.clear_all();
+                            cx.notify();
+                            n
+                        });
                         this.set_data_msg(format!("Cleared {} icon-cache file(s).", st_core::compat::thousands(n as u64)), cx);
                     }))),
             )
