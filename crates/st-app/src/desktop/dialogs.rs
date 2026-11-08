@@ -238,6 +238,9 @@ impl RootView {
     }
 
     pub(crate) fn about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // the app's logo, decoded once and kept for later openings
+        static LOGO_IMAGE: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
+        let logo = LOGO_IMAGE.get_or_init(|| st_ui::wallpaper::render_image_from_bytes(crate::selftest::LOGO)).clone();
         window.open_dialog(cx, move |dialog, _w, cx| {
             let t = tokens(cx).clone();
             dialog.w(px(447.0)).child(
@@ -246,6 +249,7 @@ impl RootView {
                     .flex_col()
                     .items_center()
                     .gap_2()
+                    .children(logo.clone().map(|img| gpui_kit::img(ImageSource::Render(img)).w(px(112.0)).h(px(112.0)).flex_none().object_fit(ObjectFit::Contain)))
                     .child(
                         div()
                             .flex()
@@ -383,9 +387,12 @@ impl RootView {
         let settings = self.app.controller.deps().settings.clone();
         let view = cx.new(|cx| OptionsView::new(me, settings, window, cx));
         let v2 = view.clone();
+        // wider on a wide window, never narrower than the original card
+        let window_w: f32 = window.viewport_size().width.into();
+        let card_w = (window_w * 0.72).clamp(740.0, 1000.0);
         window.open_dialog(cx, move |dialog, _w, _cx| {
             let v = v2.clone();
-            dialog.title("Options").w(px(740.0)).child(view.clone()).footer(DialogFooter::new().child(Button::new("op-close").label("Close").on_click(move |_, window, cx| {
+            dialog.title("Options").w(px(card_w)).child(view.clone()).footer(DialogFooter::new().child(Button::new("op-close").label("Close").on_click(move |_, window, cx| {
                 v.update(cx, |o, cx| o.save_key(cx));
                 window.close_dialog(cx);
             })))

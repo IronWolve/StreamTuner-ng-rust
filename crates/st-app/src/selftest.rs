@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-const LOGO: &[u8] = include_bytes!("../../../assets/logo.png");
+pub(crate) const LOGO: &[u8] = include_bytes!("../../../assets/logo.png");
 
 /// A provider that misbehaves in one chosen way.
 struct Fixture {

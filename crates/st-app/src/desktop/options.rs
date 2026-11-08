@@ -33,6 +33,12 @@ pub struct OptionsView {
     threads: Entity<SliderState>,
 }
 
+/// The tallest a dropdown list may be: most of the window, so long lists (themes, fonts) show many entries at once.
+fn list_max(window: &Window) -> f32 {
+    let h: f32 = window.viewport_size().height.into();
+    (h - 140.0).clamp(380.0, 900.0)
+}
+
 fn heading(text: &str) -> Div {
     div().font_weight(FontWeight::BOLD).mt_2().child(text.to_string())
 }
@@ -209,8 +215,8 @@ impl OptionsView {
         let cur_label = themes.iter().find(|x| x.id == cur).map(theme_label).unwrap_or_default();
         let theme_btn = {
             let (root, me, themes, cur) = (root.clone(), me.clone(), themes.clone(), cur.clone());
-            Button::new("opt-theme").label(cur_label).dropdown_menu(move |menu: PopupMenu, _w, _cx| {
-                let mut menu = menu.scrollable(true).max_h(px(380.0));
+            Button::new("opt-theme").label(cur_label).dropdown_menu(move |menu: PopupMenu, w, _cx| {
+                let mut menu = menu.scrollable(true).max_h(px(list_max(w)));
                 for th in &themes {
                     let (id, root, me) = (th.id.clone(), root.clone(), me.clone());
                     menu = menu.item(PopupMenuItem::new(theme_label(th)).checked(cur == th.id).on_click(move |_e, _w, cx| {
@@ -264,8 +270,8 @@ impl OptionsView {
             let (root, me) = (root.clone(), me.clone());
             let fonts = self.fonts.clone();
             let family = family.clone();
-            Button::new("opt-font").label(if family.is_empty() { "System default".to_string() } else { family.clone() }).dropdown_menu(move |menu: PopupMenu, _w, _cx| {
-                let mut menu = menu.scrollable(true).max_h(px(380.0));
+            Button::new("opt-font").label(if family.is_empty() { "System default".to_string() } else { family.clone() }).dropdown_menu(move |menu: PopupMenu, w, _cx| {
+                let mut menu = menu.scrollable(true).max_h(px(list_max(w)));
                 for f in &fonts {
                     let (name, root, me) = (f.clone(), root.clone(), me.clone());
                     menu = menu.item(PopupMenuItem::new(f.clone()).checked(family == *f).on_click(move |_e, _w, cx| {
@@ -510,8 +516,12 @@ fn dir_total(p: &std::path::Path) -> u64 {
 }
 
 impl Render for OptionsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx).clone();
+        // the card grows with the tab's contents; it scrolls only when the window is too short to show them all
+        // (title bar, tab bar, footer and the card's top margin take about 215 px)
+        let window_h: f32 = window.viewport_size().height.into();
+        let body_max = (window_h - 215.0).max(300.0);
         let body = match self.tab {
             0 => self.plugins_tab(&t, cx),
             1 => self.themes_tab(&t, cx),
@@ -527,6 +537,6 @@ impl Render for OptionsView {
                 this.tab = *ix;
                 cx.notify();
             })).children(TABS.iter().map(|l| Tab::new().label(*l))))
-            .child(div().id("opt-scroll").h(px(430.0)).overflow_y_scroll().pr_2().child(body))
+            .child(div().id("opt-scroll").max_h(px(body_max)).overflow_y_scroll().pr_2().child(body))
     }
 }
