@@ -7,3 +7,4 @@ rust-version.workspace = true
 
 [dependencies]
 st-core = { path = "../st-core" }
+serde_json = { version = "1", features = ["preserve_order"] }
