@@ -5,6 +5,8 @@ use crate::bootstrap::{self, App};
 use crate::controller::{SearchScope, ServiceEntry};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Sizable as _, StyledExt as _};
 use gpui_kit::prelude::*;
@@ -22,7 +24,7 @@ use std::time::Duration;
 mod dialogs;
 mod menus;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -53,6 +55,7 @@ pub struct RootView {
     pub(crate) services_w: f32,
     pub(crate) categories_w: f32,
     pub(crate) search_scope: Scope,
+    pub(crate) filter_seq: u64,
     dragging: Option<u8>,
     pub quit: bool,
 }
@@ -67,6 +70,8 @@ fn dot(status: Option<Status>) -> Hsla {
 
 impl RootView {
     pub fn new(app: App, themes: Vec<Theme>, theme_id: String, window: &mut Window, cx: &mut Context<Self>) -> RootView {
+        let mut app = app;
+        app.controller.start();
         let fav_book = app.controller.deps().bookmarks.clone();
         let is_fav: st_ui::table::FavFn = Arc::new(move |u: &str| fav_book.is_favorite(u));
         let table = cx.new(|cx| StationTable::new(is_fav, cx));
@@ -123,18 +128,19 @@ impl RootView {
         cx.subscribe(&search, |this, input, ev: &InputEvent, cx| match ev {
             InputEvent::Change => {
                 if this.search_scope == Scope::Loaded {
-                    let text = input.read(cx).value().to_string();
-                    this.table.update(cx, |t, cx| t.set_filter(&text, cx));
-                    let (shown, total) = this.table.read(cx).counts();
-                    if !text.trim().is_empty() {
-                        let msg = if shown == 0 { "No matches in this list \u{2014} clear the filter or search this source".to_string() } else { format!("{} of {} stations", st_core::compat::thousands(shown as u64), st_core::compat::thousands(total as u64)) };
-                        this.app.controller.set_status(&msg, false, None);
-                    }
+                    this.schedule_filter(cx);
+                } else if input.read(cx).value().trim().is_empty() {
+                    // emptying the box leaves a search view
+                    this.app.controller.back_to_category();
+                    cx.notify();
                 }
-                cx.notify();
             }
             InputEvent::PressEnter { .. } => {
-                this.run_search(cx);
+                if this.search_scope == Scope::Loaded {
+                    this.apply_filter(cx);
+                } else {
+                    this.run_search(cx);
+                }
             }
             _ => {}
         })
@@ -161,7 +167,7 @@ impl RootView {
             Some(v) if v.len() == 3 && v.iter().all(|x| x.is_some_and(|n| n >= 0)) => (v[0].unwrap() as f32, v[1].unwrap() as f32),
             _ => (160.0, 170.0),
         };
-        RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, dragging: None, quit: false }
+        RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, dragging: None, quit: false }
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -197,32 +203,78 @@ impl RootView {
         }
     }
 
+    /// The loaded-list filter waits 220 ms after the last keystroke.
+    fn schedule_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_seq += 1;
+        let seq = self.filter_seq;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(220)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.filter_seq == seq {
+                    this.apply_filter(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Apply the typed text to the table now (Enter, the debounce firing, or switching back to the loaded list).
+    pub(crate) fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_seq += 1;
+        let text = self.search.read(cx).value().to_string();
+        self.table.update(cx, |t, cx| t.set_filter(&text, cx));
+        if !text.trim().is_empty() {
+            let (shown, total) = self.table.read(cx).counts();
+            let msg = if shown == 0 { "No matches in this list \u{2014} clear the filter or search this source".to_string() } else { format!("{} of {} stations", st_core::compat::thousands(shown as u64), st_core::compat::thousands(total as u64)) };
+            self.app.controller.set_status(&msg, false, None);
+        }
+        cx.notify();
+    }
+
     /// Enter or the Search button: a server scope asks the provider; the loaded-list scope already filters as you type.
     pub(crate) fn run_search(&mut self, cx: &mut Context<Self>) {
         let text = self.search.read(cx).value().to_string();
         match self.search_scope {
-            Scope::Loaded => {}
+            Scope::Loaded => self.apply_filter(cx),
             Scope::ThisSource => {
                 let supports = self.app.controller.view.current_service.as_deref().and_then(|c| self.app.controller.deps().host.meta(c)).is_some_and(|m| m.has_search);
-                if supports {
+                if text.trim().is_empty() {
+                    self.app.controller.back_to_category();
+                } else if supports {
                     self.app.controller.set_search(&text, SearchScope::ThisSource);
                 } else {
                     self.app.controller.set_status("This service supports filtering its loaded list; choose Loaded list", false, Some(4));
                 }
             }
-            Scope::AllSources => self.app.controller.set_status("Searching all sources is not available yet", false, Some(4)),
+            Scope::AllSources => self.app.controller.set_search(&text, SearchScope::AllSources),
         }
         cx.notify();
     }
 
-    fn cycle_scope(&mut self, cx: &mut Context<Self>) {
-        self.search_scope = match self.search_scope {
-            Scope::Loaded => Scope::ThisSource,
-            Scope::ThisSource => Scope::AllSources,
-            Scope::AllSources => Scope::Loaded,
-        };
-        let text = self.search.read(cx).value().to_string();
-        self.table.update(cx, |t, cx| t.set_filter(if self.search_scope == Scope::Loaded { &text } else { "" }, cx));
+    /// Switching to a server scope stops the debounce and clears the table filter without clearing the text;
+    /// switching back re-applies the filter at once.
+    pub(crate) fn set_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_scope = scope;
+        self.filter_seq += 1;
+        let ph = if scope == Scope::Loaded { "Filter loaded stations" } else { "Search stations\u{2026}" };
+        self.search.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+        if scope == Scope::Loaded {
+            self.apply_filter(cx);
+        } else {
+            self.table.update(cx, |t, cx| t.set_filter("", cx));
+        }
+        cx.notify();
+    }
+
+    /// Esc: empty the search box from anywhere in the window; the notice keeps its previous text.
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        if self.search_scope == Scope::Loaded {
+            self.table.update(cx, |t, cx| t.set_filter("", cx));
+            self.filter_seq += 1;
+        } else {
+            self.app.controller.back_to_category();
+        }
         cx.notify();
     }
 
@@ -362,7 +414,17 @@ impl Render for RootView {
             })))
             .child(div().text_color(t.text).child(" Search: "))
             .child(div().flex_1().child(Input::new(&self.search).cleanable(true)))
-            .child(Button::new("scope").label(scope_label).on_click(cx.listener(|this, _e, _w, cx| this.cycle_scope(cx))))
+            .child({
+                let (me, cur) = (cx.entity(), self.search_scope);
+                Button::new("scope").label(scope_label).dropdown_menu(move |menu: PopupMenu, _w, _cx| {
+                    let mut menu = menu;
+                    for (label, sc) in [("Loaded list", Scope::Loaded), ("This source", Scope::ThisSource), ("All sources", Scope::AllSources)] {
+                        let me = me.clone();
+                        menu = menu.item(PopupMenuItem::new(label).checked(cur == sc).on_click(move |_e, window, cx| me.update(cx, |t, cx| t.set_scope(sc, window, cx))));
+                    }
+                    menu
+                })
+            })
             .when(self.search_scope != Scope::Loaded, |d| d.child(Button::new("dosearch").label("Search").primary().on_click(cx.listener(|this, _e, _w, cx| this.run_search(cx)))));
         let playerbar = div()
             .h(px(PLAYER_H))
@@ -388,27 +450,35 @@ impl Render for RootView {
             .h_full()
             .flex()
             .flex_col()
-            .child(
+            .child({
+                let tip = v.notice_tip.clone();
+                let notice = div().id("notice").flex_1().overflow_hidden().text_color(t.dim).child(v.notice.clone());
+                let notice = if tip.is_empty() { notice } else { notice.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)) };
                 div()
-                    .h(px(PANE_HEADER_H))
+                    .min_h(px(PANE_HEADER_H))
                     .w_full()
                     .px_2()
+                    .py_1()
                     .flex()
                     .items_center()
                     .gap_2()
                     .bg(t.panel2)
                     .text_color(t.text)
-                    .child(div().font_weight(FontWeight::BOLD).child("Stations"))
-                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(t.dim).child(v.notice.clone()))
+                    .child(notice)
+                    .when(v.in_search, |d| d.child(Button::new("back").label("Back to category").small().on_click(cx.listener(|this, _e, _w, cx| {
+                        this.search.update(cx, |s, cx| s.set_value("", _w, cx));
+                        this.app.controller.back_to_category();
+                        cx.notify();
+                    }))))
+                    .when(v.can_retry, |d| d.child(Button::new("retry").label("Retry").small().on_click(cx.listener(|this, _e, _w, cx| {
+                        this.app.controller.retry();
+                        cx.notify();
+                    }))))
                     .when(v.can_cancel, |d| d.child(Button::new("cancel").label("Cancel loading").small().on_click(cx.listener(|this, _e, _w, cx| {
                         this.app.controller.cancel_loading();
                         cx.notify();
                     }))))
-                    .when(v.can_retry && !v.can_cancel, |d| d.child(Button::new("retry").label("Retry").small().on_click(cx.listener(|this, _e, _w, cx| {
-                        this.app.controller.retry();
-                        cx.notify();
-                    })))),
-            )
+            })
             .child(div().flex_1().child(self.table.clone()));
         let panes = div()
             .flex_1()
@@ -480,6 +550,7 @@ impl Render for RootView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
+            .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
             .child(menubar)
             .child(div().flex_1().w_full().px(px(MARGIN)).pt(px(MARGIN)).flex().flex_col().gap(px(MARGIN)).child(toolbar).child(playerbar).child(panes))
             .child(status)
@@ -511,6 +582,8 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-d", ToggleFavorite, None),
             KeyBinding::new("ctrl-.", StopPlayback, None),
             KeyBinding::new("ctrl-space", TogglePlay, None),
+            KeyBinding::new("ctrl-p", TogglePlay, None),
+            KeyBinding::new("escape", ClearSearch, Some("Root")),
         ]);
         let Some((app, themes, theme_id)) = holder.lock().unwrap().take() else { return };
         let t = st_theme::find(&themes, &theme_id);

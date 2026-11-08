@@ -17,7 +17,7 @@ use st_store::files::Files;
 use st_store::lists::{Bookmarks, LocalStations};
 use st_store::secrets::Secrets;
 use st_store::settings::Settings;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +26,8 @@ pub const LISTENERS_CATEGORY: &str = "\u{2605} With Listeners";
 const DISPLAY_CAP: usize = 100_000;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
+/// The background refresh of the visible category runs every 20 minutes (plan 5.4).
+pub const BACKGROUND_REFRESH_SECS: u64 = 20 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope {
@@ -80,6 +82,10 @@ pub struct View {
     pub levels: Option<[f32; 4]>,
     pub visualization: String,
     pub extra_columns: Vec<st_core::ExtraColumn>,
+    /// One `{service}: {reason}` line per failed service of an all-sources search (the notice tooltip).
+    pub notice_tip: String,
+    /// A search view is on screen (the Back to category button shows).
+    pub in_search: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +101,23 @@ enum Event {
     RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64)> },
     Page { token: Token, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool },
     Resolved { play_gen: u64, row: Row, result: st_core::CallResult<CallData> },
+    AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
+    BgDone { cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String },
+}
+
+/// An all-sources search in progress (plan 5.7).
+struct AllSearch {
+    view: u64,
+    query: String,
+    cancel: CancelToken,
+    pending: Vec<String>,
+    failures: Vec<(String, String)>,
+    seen: HashSet<String>,
+    rows: Vec<Row>,
+}
+
+struct BgJob {
+    cancel: CancelToken,
 }
 
 struct LoadHandle {
@@ -140,6 +163,11 @@ pub struct Controller {
     pub song_history: Vec<(String, String)>,
     meter_on: bool,
     status_expires: Option<Instant>,
+    all: Option<AllSearch>,
+    bg: HashMap<(String, String), BgJob>,
+    epochs: HashMap<String, u64>,
+    cache_gen: u64,
+    bg_secs: u64,
     pub view: View,
 }
 
@@ -221,6 +249,8 @@ impl Controller {
             levels: None,
             visualization,
             extra_columns: Vec::new(),
+            notice_tip: String::new(),
+            in_search: false,
         };
         let mut c = Controller {
             d,
@@ -244,6 +274,11 @@ impl Controller {
             song_history: Vec::new(),
             meter_on: false,
             status_expires: None,
+            all: None,
+            bg: HashMap::new(),
+            epochs: HashMap::new(),
+            cache_gen: 0,
+            bg_secs: 0,
             view,
         };
         c.refresh_services();
@@ -251,6 +286,13 @@ impl Controller {
             c.set_status(&format!("No audio engine \u{2014} {}", if e.is_empty() { "libmpv not found".to_string() } else { e }), false, None);
         }
         c
+    }
+
+    /// The first screen: Favorites, its first category, with the loading text until the list arrives (plan 4.1).
+    pub fn start(&mut self) {
+        self.select_service(FAVORITES);
+        self.view.notice = "Loading Favorites\u{2026}".into();
+        self.set_status("Loading Favorites\u{2026}", false, None);
     }
 
     /// Register Favorites and Local over the stores (tests add their own providers after this).
@@ -356,8 +398,13 @@ impl Controller {
         if let Some(l) = self.load.take() {
             l.cancel.cancel();
         }
+        if let Some(a) = self.all.take() {
+            a.cancel.cancel();
+        }
         self.view.loading = false;
         self.view.can_cancel = false;
+        self.view.in_search = false;
+        self.view.notice_tip.clear();
     }
 
     pub fn select_service(&mut self, cid: &str) {
@@ -490,6 +537,16 @@ impl Controller {
         });
     }
 
+    /// What an empty list says (plan 4.8): Favorites, History and Local have their own texts.
+    pub fn empty_message(&self) -> String {
+        match (self.view.current_service.as_deref(), self.view.current_category.as_deref()) {
+            (Some(FAVORITES), Some("History")) => "Your recently played stations will appear here".into(),
+            (Some(FAVORITES), _) => "No favorites yet \u{2014} choose a station and click Favorite".into(),
+            (Some(LOCAL), _) => "Add a station with File \u{2192} Add station\u{2026}".into(),
+            _ => "No stations returned \u{2014} try another category or Retry".into(),
+        }
+    }
+
     fn show_listeners(&mut self, rows: Vec<Row>) {
         let mut v: Vec<Row> = rows.into_iter().filter(|r| r.listeners > 0).collect();
         v.sort_by(|a, b| b.listeners.cmp(&a.listeners));
@@ -595,6 +652,13 @@ impl Controller {
         let (Some(cid), cat) = (self.view.current_service.clone(), self.view.current_category.clone()) else { return };
         let title = self.title_of(&cid);
         self.d.host.reenable_if_auto_disabled(&cid);
+        *self.epochs.entry(cid.clone()).or_insert(0) += 1;
+        for ((c, _), job) in self.bg.iter() {
+            if *c == cid {
+                job.cancel.cancel();
+            }
+        }
+        self.bg.retain(|(c, _), _| *c != cid);
         self.mem.mark_stale(&cid);
         if let Some(e) = self.cat_mem.get_mut(&cid) {
             e.1 = Stamp::Stale;
@@ -622,7 +686,14 @@ impl Controller {
     }
 
     pub fn retry(&mut self) {
-        self.reload();
+        if self.all.is_some() {
+            self.retry_all_failed();
+        } else if self.view.in_search && !self.view.search_text.is_empty() {
+            let (q, scope) = (self.view.search_text.clone(), self.view.search_scope);
+            self.set_search(&q, scope);
+        } else {
+            self.reload();
+        }
     }
 
     // ------------------------------------------------------------------ search
@@ -631,21 +702,360 @@ impl Controller {
         self.view.search_scope = scope;
         let text = text.trim().to_string();
         self.view.search_text = text.clone();
-        let Some(cid) = self.view.current_service.clone() else { return };
-        let Some(meta) = self.meta(&cid) else { return };
         if text.is_empty() {
-            // leaving a search view restores the category
-            if let Some(c) = self.view.current_category.clone() {
-                self.select_category(&c);
-            }
+            self.back_to_category();
             return;
         }
+        if scope == SearchScope::AllSources {
+            self.start_all_search(&text);
+            return;
+        }
+        let Some(cid) = self.view.current_service.clone() else { return };
+        let Some(meta) = self.meta(&cid) else { return };
         if scope == SearchScope::ThisSource && meta.has_search {
             let cat = self.view.current_category.clone().or(meta.all_category.clone()).unwrap_or_default();
             self.view_gen += 1;
             self.set_status(&format!("Searching {} for \u{201c}{text}\u{201d}\u{2026}", meta.title), false, None);
             self.start_load(&cid, &cat, Some(&text), false, false);
+            self.view.in_search = true;
         }
+    }
+
+    /// Leave a search view: the selected category comes back (Back to category, or the box emptied).
+    pub fn back_to_category(&mut self) {
+        let was_search = self.view.in_search || self.all.is_some() || self.load.as_ref().is_some_and(|l| l.search.is_some());
+        if !was_search {
+            return;
+        }
+        self.cancel_load();
+        self.view.search_text.clear();
+        match self.view.current_category.clone() {
+            Some(c) => self.select_category(&c),
+            None => {
+                self.view.rows = Arc::new(Vec::new());
+                self.view.rows_rev += 1;
+                self.view.notice.clear();
+            }
+        }
+    }
+
+    fn all_search_candidates(&self) -> Vec<String> {
+        self.d.host.ids().into_iter().filter(|id| id != FAVORITES && id != LOCAL).filter(|id| self.d.host.is_enabled(id) && self.meta(id).is_some_and(|m| m.has_search)).collect()
+    }
+
+    fn start_all_search(&mut self, query: &str) {
+        self.cancel_load();
+        self.view_gen += 1;
+        self.retain_buf.clear();
+        let ids = self.all_search_candidates();
+        self.view.rows = Arc::new(Vec::new());
+        self.view.rows_rev += 1;
+        self.view.in_search = true;
+        self.view.can_retry = false;
+        if ids.is_empty() {
+            self.view.notice = "No searchable services are enabled".into();
+            self.set_status("No searchable services are enabled", false, None);
+            return;
+        }
+        let cancel = CancelToken::new();
+        let msg = format!("Searching {} services\u{2026}", ids.len());
+        self.view.loading = true;
+        self.view.can_cancel = true;
+        self.view.notice = msg.clone();
+        self.set_status(&msg, false, None);
+        self.all = Some(AllSearch { view: self.view_gen, query: query.to_string(), cancel, pending: ids.clone(), failures: Vec::new(), seen: HashSet::new(), rows: Vec::new() });
+        for cid in ids {
+            self.spawn_all_pages(&cid);
+        }
+    }
+
+    /// One worker per service: pages of the provider's All category with the query (no retry-after-1s here).
+    fn spawn_all_pages(&mut self, cid: &str) {
+        let Some(a) = &self.all else { return };
+        let (view, query, cancel) = (a.view, a.query.clone(), a.cancel.clone());
+        let meta = self.meta(cid);
+        let (ps, pb) = meta.as_ref().map_or((None, None), |m| (m.page_size, m.page_batch_size));
+        let category = meta.as_ref().and_then(|m| m.all_category.clone()).unwrap_or_default();
+        let host = self.d.host.clone();
+        let tx = self.tx.clone();
+        let cid_s = cid.to_string();
+        let job = move || {
+            let mut offset = 0usize;
+            let mut limit = ps.filter(|p| *p > 0);
+            loop {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                let mut call = Call::new(&cid_s, Method::UpdateStreamsPage);
+                call.category = category.clone();
+                call.offset = offset;
+                call.limit = limit;
+                call.search = Some(query.clone());
+                call.timeout = LOAD_TIMEOUT;
+                call.cancel = Some(cancel.clone());
+                let r = host.call(&call);
+                if cancel.is_cancelled() {
+                    return;
+                }
+                if !r.ok() {
+                    let _ = tx.send(Event::AllPage { view, cid: cid_s, rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true });
+                    return;
+                }
+                let rows = match &r.data {
+                    Some(CallData::Rows(rows)) => rows.clone(),
+                    _ => Vec::new(),
+                };
+                let more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
+                let _ = tx.send(Event::AllPage { view, cid: cid_s.clone(), rows, status: r.status, message: r.message.clone(), errors: r.errors.clone(), complete: r.complete, last: !more });
+                if !more {
+                    return;
+                }
+                offset = r.next_offset.unwrap_or(0) as usize;
+                limit = pb.or(ps).filter(|l| *l > 0);
+            }
+        };
+        if self.work.submit(0, job).is_err() {
+            self.set_status(crate::pool::QUEUE_FULL, true, None);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_all_page(&mut self, view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool) {
+        if view != self.view_gen {
+            return;
+        }
+        let Some(a) = &mut self.all else { return };
+        if a.cancel.is_cancelled() {
+            return;
+        }
+        let redacted = |t: &str| redact_text(t, &[]);
+        let ok = matches!(status, Status::Ok | Status::Empty | Status::Partial);
+        if !ok {
+            let why = if message.is_empty() { "Unavailable".to_string() } else { redacted(&message) };
+            a.failures.retain(|(c, _)| *c != cid);
+            a.failures.push((cid.clone(), why));
+            a.pending.retain(|c| *c != cid);
+        } else {
+            let mut hit_cap = false;
+            for mut r in rows {
+                if a.rows.len() >= DISPLAY_CAP {
+                    hit_cap = true;
+                    break;
+                }
+                if !a.seen.insert(r.url.clone()) {
+                    continue;
+                }
+                if r.source.is_none() {
+                    r.source = Some(cid.clone()).filter(|s| st_core::security::valid_id(s));
+                }
+                a.rows.push(r);
+            }
+            if !errors.is_empty() || !complete {
+                let why = if errors.is_empty() { "Partial results".to_string() } else { redacted(&errors.join("; ")) };
+                a.failures.retain(|(c, _)| *c != cid);
+                a.failures.push((cid.clone(), why));
+            }
+            if hit_cap {
+                a.failures.retain(|(c, _)| *c != cid);
+                a.failures.push((cid.clone(), "Result limit reached; refine the search".into()));
+                a.pending.retain(|c| *c != cid);
+            } else if last {
+                a.pending.retain(|c| *c != cid);
+            }
+        }
+        // summary
+        let total = a.rows.len();
+        let pending = a.pending.len();
+        let titles: Vec<String> = a.failures.iter().map(|(c, _)| self.d.host.meta(c).map_or_else(|| c.clone(), |m| m.title)).collect();
+        let tip: Vec<String> = a.failures.iter().zip(titles.iter()).map(|((_, why), t)| format!("{t}: {why}")).collect();
+        let mut text = format!("{} results", n(total));
+        if pending > 0 {
+            text.push_str(&format!("; {pending} services searching\u{2026}"));
+        }
+        if !titles.is_empty() {
+            text.push_str(&format!("; {} services unavailable or partial: {}", titles.len(), titles.join(", ")));
+        } else if pending == 0 && total == 0 {
+            text = "No matching stations \u{2014} try a different search".into();
+        }
+        let shown: Vec<Row> = a.rows.clone();
+        let last_rows = shown.len();
+        let _ = last_rows;
+        let (failed, still) = (!a.failures.is_empty(), pending > 0);
+        let rows_changed = total != self.view.rows.len();
+        if rows_changed {
+            self.view.rows = Arc::new(shown);
+            self.view.rows_rev += 1;
+        }
+        self.view.notice = text.clone();
+        self.view.notice_tip = tip.join("\n");
+        self.view.can_cancel = still;
+        self.view.can_retry = failed && !still;
+        self.view.loading = still;
+        self.set_status(&text, false, None);
+    }
+
+    /// Retry re-runs only the failed services of an all-sources search (re-enabling auto-disabled ones).
+    fn retry_all_failed(&mut self) {
+        let Some(a) = &mut self.all else { return };
+        if !a.pending.is_empty() || a.failures.is_empty() {
+            return;
+        }
+        let failed: Vec<String> = a.failures.iter().map(|(c, _)| c.clone()).collect();
+        a.failures.clear();
+        a.pending = failed.clone();
+        let msg = format!("Retrying {} services; keeping previous results\u{2026}", failed.len());
+        self.view.can_retry = false;
+        self.view.can_cancel = true;
+        self.view.loading = true;
+        self.view.notice = msg.clone();
+        self.view.notice_tip.clear();
+        self.set_status(&msg, false, None);
+        for cid in failed {
+            self.d.host.reenable_if_auto_disabled(&cid);
+            self.spawn_all_pages(&cid);
+        }
+    }
+
+    // ------------------------------------------------------------------ background refresh
+
+    /// Refresh the visible category quietly: fresh categories first, then every page, de-duplicated by URL.
+    /// Skipped for Favorites/Local, an empty category, a search or derived view, a key already in flight and the key
+    /// being loaded in the foreground.
+    pub fn background_refresh(&mut self) {
+        let (Some(cid), Some(cat)) = (self.view.current_service.clone(), self.view.current_category.clone()) else { return };
+        if cid == FAVORITES || cid == LOCAL || cat.is_empty() || self.view.in_search || self.view.rows.is_empty() {
+            return;
+        }
+        let Some(meta) = self.meta(&cid) else { return };
+        if meta.listeners_category.as_deref() == Some(cat.as_str()) {
+            return;
+        }
+        let key = (cid.clone(), cat.clone());
+        if self.bg.contains_key(&key) || self.load.as_ref().is_some_and(|l| l.cid == cid && l.category == cat) {
+            return;
+        }
+        let epoch = *self.epochs.get(&cid).unwrap_or(&0);
+        let cgen = self.cache_gen;
+        let cancel = CancelToken::new();
+        self.bg.insert(key, BgJob { cancel: cancel.clone() });
+        let host = self.d.host.clone();
+        let tx = self.tx.clone();
+        let (ps, pb) = (meta.page_size, meta.page_batch_size);
+        let job = move || {
+            let done = |cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: &str| {
+                let _ = tx.send(Event::BgDone { cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, complete, error: error.to_string() });
+            };
+            let mut call = Call::new(&cid, Method::RefreshCategories);
+            call.timeout = LOAD_TIMEOUT;
+            call.cancel = Some(cancel.clone());
+            let r = host.call(&call);
+            if cancel.is_cancelled() {
+                return done(None, Vec::new(), false, "Refresh cancelled");
+            }
+            if !r.ok() {
+                return done(None, Vec::new(), false, &r.message);
+            }
+            let cats = match r.data {
+                Some(CallData::Categories(c)) if !c.is_empty() => Some(c),
+                _ => None,
+            };
+            let mut rows: Vec<Row> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            let (mut offset, mut limit, mut complete, mut error) = (0usize, ps.filter(|p| *p > 0), true, String::new());
+            loop {
+                if cancel.is_cancelled() {
+                    return done(cats, Vec::new(), false, "Refresh cancelled");
+                }
+                let mut call = Call::new(&cid, Method::UpdateStreamsPage);
+                call.category = cat.clone();
+                call.offset = offset;
+                call.limit = limit;
+                call.timeout = LOAD_TIMEOUT;
+                call.cancel = Some(cancel.clone());
+                let r = host.call(&call);
+                if cancel.is_cancelled() {
+                    return done(cats, Vec::new(), false, "Refresh cancelled");
+                }
+                if !r.ok() {
+                    return done(cats, Vec::new(), false, &r.message);
+                }
+                if !r.complete || !r.errors.is_empty() {
+                    complete = false;
+                    error = r.errors.join("; ");
+                }
+                if let Some(CallData::Rows(page)) = &r.data {
+                    for row in page {
+                        if rows.len() >= DISPLAY_CAP {
+                            complete = false;
+                            error = "Catalog limit reached".into();
+                            break;
+                        }
+                        if seen.insert(row.url.clone()) {
+                            rows.push(row.clone());
+                        }
+                    }
+                }
+                let more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
+                if !more || rows.len() >= DISPLAY_CAP {
+                    break;
+                }
+                offset = r.next_offset.unwrap_or(0) as usize;
+                limit = pb.or(ps).filter(|l| *l > 0);
+            }
+            done(cats, rows, complete, &error)
+        };
+        if self.work.submit(10, job).is_err() {
+            self.bg.retain(|_, _| false);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_bg_done(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
+        self.bg.remove(&(cid.clone(), cat.clone()));
+        if epoch != *self.epochs.get(&cid).unwrap_or(&0) || cgen != self.cache_gen {
+            return;
+        }
+        let looking = self.view.current_service.as_deref() == Some(cid.as_str()) && self.view.current_category.as_deref() == Some(cat.as_str());
+        let quiet = looking && !self.view.loading && !self.view.in_search;
+        if !complete || rows.is_empty() {
+            let _ = error;
+            if quiet {
+                self.view.notice = "Showing saved stations \u{2014} refresh incomplete; use Retry".into();
+                self.view.can_retry = true;
+            }
+            return;
+        }
+        if let Some(names) = cats {
+            self.cat_mem.insert(cid.clone(), (Arc::new(names.clone()), Stamp::At(Instant::now())));
+            let (disk, c2) = (self.d.disk.clone(), cid.clone());
+            let _ = self.cache.submit(1, move || {
+                let _ = disk.save(&c2, CATEGORIES_KEY, &Payload::Categories(names));
+            });
+        }
+        let arc = Arc::new(rows);
+        self.mem.put(&cid, &cat, arc.clone(), Stamp::At(Instant::now()));
+        let (disk, c2, k2, r2) = (self.d.disk.clone(), cid.clone(), cat.clone(), arc.clone());
+        let _ = self.cache.submit(1, move || {
+            let _ = disk.save(&c2, &k2, &Payload::Rows((*r2).clone()));
+        });
+        if quiet {
+            self.view.rows = arc.clone();
+            self.view.rows_rev += 1;
+            self.view.can_retry = false;
+            self.view.notice.clear();
+            self.set_status(&format!("{cat}: refreshed ({} stations)", n(arc.len())), false, Some(5));
+        }
+    }
+
+    /// Options: Clear station cache. Memory and disk snapshots go, running background refreshes are discarded.
+    pub fn clear_station_cache(&mut self) -> usize {
+        self.cache_gen += 1;
+        for (_, j) in self.bg.drain() {
+            j.cancel.cancel();
+        }
+        self.mem.clear();
+        self.cat_mem.clear();
+        self.d.disk.clear_disk()
     }
 
     // ------------------------------------------------------------------ event handling
@@ -765,6 +1175,8 @@ impl Controller {
                 }
             }
             Event::Page { token, cid, rows, status, message, errors, complete, last, retrying } => self.on_page(token, cid, rows, status, message, errors, complete, last, retrying),
+            Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
+            Event::BgDone { cid, cat, epoch, cgen, cats, rows, complete, error } => self.on_bg_done(cid, cat, epoch, cgen, cats, rows, complete, error),
             Event::Resolved { play_gen, row, result } => {
                 if play_gen != self.play_gen {
                     return;
@@ -863,7 +1275,7 @@ impl Controller {
             return;
         }
         if final_rows.is_empty() {
-            self.view.notice = if message.is_empty() { "No stations".into() } else { message.clone() };
+            self.view.notice = if message.is_empty() { self.empty_message() } else { message.clone() };
         }
         let status_text = match &search {
             Some(q) => format!("{} results \u{2014} {title}: \u{201c}{q}\u{201d}", n(final_rows.len())),
@@ -1019,6 +1431,11 @@ impl Controller {
 
     /// The 1 s status poll: playback text, the end-of-stream check and the writer's error list.
     pub fn tick_1s(&mut self) {
+        self.bg_secs += 1;
+        if self.bg_secs >= BACKGROUND_REFRESH_SECS {
+            self.bg_secs = 0;
+            self.background_refresh();
+        }
         let snap = self.d.player.snapshot();
         if self.view.playing.is_some() && !self.pending_play {
             if snap.playing {
