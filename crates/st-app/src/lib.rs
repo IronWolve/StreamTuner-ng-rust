@@ -3,8 +3,11 @@
 
 pub mod bootstrap;
 pub mod controller;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 pub mod list_providers;
 pub mod memcache;
+pub mod selftest;
 pub mod pool;
 
 pub use controller::{arrange_categories, Controller, Deps, SearchScope, ServiceEntry, View, LISTENERS_CATEGORY};

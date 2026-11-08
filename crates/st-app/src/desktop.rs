@@ -1,0 +1,370 @@
+//! The desktop shell (feature `desktop`): the main window, its panes and the timers that drive the controller.
+//! Sizes are the measured ones of plan 4.18, in logical pixels.
+
+use crate::bootstrap::{self, App};
+use crate::controller::{SearchScope, ServiceEntry};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::{Sizable as _, StyledExt as _};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use st_core::identity;
+use st_core::{Row, Status};
+use st_store::paths::DataDir;
+use st_theme::Theme;
+use st_ui::table::{StationTable, TableEvent};
+use st_ui::{apply_theme, color, tokens};
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const MENU_H: f32 = 22.0;
+const TOOLBAR_H: f32 = 44.0;
+const PLAYER_H: f32 = 39.0;
+const STATUS_H: f32 = 22.0;
+const PANE_HEADER_H: f32 = 28.0;
+const SERVICE_ROW_H: f32 = 32.0;
+const CATEGORY_ROW_H: f32 = 29.0;
+const MARGIN: f32 = 6.0;
+const HANDLE: f32 = 4.0;
+
+pub struct RootView {
+    app: App,
+    table: Entity<StationTable>,
+    search: Entity<InputState>,
+    volume: Entity<SliderState>,
+    themes: Vec<Theme>,
+    theme_id: String,
+    last_rev: u64,
+    ticks: u32,
+    services_w: f32,
+    categories_w: f32,
+    search_scope: SearchScope,
+    pub quit: bool,
+}
+
+fn dot(status: Option<Status>) -> Hsla {
+    let c = status.map_or([120, 120, 120], |s| {
+        let (r, g, b) = s.dot_color();
+        [r, g, b]
+    });
+    color(c)
+}
+
+impl RootView {
+    pub fn new(app: App, themes: Vec<Theme>, theme_id: String, window: &mut Window, cx: &mut Context<Self>) -> RootView {
+        let fav_book = app.controller.deps().bookmarks.clone();
+        let is_fav: st_ui::table::FavFn = Arc::new(move |u: &str| fav_book.is_favorite(u));
+        let table = cx.new(|cx| StationTable::new(is_fav, cx));
+        cx.subscribe(&table, |this, _t, ev: &TableEvent, cx| this.on_table(ev, cx)).detach();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter stations, or press Enter to search the directory"));
+        cx.subscribe(&search, |this, input, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
+                let text = input.read(cx).value().to_string();
+                this.table.update(cx, |t, cx| t.set_filter(&text, cx));
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                let text = input.read(cx).value().to_string();
+                let scope = this.search_scope;
+                this.app.controller.set_search(&text, scope);
+                cx.notify();
+            }
+            _ => {}
+        })
+        .detach();
+        let vol0 = app.controller.view.volume as f32;
+        let volume = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(vol0));
+        cx.subscribe(&volume, |this, _s, ev: &SliderEvent, cx| {
+            if let SliderEvent::Change(v) = ev {
+                this.app.controller.set_volume(v.start().round() as i32);
+                cx.notify();
+            }
+        })
+        .detach();
+        // the poll loop: drains finished background work every 40 ms and runs the 1 s status tick
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(40)).await;
+            if this.update(cx, |this, cx| this.tick(cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+        RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: 160.0, categories_w: 170.0, search_scope: SearchScope::ThisSource, quit: false }
+    }
+
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        self.ticks += 1;
+        let mut changed = self.app.controller.pump();
+        if self.ticks % 25 == 0 {
+            self.app.controller.tick_1s();
+            changed = true;
+        }
+        let rev = self.app.controller.view.rows_rev;
+        if rev != self.last_rev {
+            self.last_rev = rev;
+            let rows = self.app.controller.view.rows.clone();
+            let extra = self.app.controller.view.extra_columns.clone();
+            self.table.update(cx, |t, cx| {
+                t.set_extra_columns(extra, cx);
+                t.set_rows(rows, cx);
+            });
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn on_table(&mut self, ev: &TableEvent, cx: &mut Context<Self>) {
+        match ev {
+            TableEvent::Activate(r) => {
+                self.app.controller.play(r);
+                cx.notify();
+            }
+            TableEvent::Context(_, _) | TableEvent::Selected(_) => cx.notify(),
+        }
+    }
+
+    fn toggle_play(&mut self, cx: &mut Context<Self>) {
+        if self.app.controller.view.playing.is_some() {
+            self.app.controller.stop();
+        } else if let Some(r) = self.table.read(cx).selected_row() {
+            self.app.controller.play(&r);
+        }
+        cx.notify();
+    }
+
+    fn set_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(t) = self.themes.iter().find(|t| t.id == id).cloned() {
+            apply_theme(&t, false, None, 14.0, cx);
+            self.theme_id = id.to_string();
+            let _ = self.app.controller.deps().settings.set("theme", serde_json::Value::String(id.to_string()));
+            cx.refresh_windows();
+        }
+    }
+
+    fn pane_header(t: &st_ui::Tokens, text: &str) -> impl IntoElement {
+        div().h(px(PANE_HEADER_H)).w_full().px_2().flex().items_center().bg(t.panel2).text_color(t.text).font_weight(FontWeight::BOLD).child(text.to_string())
+    }
+
+    fn service_row(&self, i: usize, s: &ServiceEntry, selected: bool, t: &st_ui::Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let id = s.id.clone();
+        div()
+            .id(("svc", i))
+            .h(px(SERVICE_ROW_H))
+            .w_full()
+            .px_2()
+            .gap_2()
+            .flex()
+            .items_center()
+            .when(selected, |d| d.bg(t.on).text_color(t.on_text))
+            .when(!selected, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
+            .child(div().size(px(8.0)).rounded_full().bg(dot(s.status)))
+            .child(div().overflow_hidden().whitespace_nowrap().child(format!("{} {}", s.icon.clone().unwrap_or_default(), s.title).trim().to_string()))
+            .on_click(cx.listener(move |this, _e, _w, cx| {
+                this.app.controller.select_service(&id);
+                cx.notify();
+            }))
+    }
+}
+
+impl Render for RootView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx).clone();
+        let v = self.app.controller.view.clone();
+        window.set_window_title(identity::APP_NAME);
+        let services: Vec<AnyElement> = v
+            .services
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let sel = v.current_service.as_deref() == Some(s.id.as_str());
+                let row = self.service_row(i, s, sel, &t, cx);
+                if i == 2 {
+                    div().child(div().h(px(9.0))).child(row).into_any_element()
+                } else {
+                    row.into_any_element()
+                }
+            })
+            .collect();
+        let categories: Vec<AnyElement> = if v.categories_loading {
+            vec![div().h(px(CATEGORY_ROW_H)).px_2().flex().items_center().text_color(t.dim).child("Loading\u{2026}").into_any_element()]
+        } else {
+            v.categories
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    let sel = v.current_category.as_deref() == Some(c.as_str());
+                    let name = c.clone();
+                    div()
+                        .id(("cat", i))
+                        .h(px(CATEGORY_ROW_H))
+                        .w_full()
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .when(sel, |d| d.bg(t.on).text_color(t.on_text))
+                        .when(!sel, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
+                        .child(c.clone())
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                            if ev.click_count() >= 2 {
+                                this.app.controller.reload();
+                            } else {
+                                this.app.controller.select_category(&name);
+                            }
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let playing = v.playing.is_some();
+        let fav_state = self.table.read(cx).selected_row().map(|r| self.app.controller.is_favorite(&r.url)).unwrap_or(false);
+        let menubar = div().h(px(MENU_H)).w_full().flex().items_center().px_2().gap_4().bg(t.panel2).text_color(t.text).children(["File", "View", "Services", "Playback", "Tools", "Help"].map(|m| div().child(m)));
+        let toolbar = div()
+            .h(px(TOOLBAR_H))
+            .w_full()
+            .px(px(5.0))
+            .gap(px(6.0))
+            .flex()
+            .items_center()
+            .bg(t.panel2)
+            .child(Button::new("reload").label("Reload").on_click(cx.listener(|this, _e, _w, cx| {
+                this.app.controller.reload();
+                cx.notify();
+            })))
+            .child(Button::new("fav").label(if fav_state { "\u{2605} Favorite" } else { "\u{2606} Favorite" }).when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
+                if let Some(r) = this.table.read(cx).selected_row() {
+                    this.app.controller.toggle_favorite(&r);
+                    cx.notify();
+                }
+            })))
+            .child(div().flex_1().child(Input::new(&self.search).cleanable(true)))
+            .child(
+                Button::new("scope").label(if self.search_scope == SearchScope::ThisSource { "This source" } else { "All sources" }).on_click(cx.listener(|this, _e, _w, cx| {
+                    this.search_scope = if this.search_scope == SearchScope::ThisSource { SearchScope::AllSources } else { SearchScope::ThisSource };
+                    cx.notify();
+                })),
+            );
+        let playerbar = div()
+            .h(px(PLAYER_H))
+            .w_full()
+            .px(px(14.0))
+            .gap_3()
+            .flex()
+            .items_center()
+            .bg(t.panel2)
+            .text_color(t.text)
+            .child(Button::new("play").label(if playing { "\u{25a0}" } else { "\u{25b6}" }).w(px(40.0)).when(playing, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| this.toggle_play(cx))))
+            .child(Button::new("norm").label("Norm").when(v.normalize, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
+                let on = !this.app.controller.view.normalize;
+                this.app.controller.set_normalize(on);
+                cx.notify();
+            })))
+            .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(v.player_text.clone()))
+            .child(div().text_color(t.dim).whitespace_nowrap().child(v.stream_info.clone()))
+            .child(div().w(px(120.0)).child(Slider::new(&self.volume)));
+        let station_pane = div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(PANE_HEADER_H))
+                    .w_full()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .bg(t.panel2)
+                    .text_color(t.text)
+                    .child(div().font_weight(FontWeight::BOLD).child("Stations"))
+                    .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_color(t.dim).child(v.notice.clone()))
+                    .when(v.can_cancel, |d| d.child(Button::new("cancel").label("Cancel loading").small().on_click(cx.listener(|this, _e, _w, cx| {
+                        this.app.controller.cancel_loading();
+                        cx.notify();
+                    }))))
+                    .when(v.can_retry && !v.can_cancel, |d| d.child(Button::new("retry").label("Retry").small().on_click(cx.listener(|this, _e, _w, cx| {
+                        this.app.controller.retry();
+                        cx.notify();
+                    })))),
+            )
+            .child(div().flex_1().child(self.table.clone()));
+        let panes = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_row()
+            .child(div().w(px(self.services_w)).h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Services")).children(services))
+            .child(div().w(px(HANDLE)).h_full())
+            .child(div().w(px(self.categories_w)).h_full().flex().flex_col().bg(t.panel).border_1().border_color(t.panel2).child(Self::pane_header(&t, "Categories")).child(div().id("cats").flex_1().overflow_y_scroll().children(categories)))
+            .child(div().w(px(HANDLE)).h_full())
+            .child(station_pane);
+        let status = div()
+            .h(px(STATUS_H))
+            .w_full()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_4()
+            .bg(t.panel)
+            .text_color(if v.status.error { color([205, 50, 45]) } else { t.text })
+            .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(v.status.text.clone()))
+            .when(v.no_engine.is_some() && !playing, |d| d.child(div().text_color(t.dim).child("\u{26a0} no audio engine")));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg)
+            .text_color(t.text)
+            .text_size(px(14.0))
+            .child(menubar)
+            .child(div().flex_1().w_full().px(px(MARGIN)).pt(px(MARGIN)).flex().flex_col().gap(px(MARGIN)).child(toolbar).child(playerbar).child(panes))
+            .child(status)
+    }
+}
+
+/// Start the window and run until it closes.
+pub fn run(data: DataDir) -> ExitCode {
+    let root = data.root.clone();
+    let app = bootstrap::open(&root, Some(data), None);
+    let (builtin, _errs) = {
+        let mut themes = st_theme::builtin_themes();
+        let (user, errs) = st_theme::load_user_themes(&root.join("themes"));
+        themes.extend(user);
+        (themes, errs)
+    };
+    let theme_id = app.controller.deps().settings.get_str("theme", "dark");
+    let holder: Arc<Mutex<Option<(App, Vec<Theme>, String)>>> = Arc::new(Mutex::new(Some((app, builtin, theme_id))));
+    gpui_kit::application().run(move |cx| {
+        gpui_kit::init(cx);
+        let Some((app, themes, theme_id)) = holder.lock().unwrap().take() else { return };
+        let t = st_theme::find(&themes, &theme_id);
+        apply_theme(&t, false, None, 14.0, cx);
+        let opts = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1060.0), px(660.0)), cx))),
+            ..WindowOptions::default()
+        };
+        gpui_kit::open_window(opts, cx, |window, cx| cx.new(|cx| RootView::new(app, themes, theme_id, window, cx))).expect("failed to open window");
+        cx.on_window_closed(|cx, _id| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+    });
+    ExitCode::SUCCESS
+}
+
+/// `--selftest`: headless checks without a window.
+pub fn selftest(_args: &[String], _data: DataDir) -> ExitCode {
+    crate::selftest::run(_args, &_data.root)
+}
+
+#[allow(dead_code)]
+fn _row_unused(_: &Row) {}
