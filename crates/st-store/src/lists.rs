@@ -1,0 +1,439 @@
+//! Favorites, History and Local stations (plan 5.6, 6.3, 6.10): row normalisation on load,
+//! size budgets, mutations applied to memory first and rolled back when the save fails.
+
+use crate::error::{Result, StoreError};
+use crate::files::{with_schema, Files, Kind, Layout};
+use serde_json::Value;
+use st_core::pyutil::thousands;
+use st_core::row::{station_row, station_rows, Row};
+use st_core::security::{tokenized_url, valid_url, MAX_ROWS, MAX_STORE_BYTES};
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+
+pub const HISTORY_MAX: usize = 60;
+
+/// UTF-8 length of the compact JSON of a row plus 512.
+pub fn row_budget(row: &Row) -> u64 {
+    serde_json::to_string(&row.to_value()).map_or(512, |s| s.len() as u64) + 512
+}
+
+fn estimate(rows: &[&[Row]]) -> u64 {
+    4096 + rows.iter().flat_map(|l| l.iter()).map(row_budget).sum::<u64>()
+}
+
+/// Rewrite every `url` string value (depth <= 20) through `tokenized_url`; true if anything changed.
+pub fn migrate_legacy_urls(v: &mut Value, depth: usize) -> bool {
+    if depth > 20 {
+        return false;
+    }
+    let mut changed = false;
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m.iter_mut() {
+                if k == "url" {
+                    if let Value::String(s) = x {
+                        let t = tokenized_url(s);
+                        if &t != s {
+                            *s = t;
+                            changed = true;
+                        }
+                    }
+                }
+                changed |= migrate_legacy_urls(x, depth + 1);
+            }
+        }
+        Value::Array(a) => {
+            for x in a.iter_mut() {
+                changed |= migrate_legacy_urls(x, depth + 1);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+fn assert_writable(files: &Files, name: &str) -> Result<()> {
+    if files.is_protected(name) {
+        return Err(StoreError::msg(format!("{name}.json is unreadable and was preserved; refusing to replace it.")));
+    }
+    Ok(())
+}
+
+/// Load a list file, apply the legacy-URL rewrite (saving at once when it changed).
+fn load_object(files: &Files, name: &str, kind: Kind, errors: &mut Vec<String>) -> Option<Value> {
+    let obj = files.load(name, kind, errors)?;
+    let mut v = Value::Object(obj);
+    if migrate_legacy_urls(&mut v, 0) {
+        if let Err(e) = files.save(name, v.clone(), Layout::Pretty, MAX_STORE_BYTES) {
+            files.protect(name);
+            errors.push(format!("{name}.json migration failed; the original file was preserved: {e}"));
+            return None;
+        }
+    }
+    Some(v)
+}
+
+fn values(rows: &[Row]) -> Value {
+    Value::Array(rows.iter().map(Row::to_value).collect())
+}
+
+fn normalise(row: &Row) -> Option<Row> {
+    station_row(&row.to_value(), false, None)
+}
+
+struct BState {
+    favorites: Arc<Vec<Row>>,
+    history: Arc<Vec<Row>>,
+    fav_urls: HashSet<String>,
+}
+
+/// A merge plan computed off-thread; valid only while the lists it was computed from are unchanged.
+pub struct BookmarkPlan {
+    baseline_fav: Arc<Vec<Row>>,
+    baseline_hist: Arc<Vec<Row>>,
+    cand_fav: Arc<Vec<Row>>,
+    cand_hist: Arc<Vec<Row>>,
+    pub favorites_added: usize,
+    pub history_added: usize,
+    pub changed: bool,
+}
+
+#[derive(Clone)]
+pub struct Bookmarks {
+    files: Files,
+    state: Arc<Mutex<BState>>,
+}
+
+impl Bookmarks {
+    pub fn load(files: &Files, errors: &mut Vec<String>) -> Bookmarks {
+        let mut favorites = Vec::new();
+        let mut history = Vec::new();
+        if let Some(v) = load_object(files, "bookmarks", Kind::Bookmarks, errors) {
+            if let Some(f) = v.get("favorites") {
+                favorites = station_rows(f, false, None, None, None);
+            }
+            if let Some(h) = v.get("history") {
+                history = station_rows(h, false, None, None, None);
+                history.truncate(HISTORY_MAX);
+            }
+        }
+        let fav_urls = favorites.iter().map(|r| r.url.clone()).collect();
+        Bookmarks { files: files.clone(), state: Arc::new(Mutex::new(BState { favorites: Arc::new(favorites), history: Arc::new(history), fav_urls })) }
+    }
+
+    pub fn favorites(&self) -> Arc<Vec<Row>> {
+        self.state.lock().unwrap().favorites.clone()
+    }
+
+    pub fn history(&self) -> Arc<Vec<Row>> {
+        self.state.lock().unwrap().history.clone()
+    }
+
+    pub fn is_favorite(&self, url: &str) -> bool {
+        self.state.lock().unwrap().fav_urls.contains(url)
+    }
+
+    fn save(&self, fav: &[Row], hist: &[Row]) -> Result<()> {
+        let est = estimate(&[fav, hist]);
+        if est > MAX_STORE_BYTES {
+            return Err(StoreError::msg(format!(
+                "Favorites and History would exceed the supported {}-byte storage limit",
+                thousands(MAX_STORE_BYTES)
+            )));
+        }
+        self.files.save(
+            "bookmarks",
+            with_schema(vec![("favorites", values(fav)), ("history", values(hist))]),
+            Layout::Pretty,
+            MAX_STORE_BYTES,
+        )
+    }
+
+    /// Append a favourite unless its URL is already saved.
+    pub fn add(&self, row: &Row) -> Result<()> {
+        assert_writable(&self.files, "bookmarks")?;
+        let Some(row) = normalise(row) else { return Ok(()) };
+        let mut g = self.state.lock().unwrap();
+        if g.fav_urls.contains(&row.url) {
+            return Ok(());
+        }
+        if g.favorites.len() >= MAX_ROWS {
+            return Err(StoreError::msg(format!("Favorites supports at most {} stations", thousands(MAX_ROWS as u64))));
+        }
+        let mut next = (*g.favorites).clone();
+        next.push(row.clone());
+        self.save(&next, &g.history)?;
+        g.fav_urls.insert(row.url);
+        g.favorites = Arc::new(next);
+        Ok(())
+    }
+
+    /// Merge several rows (no clobber); returns how many were added.
+    pub fn add_many(&self, rows: Vec<Row>) -> Result<usize> {
+        assert_writable(&self.files, "bookmarks")?;
+        let mut g = self.state.lock().unwrap();
+        let mut have = g.fav_urls.clone();
+        let mut additions = Vec::new();
+        for r in rows.iter().filter_map(normalise) {
+            if have.insert(r.url.clone()) {
+                additions.push(r);
+            }
+        }
+        if additions.is_empty() {
+            return Ok(0);
+        }
+        if g.favorites.len() + additions.len() > MAX_ROWS {
+            return Err(StoreError::msg(format!(
+                "Favorites import would exceed {} stations; {} are already saved",
+                thousands(MAX_ROWS as u64),
+                thousands(g.favorites.len() as u64)
+            )));
+        }
+        let n = additions.len();
+        let mut next = (*g.favorites).clone();
+        next.extend(additions);
+        self.save(&next, &g.history)?;
+        g.fav_urls = have;
+        g.favorites = Arc::new(next);
+        Ok(n)
+    }
+
+    pub fn remove(&self, url: &str) -> Result<()> {
+        assert_writable(&self.files, "bookmarks")?;
+        let mut g = self.state.lock().unwrap();
+        if !g.fav_urls.contains(url) {
+            return Ok(());
+        }
+        let next: Vec<Row> = g.favorites.iter().filter(|r| r.url != url).cloned().collect();
+        self.save(&next, &g.history)?;
+        g.fav_urls.remove(url);
+        g.favorites = Arc::new(next);
+        Ok(())
+    }
+
+    /// Toggle; returns the new favourite state.
+    pub fn toggle(&self, row: &Row) -> Result<bool> {
+        if self.is_favorite(&row.url) {
+            self.remove(&row.url)?;
+            Ok(false)
+        } else {
+            self.add(row)?;
+            Ok(true)
+        }
+    }
+
+    /// Stamp a derived favicon on a saved favourite that had none.
+    pub fn set_favicon(&self, url: &str, favicon: &str) -> Result<()> {
+        if !valid_url(favicon, false, true, false) {
+            return Ok(());
+        }
+        let mut g = self.state.lock().unwrap();
+        let mut changed = false;
+        let next: Vec<Row> = g
+            .favorites
+            .iter()
+            .map(|r| {
+                if r.url == url && r.favicon.is_empty() {
+                    changed = true;
+                    Row { favicon: favicon.to_string(), ..r.clone() }
+                } else {
+                    r.clone()
+                }
+            })
+            .collect();
+        if !changed {
+            return Ok(());
+        }
+        self.save(&next, &g.history)?;
+        g.favorites = Arc::new(next);
+        Ok(())
+    }
+
+    /// Put a played station at the front of History (newest first, max 60, one entry per URL).
+    pub fn add_history(&self, row: &Row) -> Result<()> {
+        assert_writable(&self.files, "bookmarks")?;
+        let Some(row) = normalise(row) else { return Ok(()) };
+        let mut g = self.state.lock().unwrap();
+        let mut next: Vec<Row> = g.history.iter().filter(|r| r.url != row.url).cloned().collect();
+        next.insert(0, row);
+        next.truncate(HISTORY_MAX);
+        self.save(&g.favorites, &next)?;
+        g.history = Arc::new(next);
+        Ok(())
+    }
+
+    /// List view of a category; the live `playing` value is cleared and `search` filters titles.
+    pub fn list(&self, category: &str, search: Option<&str>) -> Vec<Row> {
+        let g = self.state.lock().unwrap();
+        let src = if category == "History" { &g.history } else { &g.favorites };
+        let needle = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
+        src.iter()
+            .filter(|r| needle.as_ref().is_none_or(|n| r.title.to_lowercase().contains(n)))
+            .map(|r| Row { playing: String::new(), ..r.clone() })
+            .collect()
+    }
+
+    /// Plan a backup merge: favourites no-clobber, history prepended and trimmed to 60.
+    pub fn prepare_import(&self, favorites: &Value, history: &Value) -> Result<BookmarkPlan> {
+        let (bf, bh) = {
+            let g = self.state.lock().unwrap();
+            (g.favorites.clone(), g.history.clone())
+        };
+        let mut have: HashSet<String> = bf.iter().map(|r| r.url.clone()).collect();
+        if favorites.as_array().is_some_and(|a| a.len() > MAX_ROWS) {
+            return Err(StoreError::msg(format!("Favorites import exceeds {} rows", thousands(MAX_ROWS as u64))));
+        }
+        if history.as_array().is_some_and(|a| a.len() > MAX_ROWS) {
+            return Err(StoreError::msg(format!("History import exceeds {} rows", thousands(MAX_ROWS as u64))));
+        }
+        let mut additions = Vec::new();
+        for r in station_rows(favorites, false, None, None, None) {
+            if have.insert(r.url.clone()) {
+                additions.push(r);
+            }
+        }
+        if bf.len() + additions.len() > MAX_ROWS {
+            return Err(StoreError::msg(format!(
+                "Favorites import would exceed {} stations; {} are already saved",
+                thousands(MAX_ROWS as u64),
+                thousands(bf.len() as u64)
+            )));
+        }
+        let have_hist: HashSet<&str> = bh.iter().map(|r| r.url.as_str()).collect();
+        let fresh: Vec<Row> = station_rows(history, false, None, None, None).into_iter().filter(|r| !have_hist.contains(r.url.as_str())).collect();
+        let cand_hist: Vec<Row> = if fresh.is_empty() { (*bh).clone() } else { fresh.iter().chain(bh.iter()).take(HISTORY_MAX).cloned().collect() };
+        let cand_fav: Vec<Row> = bf.iter().cloned().chain(additions.iter().cloned()).collect();
+        let changed = !additions.is_empty() || !fresh.is_empty();
+        if changed && estimate(&[&cand_fav, &cand_hist]) > MAX_STORE_BYTES {
+            return Err(StoreError::msg(format!(
+                "Favorites and History would exceed the supported {}-byte storage limit",
+                thousands(MAX_STORE_BYTES)
+            )));
+        }
+        Ok(BookmarkPlan {
+            favorites_added: additions.len(),
+            history_added: fresh.len(),
+            changed,
+            cand_fav: Arc::new(cand_fav),
+            cand_hist: Arc::new(cand_hist),
+            baseline_fav: bf,
+            baseline_hist: bh,
+        })
+    }
+
+    /// Apply a plan if the lists it was computed from are unchanged; false means re-plan.
+    pub fn apply_import_plan(&self, plan: &BookmarkPlan) -> Result<bool> {
+        let mut g = self.state.lock().unwrap();
+        if !Arc::ptr_eq(&g.favorites, &plan.baseline_fav) || !Arc::ptr_eq(&g.history, &plan.baseline_hist) {
+            return Ok(false);
+        }
+        if !plan.changed {
+            return Ok(true);
+        }
+        assert_writable(&self.files, "bookmarks")?;
+        self.save(&plan.cand_fav, &plan.cand_hist)?;
+        g.fav_urls = plan.cand_fav.iter().map(|r| r.url.clone()).collect();
+        g.favorites = plan.cand_fav.clone();
+        g.history = plan.cand_hist.clone();
+        Ok(true)
+    }
+}
+
+/// A merge plan for Local stations.
+pub struct LocalPlan {
+    baseline: Arc<Vec<Row>>,
+    cand: Arc<Vec<Row>>,
+    pub added: usize,
+}
+
+#[derive(Clone)]
+pub struct LocalStations {
+    files: Files,
+    rows: Arc<Mutex<Arc<Vec<Row>>>>,
+}
+
+impl LocalStations {
+    pub fn load(files: &Files, errors: &mut Vec<String>) -> LocalStations {
+        let rows = load_object(files, "local", Kind::Local, errors)
+            .and_then(|v| v.get("stations").map(|s| station_rows(s, false, None, None, None)))
+            .unwrap_or_default();
+        LocalStations { files: files.clone(), rows: Arc::new(Mutex::new(Arc::new(rows))) }
+    }
+
+    pub fn rows(&self) -> Arc<Vec<Row>> {
+        self.rows.lock().unwrap().clone()
+    }
+
+    fn save(&self, rows: &[Row]) -> Result<()> {
+        if estimate(&[rows]) > MAX_STORE_BYTES {
+            return Err(StoreError::msg("Local stations would exceed the supported storage limit"));
+        }
+        self.files.save("local", with_schema(vec![("stations", values(rows))]), Layout::Pretty, MAX_STORE_BYTES)
+    }
+
+    /// Add or replace (by URL) one station; the new row moves to the end.
+    pub fn add(&self, row: &Row) -> Result<Row> {
+        assert_writable(&self.files, "local")?;
+        let row = normalise(row).ok_or_else(|| StoreError::msg("A supported network stream URL is required"))?;
+        let mut g = self.rows.lock().unwrap();
+        let exists = g.iter().any(|r| r.url == row.url);
+        if !exists && g.len() >= MAX_ROWS {
+            return Err(StoreError::msg(format!("Local supports at most {} stations", thousands(MAX_ROWS as u64))));
+        }
+        let mut next: Vec<Row> = g.iter().filter(|r| r.url != row.url).cloned().collect();
+        next.push(row.clone());
+        self.save(&next)?;
+        *g = Arc::new(next);
+        Ok(row)
+    }
+
+    pub fn remove(&self, url: &str) -> Result<()> {
+        assert_writable(&self.files, "local")?;
+        let mut g = self.rows.lock().unwrap();
+        if !g.iter().any(|r| r.url == url) {
+            return Ok(());
+        }
+        let next: Vec<Row> = g.iter().filter(|r| r.url != url).cloned().collect();
+        self.save(&next)?;
+        *g = Arc::new(next);
+        Ok(())
+    }
+
+    pub fn list(&self, search: Option<&str>) -> Vec<Row> {
+        let g = self.rows.lock().unwrap();
+        let needle = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
+        g.iter().filter(|r| needle.as_ref().is_none_or(|n| r.title.to_lowercase().contains(n))).cloned().collect()
+    }
+
+    pub fn prepare_many(&self, rows: &Value) -> Result<LocalPlan> {
+        let baseline = self.rows();
+        if rows.as_array().is_some_and(|a| a.len() > MAX_ROWS) {
+            return Err(StoreError::msg(format!("Local import exceeds {} rows", thousands(MAX_ROWS as u64))));
+        }
+        let have: HashSet<&str> = baseline.iter().map(|r| r.url.as_str()).collect();
+        let additions: Vec<Row> = station_rows(rows, false, None, None, None).into_iter().filter(|r| !have.contains(r.url.as_str())).collect();
+        if baseline.len() + additions.len() > MAX_ROWS {
+            return Err(StoreError::msg(format!(
+                "Local import would exceed {} stations; {} are already saved",
+                thousands(MAX_ROWS as u64),
+                thousands(baseline.len() as u64)
+            )));
+        }
+        let cand: Vec<Row> = baseline.iter().cloned().chain(additions.iter().cloned()).collect();
+        Ok(LocalPlan { added: additions.len(), cand: Arc::new(cand), baseline })
+    }
+
+    pub fn apply_many_plan(&self, plan: &LocalPlan) -> Result<bool> {
+        let mut g = self.rows.lock().unwrap();
+        if !Arc::ptr_eq(&*g, &plan.baseline) {
+            return Ok(false);
+        }
+        if plan.added == 0 {
+            return Ok(true);
+        }
+        assert_writable(&self.files, "local")?;
+        self.save(&plan.cand)?;
+        *g = plan.cand.clone();
+        Ok(true)
+    }
+}

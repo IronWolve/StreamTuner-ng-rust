@@ -1,0 +1,441 @@
+//! The JSON persistence engine (plan 6.10): load rules, atomic writes, quarantine,
+//! protected files and the asynchronous writer with coalescing.
+
+use crate::error::{Result, StoreError};
+use indexmap::IndexMap;
+use serde_json::{Map, Value};
+use st_core::security::{valid_id, MAX_ROWS, MAX_STORE_BYTES};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// The schema this build writes and understands.
+pub const SCHEMA: i64 = 1;
+
+/// Keys that only the original application writes; a file without `schema` that has one is PROTECTED.
+pub const ORIGINAL_ONLY_KEYS: [&str; 5] =
+    ["window_geometry", "column_state", "station_favicons", "collapsed_groups", "audioaddict_allow_http"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Settings,
+    Bookmarks,
+    Local,
+    Secrets,
+}
+
+impl Kind {
+    fn lists(self) -> &'static [&'static str] {
+        match self {
+            Kind::Bookmarks => &["favorites", "history"],
+            Kind::Local => &["stations"],
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// indent 2, raw UTF-8, no trailing newline
+    Pretty,
+    /// one line with `", "` and `": "` separators
+    Spaced,
+}
+
+struct Snapshot {
+    seq: u64,
+    value: Arc<Value>,
+    layout: Layout,
+    limit: u64,
+}
+
+#[derive(Default)]
+struct Inner {
+    pending: IndexMap<String, Snapshot>,
+    inflight: HashMap<String, (u64, Arc<Value>)>,
+    failed: HashMap<String, Snapshot>,
+    errors: Vec<String>,
+    protected: HashSet<String>,
+    invalid: HashSet<String>,
+    seq: u64,
+    async_on: bool,
+    started: bool,
+    active: bool,
+    stop: bool,
+}
+
+struct Shared {
+    root: PathBuf,
+    inner: Mutex<Inner>,
+    cv: Condvar,
+}
+
+/// The file engine for one data folder.
+#[derive(Clone)]
+pub struct Files {
+    shared: Arc<Shared>,
+}
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn tmp_name() -> String {
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("tmp{}_{}_{}.tmp", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed), ns)
+}
+
+/// Encode a value in the given layout. `serde_json` cannot hold NaN or infinity.
+pub fn encode(value: &Value, layout: Layout) -> String {
+    match layout {
+        Layout::Pretty => serde_json::to_string_pretty(value).unwrap_or_default(),
+        Layout::Spaced => {
+            use serde_json::ser::{Formatter, Serializer};
+            use serde::Serialize as _;
+            struct F;
+            impl Formatter for F {
+                fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+                    if first { Ok(()) } else { w.write_all(b", ") }
+                }
+                fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+                    if first { Ok(()) } else { w.write_all(b", ") }
+                }
+                fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+                    w.write_all(b": ")
+                }
+            }
+            let mut out = Vec::new();
+            let mut ser = Serializer::with_formatter(&mut out, F);
+            if value.serialize(&mut ser).is_err() {
+                return String::new();
+            }
+            String::from_utf8(out).unwrap_or_default()
+        }
+    }
+}
+
+fn open_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut o = OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)
+}
+
+/// Write `bytes` next to `target` and rename it over the target. `gate` runs just before the
+/// rename (the caller's lock-protected checks). A leftover temp file is always removed.
+pub fn atomic_write(target: &Path, bytes: &[u8], gate: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    let dir = target.parent().ok_or_else(|| StoreError::msg("Invalid data file name"))?;
+    fs::create_dir_all(dir)?;
+    let tmp = dir.join(tmp_name());
+    let result = (|| -> Result<()> {
+        let mut f = open_private(&tmp)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        f.sync_all()?;
+        drop(f);
+        gate()?;
+        fs::rename(&tmp, target)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn file_name(name: &str) -> String {
+    format!("{name}.json")
+}
+
+impl Files {
+    pub fn new(root: &Path) -> Files {
+        Files { shared: Arc::new(Shared { root: root.to_path_buf(), inner: Mutex::new(Inner::default()), cv: Condvar::new() }) }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.shared.root
+    }
+
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.shared.root.join(file_name(name))
+    }
+
+    /// Switch to asynchronous writes (app start, and when the Options dialog opens).
+    pub fn enable_async(&self) {
+        self.shared.inner.lock().unwrap().async_on = true;
+    }
+
+    pub fn is_protected(&self, name: &str) -> bool {
+        self.shared.inner.lock().unwrap().protected.contains(name)
+    }
+
+    pub fn protect(&self, name: &str) {
+        self.shared.inner.lock().unwrap().protected.insert(name.to_string());
+    }
+
+    /// Load per plan 6.10. Returns the root object, or `None` (and the reason in `errors`).
+    pub fn load(&self, name: &str, kind: Kind, errors: &mut Vec<String>) -> Option<Map<String, Value>> {
+        {
+            let g = self.shared.inner.lock().unwrap();
+            if g.protected.contains(name) {
+                return None;
+            }
+            if let Some(s) = g.pending.get(name) {
+                return s.value.as_object().cloned();
+            }
+            if let Some((_, v)) = g.inflight.get(name) {
+                return v.as_object().cloned();
+            }
+            if let Some(s) = g.failed.get(name) {
+                return s.value.as_object().cloned();
+            }
+        }
+        let path = self.path(name);
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if meta.len() > MAX_STORE_BYTES {
+            self.protect(name);
+            errors.push(format!(
+                "{name}.json exceeds the supported {MAX_STORE_BYTES}-byte store limit; the original file was preserved and not loaded."
+            ));
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
+        let parsed: std::result::Result<Value, _> = serde_json::from_slice(&bytes);
+        let obj = match parsed {
+            Ok(Value::Object(m)) => m,
+            _ => {
+                self.shared.inner.lock().unwrap().invalid.insert(name.to_string());
+                return None;
+            }
+        };
+        match obj.get("schema") {
+            None => {
+                if original_file(kind, &obj) {
+                    self.protect(name);
+                    errors.push(format!(
+                        "{name}.json is an original-app file; it was preserved and not loaded. Use Import (backup or CSV) to migrate."
+                    ));
+                    return None;
+                }
+            }
+            Some(Value::Number(n)) if n.is_i64() && n.as_i64().unwrap() >= 1 => {
+                let s = n.as_i64().unwrap();
+                if s > SCHEMA {
+                    self.protect(name);
+                    errors.push(format!(
+                        "{name}.json uses schema {s}, which is newer than this version understands ({SCHEMA}); the original file was preserved and not loaded."
+                    ));
+                    return None;
+                }
+            }
+            Some(_) => {
+                self.shared.inner.lock().unwrap().invalid.insert(name.to_string());
+                return None;
+            }
+        }
+        for key in kind.lists() {
+            match obj.get(*key) {
+                None => {}
+                Some(Value::Array(a)) => {
+                    if a.len() > MAX_ROWS {
+                        self.protect(name);
+                        errors.push(format!(
+                            "{name}.json contains more than 100,000 rows in a saved list; the original file was preserved and not loaded."
+                        ));
+                        return None;
+                    }
+                }
+                Some(_) => {
+                    self.protect(name);
+                    errors.push(format!(
+                        "{name}.json has an invalid saved-list format; the original file was preserved and not loaded."
+                    ));
+                    return None;
+                }
+            }
+        }
+        Some(obj)
+    }
+
+    /// Queue (async mode) or write (sync mode) a value. Always errors on a bad name.
+    pub fn save(&self, name: &str, value: Value, layout: Layout, limit: u64) -> Result<()> {
+        if !valid_id(name) {
+            return Err(StoreError::msg("Invalid data file name"));
+        }
+        let value = Arc::new(value);
+        let mut g = self.shared.inner.lock().unwrap();
+        g.seq += 1;
+        let snap = Snapshot { seq: g.seq, value: value.clone(), layout, limit };
+        if g.async_on {
+            g.pending.shift_remove(name);
+            g.pending.insert(name.to_string(), snap);
+            if !g.started {
+                g.started = true;
+                let me = self.clone();
+                std::thread::Builder::new()
+                    .name("store-writer".into())
+                    .spawn(move || me.writer_loop())
+                    .map_err(|e| StoreError::msg(format!("OSError: {e}")))?;
+            }
+            self.shared.cv.notify_all();
+            return Ok(());
+        }
+        drop(g);
+        match self.write_one(name, &snap) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.shared.inner.lock().unwrap().errors.push(format!("{name}.json save failed: {e}"));
+                Err(e)
+            }
+        }
+    }
+
+    fn write_one(&self, name: &str, snap: &Snapshot) -> Result<()> {
+        let text = encode(&snap.value, snap.layout);
+        if text.len() as u64 > snap.limit {
+            return Err(StoreError::msg(format!("JSON file exceeds the supported {}-byte limit", snap.limit)));
+        }
+        let target = self.path(name);
+        let shared = self.shared.clone();
+        let nm = name.to_string();
+        atomic_write(&target, text.as_bytes(), &mut || {
+            let mut g = shared.inner.lock().unwrap();
+            if let Ok(m) = fs::symlink_metadata(&target) {
+                if m.file_type().is_symlink() {
+                    return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
+                }
+            }
+            if g.protected.contains(&nm) {
+                return Err(StoreError::msg("Refusing to overwrite an unreadable preserved data file"));
+            }
+            if g.invalid.contains(&nm) && target.exists() {
+                let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                let q = target.with_file_name(format!("{nm}.invalid-{ns}.json"));
+                fs::rename(&target, &q)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&q, fs::Permissions::from_mode(0o600));
+                }
+                g.invalid.remove(&nm);
+            }
+            Ok(())
+        })
+    }
+
+    fn writer_loop(&self) {
+        loop {
+            let (name, snap) = {
+                let mut g = self.shared.inner.lock().unwrap();
+                while g.pending.is_empty() && !g.stop {
+                    g = self.shared.cv.wait(g).unwrap();
+                }
+                if g.pending.is_empty() && g.stop {
+                    return;
+                }
+                let (name, snap) = g.pending.shift_remove_index(0).unwrap();
+                g.active = true;
+                g.inflight.insert(name.clone(), (snap.seq, snap.value.clone()));
+                (name, snap)
+            };
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.write_one(&name, &snap)))
+                .unwrap_or_else(|_| Err(StoreError::msg("panic: writer")));
+            let mut g = self.shared.inner.lock().unwrap();
+            g.active = false;
+            if g.inflight.get(&name).is_some_and(|(s, _)| *s == snap.seq) {
+                g.inflight.remove(&name);
+            }
+            match res {
+                Ok(()) => {
+                    g.failed.remove(&name);
+                }
+                Err(e) => {
+                    let mut msg = format!("{name}.json save failed: {e}");
+                    msg.truncate(msg.char_indices().nth(2048).map_or(msg.len(), |(i, _)| i));
+                    g.errors.push(msg);
+                    if !g.pending.contains_key(&name) {
+                        g.failed.insert(name, snap);
+                    }
+                }
+            }
+            self.shared.cv.notify_all();
+        }
+    }
+
+    /// Take the accumulated save errors (the 1 s status poll shows them).
+    pub fn drain_errors(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.inner.lock().unwrap().errors)
+    }
+
+    /// Re-queue failed snapshots (never protected files); the first close attempt calls this.
+    pub fn retry_failed(&self) {
+        let mut g = self.shared.inner.lock().unwrap();
+        let names: Vec<String> = g.failed.keys().filter(|n| !g.protected.contains(*n)).cloned().collect();
+        for n in names {
+            if let Some(s) = g.failed.remove(&n) {
+                if !g.pending.contains_key(&n) {
+                    g.pending.insert(n, s);
+                }
+            }
+        }
+        self.shared.cv.notify_all();
+    }
+
+    /// True when writes are pending, active or a failed snapshot remains.
+    pub fn unsaved(&self) -> bool {
+        let g = self.shared.inner.lock().unwrap();
+        !g.pending.is_empty() || g.active || !g.failed.is_empty()
+    }
+
+    /// Wait up to `timeout` for the writer to drain; false if work remains or a snapshot failed.
+    pub fn flush(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        let mut g = self.shared.inner.lock().unwrap();
+        loop {
+            if g.pending.is_empty() && !g.active {
+                return g.failed.is_empty();
+            }
+            let now = Instant::now();
+            if now >= end {
+                return false;
+            }
+            g = self.shared.cv.wait_timeout(g, end - now).unwrap().0;
+        }
+    }
+
+    /// Stop the writer thread after it drains (idempotent).
+    pub fn shutdown(&self) {
+        let mut g = self.shared.inner.lock().unwrap();
+        g.stop = true;
+        self.shared.cv.notify_all();
+    }
+}
+
+fn original_file(kind: Kind, obj: &Map<String, Value>) -> bool {
+    match kind {
+        Kind::Bookmarks => obj.contains_key("favourite"),
+        Kind::Secrets => {
+            obj.contains_key("keyring_keys") || obj.get("id").and_then(Value::as_str).is_some_and(|s| s.chars().count() == 32)
+        }
+        Kind::Settings | Kind::Local => ORIGINAL_ONLY_KEYS.iter().any(|k| obj.contains_key(*k)),
+    }
+}
+
+/// An object with `schema` first, then the given entries.
+pub fn with_schema(entries: Vec<(&str, Value)>) -> Value {
+    let mut m = Map::new();
+    m.insert("schema".into(), Value::Number(SCHEMA.into()));
+    for (k, v) in entries {
+        m.insert(k.to_string(), v);
+    }
+    Value::Object(m)
+}

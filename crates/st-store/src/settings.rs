@@ -1,0 +1,132 @@
+//! Settings (plan 6.2): a free-form JSON object holding only keys the user changed.
+//! Defaults live at the reading site; unknown keys survive; typed reads follow the original.
+
+use crate::error::Result;
+use crate::files::{Files, Kind, Layout};
+use crate::secrets::Secrets;
+use serde_json::{Map, Value};
+use st_core::security::{is_secret_key, MAX_STORE_BYTES};
+use std::sync::{Arc, Mutex};
+
+/// Keys clamped on read (never on write): (name, min, max).
+const CLAMPS: [(&str, i64, i64); 4] =
+    [("volume", 0, 100), ("io_threads", 1, 32), ("wallpaper_dim", 0, 90), ("app_font_size", 8, 28)];
+
+#[derive(Clone)]
+pub struct Settings {
+    files: Files,
+    secrets: Secrets,
+    map: Arc<Mutex<Map<String, Value>>>,
+}
+
+/// True when `v` has the type of `default` under the original's `get` rules.
+fn same_type(v: &Value, default: &Value) -> bool {
+    match default {
+        Value::Null => true,
+        Value::Bool(_) => v.is_boolean(),
+        // a JSON true still counts as an int; an int does not count as a bool or float
+        Value::Number(n) if n.is_f64() => v.as_f64().is_some() && v.is_f64(),
+        Value::Number(_) => v.is_boolean() || v.is_i64() || v.is_u64(),
+        Value::String(_) => v.is_string(),
+        Value::Array(_) => v.is_array(),
+        Value::Object(_) => v.is_object(),
+    }
+}
+
+impl Settings {
+    /// Load `settings.json` and run the secret migration (secret-named string values move to the store).
+    pub fn load(files: &Files, secrets: &Secrets, errors: &mut Vec<String>) -> Settings {
+        let mut map = files.load("settings", Kind::Settings, errors).unwrap_or_default();
+        map.shift_remove("schema");
+        let s = Settings { files: files.clone(), secrets: secrets.clone(), map: Arc::new(Mutex::new(map)) };
+        let moved: Vec<(String, String)> = {
+            let g = s.map.lock().unwrap();
+            g.iter()
+                .filter(|(k, _)| s.secrets.is_secret(k))
+                .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
+                .collect()
+        };
+        if !moved.is_empty() {
+            for (k, v) in &moved {
+                let _ = s.secrets.set(k, v);
+                s.map.lock().unwrap().shift_remove(k);
+            }
+            let _ = s.save();
+        }
+        s
+    }
+
+    /// `get(key, default)` with the original's type check and read-time clamps.
+    pub fn get(&self, key: &str, default: &Value) -> Value {
+        if self.secrets.is_secret(key) {
+            return Value::String(self.secrets.get(key));
+        }
+        let stored = self.map.lock().unwrap().get(key).cloned();
+        let mut out = match stored {
+            Some(v) if same_type(&v, default) => v,
+            _ => default.clone(),
+        };
+        if let Some((_, lo, hi)) = CLAMPS.iter().find(|(k, _, _)| *k == key) {
+            let n = match &out {
+                Value::Bool(b) => *b as i64,
+                Value::Number(n) => n.as_i64().unwrap_or_else(|| n.as_f64().map_or(0, |f| f as i64)),
+                _ => return out,
+            };
+            out = Value::Number(n.clamp(*lo, *hi).into());
+        }
+        out
+    }
+
+    pub fn get_int(&self, key: &str, default: i64) -> i64 {
+        self.get(key, &Value::Number(default.into())).as_i64().unwrap_or(default)
+    }
+
+    pub fn get_bool(&self, key: &str, default: bool) -> bool {
+        self.get(key, &Value::Bool(default)).as_bool().unwrap_or(default)
+    }
+
+    pub fn get_str(&self, key: &str, default: &str) -> String {
+        self.get(key, &Value::String(default.to_string())).as_str().unwrap_or(default).to_string()
+    }
+
+    /// Whether the key is stored at all (not a default).
+    pub fn contains(&self, key: &str) -> bool {
+        self.map.lock().unwrap().contains_key(key)
+    }
+
+    /// Set a key (secret-named keys go to the secret store) and queue a save.
+    pub fn set(&self, key: &str, value: Value) -> Result<()> {
+        if self.secrets.is_secret(key) {
+            return match value {
+                Value::String(s) => self.secrets.set(key, &s),
+                _ => Err(crate::error::StoreError::msg("Invalid credential name or value")),
+            };
+        }
+        self.map.lock().unwrap().insert(key.to_string(), value);
+        self.save()
+    }
+
+    pub fn remove(&self, key: &str) -> Result<()> {
+        self.map.lock().unwrap().shift_remove(key);
+        self.save()
+    }
+
+    fn snapshot_value(&self) -> Value {
+        let g = self.map.lock().unwrap();
+        let mut m = Map::new();
+        m.insert("schema".into(), Value::Number(crate::files::SCHEMA.into()));
+        for (k, v) in g.iter() {
+            m.insert(k.clone(), v.clone());
+        }
+        Value::Object(m)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.files.save("settings", self.snapshot_value(), Layout::Pretty, MAX_STORE_BYTES)
+    }
+
+    /// The settings dict without secret-named keys, for a backup.
+    pub fn export(&self) -> Map<String, Value> {
+        self.map.lock().unwrap().iter().filter(|(k, _)| !is_secret_key(k) && !self.secrets.is_secret(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
+    }
+}

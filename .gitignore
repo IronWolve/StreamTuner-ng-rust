@@ -14,3 +14,6 @@
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
+!crates/*/tests/
+!crates/*/tests/**/
+!crates/*/tests/**/*.rs

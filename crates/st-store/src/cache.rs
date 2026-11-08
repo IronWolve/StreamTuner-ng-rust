@@ -1,0 +1,190 @@
+//! The on-disk category cache (plan 6.3): `cache/<cid>__<sha1(cat)[:16]>.json`.
+
+use crate::error::{Result, StoreError};
+use crate::files::{atomic_write, encode, Layout, SCHEMA};
+use crate::lists::migrate_legacy_urls;
+use serde_json::{Map, Value};
+use sha1::{Digest, Sha1};
+use st_core::pyutil::cut;
+use st_core::row::{station_rows, Row};
+use st_core::security::{valid_id, MAX_CACHE_BYTES, MAX_CACHE_DISK_BYTES, MAX_CACHE_FILES, MAX_ROWS};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const CATEGORIES_KEY: &str = "__categories__";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Payload {
+    Rows(Vec<Row>),
+    Categories(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskCache {
+    dir: PathBuf,
+    max_bytes: u64,
+    max_disk_bytes: u64,
+    max_files: usize,
+}
+
+fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+impl DiskCache {
+    pub fn new(data_dir: &Path) -> DiskCache {
+        DiskCache { dir: data_dir.join("cache"), max_bytes: MAX_CACHE_BYTES, max_disk_bytes: MAX_CACHE_DISK_BYTES, max_files: MAX_CACHE_FILES }
+    }
+
+    /// Test hook: smaller budgets.
+    pub fn with_budgets(mut self, files: usize, disk_bytes: u64) -> DiskCache {
+        self.max_files = files;
+        self.max_disk_bytes = disk_bytes;
+        self
+    }
+
+    pub fn path(&self, cid: &str, cat: &str) -> Result<PathBuf> {
+        if !valid_id(cid) {
+            return Err(StoreError::msg("Invalid cache identifier"));
+        }
+        let h = Sha1::digest(cat.as_bytes());
+        let hex: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        Ok(self.dir.join(format!("{cid}__{hex}.json")))
+    }
+
+    fn category_names(items: &[String]) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        items
+            .iter()
+            .take(MAX_ROWS)
+            .filter(|s| !st_core::pyutil::strip(s).is_empty())
+            .map(|s| cut(s, 256))
+            .filter(|s| seen.insert(s.clone()))
+            .collect()
+    }
+
+    pub fn save(&self, cid: &str, cat: &str, payload: &Payload) -> Result<()> {
+        let path = self.path(cid, cat)?;
+        let rows = match payload {
+            Payload::Rows(r) => Value::Array(r.iter().map(Row::to_value).collect()),
+            Payload::Categories(c) => Value::Array(Self::category_names(c).into_iter().map(Value::String).collect()),
+        };
+        let mut m = Map::new();
+        m.insert("schema".into(), SCHEMA.into());
+        m.insert("cid".into(), cid.into());
+        m.insert("cat".into(), cat.into());
+        m.insert("ts".into(), serde_json::Number::from_f64(now()).map_or(Value::Null, Value::Number));
+        m.insert("rows".into(), rows);
+        let text = encode(&Value::Object(m), Layout::Spaced);
+        if text.len() as u64 > self.max_bytes {
+            return Err(StoreError::msg(format!("JSON file exceeds the supported {}-byte limit", self.max_bytes)));
+        }
+        let target = path.clone();
+        atomic_write(&path, text.as_bytes(), &mut || {
+            if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+                return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
+            }
+            Ok(())
+        })?;
+        self.trim(Some(&path));
+        Ok(())
+    }
+
+    /// Cache files this app generated: `<valid id>__<16 lowercase hex>.json`, regular, not symlinks.
+    fn files(&self, cid: Option<&str>) -> Vec<PathBuf> {
+        let Ok(rd) = fs::read_dir(&self.dir) else { return Vec::new() };
+        rd.filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink()))
+            .map(|e| e.path())
+            .filter(|p| {
+                let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix(".json")) else { return false };
+                let Some((id, digest)) = stem.rsplit_once("__") else { return false };
+                valid_id(id)
+                    && digest.len() == 16
+                    && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && cid.is_none_or(|c| c == id)
+            })
+            .collect()
+    }
+
+    fn trim(&self, protect: Option<&Path>) {
+        let mut sized: Vec<(SystemTime, PathBuf, u64)> = self
+            .files(None)
+            .into_iter()
+            .filter_map(|p| fs::metadata(&p).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), p, m.len())))
+            .collect();
+        let mut total: u64 = sized.iter().map(|s| s.2).sum();
+        let mut count = sized.len();
+        sized.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, p, size) in sized {
+            if total <= self.max_disk_bytes && count <= self.max_files {
+                break;
+            }
+            if Some(p.as_path()) == protect {
+                continue;
+            }
+            if fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(size);
+                count -= 1;
+            }
+        }
+    }
+
+    /// `(payload, age_seconds)`, or `None` for a miss.
+    pub fn load(&self, cid: &str, cat: &str) -> Option<(Payload, f64)> {
+        let path = self.path(cid, cat).ok()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        if meta.file_type().is_symlink() || meta.len() > self.max_bytes {
+            return None;
+        }
+        let mut v: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        if !v.is_object() {
+            return None;
+        }
+        if let Some(s) = v.get("schema") {
+            match s.as_i64() {
+                Some(n) if n > SCHEMA => return None,
+                Some(n) if n >= 1 => {}
+                _ => return None,
+            }
+        }
+        if migrate_legacy_urls(&mut v, 0) {
+            let text = encode(&v, Layout::Spaced);
+            let _ = atomic_write(&path, text.as_bytes(), &mut || Ok(()));
+        }
+        let ts = match v.get("ts") {
+            None => 0.0,
+            Some(Value::Number(n)) => n.as_f64()?,
+            Some(_) => return None,
+        };
+        let payload = if cat == CATEGORIES_KEY {
+            let names: Vec<String> = match v.get("rows") {
+                Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+                _ => Vec::new(),
+            };
+            let names = Self::category_names(&names);
+            if names.is_empty() {
+                return None;
+            }
+            Payload::Categories(names)
+        } else {
+            Payload::Rows(station_rows(v.get("rows").unwrap_or(&Value::Null), false, None, None, None))
+        };
+        Some((payload, (now() - ts).max(0.0)))
+    }
+
+    pub fn clear_disk(&self) -> usize {
+        self.files(None).into_iter().filter(|p| fs::remove_file(p).is_ok()).count()
+    }
+
+    pub fn delete(&self, cid: &str, cat: &str) {
+        if let Ok(p) = self.path(cid, cat) {
+            let _ = fs::remove_file(p);
+        }
+    }
+
+    pub fn clear_channel(&self, cid: &str) -> usize {
+        self.files(Some(cid)).into_iter().filter(|p| fs::remove_file(p).is_ok()).count()
+    }
+}
