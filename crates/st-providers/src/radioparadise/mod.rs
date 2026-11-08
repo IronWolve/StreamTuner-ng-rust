@@ -6,7 +6,7 @@
 //! Each channel/quality pair is its own row titled `<channel> \u{2014} <label>`.
 
 use serde_json::Value;
-use st_core::pyutil::{py_str, py_truthy, strip};
+use st_core::compat::{py_str, py_truthy, strip};
 use st_core::{to_count, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use std::time::Duration;

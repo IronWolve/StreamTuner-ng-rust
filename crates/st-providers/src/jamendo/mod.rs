@@ -7,7 +7,7 @@
 //! provider file and is not a credential of this project.
 
 use serde_json::Value;
-use st_core::pyutil::{py_str, py_truthy};
+use st_core::compat::{py_str, py_truthy};
 use st_core::{to_count, Row};
 use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use st_net::NetError;

@@ -133,7 +133,7 @@ pub fn validate_theme(id: &str, d: &Value) -> Result<Theme, String> {
     };
     let mut wallpaper = None;
     if let Some(Value::String(w)) = obj.get("wallpaper") {
-        let w = st_core::pyutil::strip(w);
+        let w = st_core::compat::strip(w);
         if !w.is_empty() {
             if w.contains('/') || w.contains('\\') || w == "." || w == ".." {
                 return Err("Theme wallpaper must be a filename within the themes folder".into());
@@ -144,7 +144,7 @@ pub fn validate_theme(id: &str, d: &Value) -> Result<Theme, String> {
     let label = obj
         .get("name")
         .and_then(Value::as_str)
-        .map(|s| st_core::pyutil::strip(s).to_string())
+        .map(|s| st_core::compat::strip(s).to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| id.to_string());
     Ok(Theme {

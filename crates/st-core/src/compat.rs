@@ -1,7 +1,7 @@
-//! Small helpers that reproduce the exact behaviour of the Python string and number
-//! functions the original relies on (`str.strip`, `int()`, `float()`, `repr(float)`).
+//! Small helpers that reproduce the exact behaviour of the string and number
+//! functions the original relies on (whitespace stripping, lenient integer and float parsing, shortest float text).
 
-/// Characters Python's `str.isspace()` accepts (Unicode White_Space plus U+001C..U+001F).
+/// Characters the original's whitespace test accepts (Unicode White_Space plus U+001C..U+001F).
 pub fn is_py_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
@@ -16,7 +16,7 @@ pub fn lstrip_chars<'a>(s: &'a str, chars: &str) -> &'a str {
     s.trim_start_matches(|c: char| chars.contains(c))
 }
 
-/// Cut to at most `n` code points (Python slicing `s[:n]`).
+/// Cut to at most `n` code points.
 pub fn cut(s: &str, n: usize) -> String {
     match s.char_indices().nth(n) {
         Some((i, _)) => s[..i].to_string(),
@@ -31,7 +31,7 @@ pub fn control_to_space(s: &str) -> String {
         .collect()
 }
 
-/// Python `int(str)`: optional surrounding whitespace, sign, ASCII digits with single
+/// Lenient integer parsing: optional surrounding whitespace, sign, ASCII digits with single
 /// underscores between digits. Saturates far outside any range the callers use.
 pub fn int_from_str(s: &str) -> Option<i128> {
     let t = strip(s);
@@ -59,7 +59,7 @@ pub fn int_from_str(s: &str) -> Option<i128> {
     Some(if neg { -v } else { v })
 }
 
-/// Python `float(str)` for the shapes the original can meet (no underscore forms).
+/// Lenient float parsing for the shapes the original can meet (no underscore forms).
 pub fn float_from_str(s: &str) -> Option<f64> {
     let t = strip(s);
     if t.is_empty() {
@@ -68,7 +68,7 @@ pub fn float_from_str(s: &str) -> Option<f64> {
     t.parse::<f64>().ok()
 }
 
-/// Python `repr(float)` / `str(float)`.
+/// The original's shortest float text.
 pub fn float_repr(x: f64) -> String {
     if x.is_nan() {
         return "nan".into();
@@ -115,7 +115,7 @@ pub fn thousands(n: u64) -> String {
     out
 }
 
-/// Python `str.title()`.
+/// Title-casing as the original does it.
 pub fn title_case(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_cased = false;
@@ -135,7 +135,7 @@ pub fn title_case(s: &str) -> String {
     out
 }
 
-/// Python `str(x)` for a JSON value (used where a provider formats a value into text).
+/// The original's text form of a JSON value (used where a provider formats a value into text).
 pub fn py_str(v: &serde_json::Value) -> String {
     use serde_json::Value;
     match v {
@@ -147,7 +147,7 @@ pub fn py_str(v: &serde_json::Value) -> String {
     }
 }
 
-/// Python truthiness of a JSON value (`None`, `False`, `0`, `""`, `[]`, `{}` are falsy).
+/// Truthiness of a JSON value as the original reads it (`None`, `False`, `0`, `""`, `[]`, `{}` are falsy).
 pub fn py_truthy(v: &serde_json::Value) -> bool {
     use serde_json::Value;
     match v {

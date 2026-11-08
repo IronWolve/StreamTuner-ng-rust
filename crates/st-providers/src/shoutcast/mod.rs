@@ -11,7 +11,7 @@
 //! pages ten genres at a time (the seed genres first, then the scraped tail); rows without `ID` are skipped.
 
 use serde_json::Value;
-use st_core::pyutil::{py_str, py_truthy};
+use st_core::compat::{py_str, py_truthy};
 use st_core::urlparse::unquote;
 use st_core::{to_count, Row};
 use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots, SortSpec};

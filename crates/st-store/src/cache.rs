@@ -5,7 +5,7 @@ use crate::files::{atomic_write, encode, Layout, SCHEMA};
 use crate::lists::migrate_legacy_urls;
 use serde_json::{Map, Value};
 use sha1::{Digest, Sha1};
-use st_core::pyutil::cut;
+use st_core::compat::cut;
 use st_core::row::{station_rows, Row};
 use st_core::security::{valid_id, MAX_CACHE_BYTES, MAX_CACHE_DISK_BYTES, MAX_CACHE_FILES, MAX_ROWS};
 use std::fs;
@@ -58,7 +58,7 @@ impl DiskCache {
         items
             .iter()
             .take(MAX_ROWS)
-            .filter(|s| !st_core::pyutil::strip(s).is_empty())
+            .filter(|s| !st_core::compat::strip(s).is_empty())
             .map(|s| cut(s, 256))
             .filter(|s| seen.insert(s.clone()))
             .collect()

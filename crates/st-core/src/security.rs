@@ -2,7 +2,7 @@
 //! A line-by-line port of the original's `security.py`; every function keeps its
 //! behaviour, including the edge cases the acceptance tests pin.
 
-use crate::pyutil::{self, cut};
+use crate::compat::{self, cut};
 use crate::urlparse::{parse_qsl, quote, urlencode, urlsplit, urlunsplit};
 use serde_json::{Map, Value};
 
@@ -62,7 +62,7 @@ pub fn is_secret_key(value: &str) -> bool {
     false
 }
 
-/// Python's `urlsplit` plus the checks of `valid_url`; the flags mirror the keyword arguments.
+/// The URL splitter's rules plus the checks of `valid_url`; the flags mirror the keyword arguments.
 pub fn valid_url(value: &str, token: bool, web: bool, local: bool) -> bool {
     if value.is_empty() || value.chars().count() > MAX_URL {
         return false;
@@ -188,7 +188,7 @@ fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
 }
 
 fn is_url_stop(c: char) -> bool {
-    pyutil::is_py_space(c) || matches!(c, '<' | '>' | '"' | '\'')
+    compat::is_py_space(c) || matches!(c, '<' | '>' | '"' | '\'')
 }
 
 pub fn redact_text(value: &str, secrets: &[String]) -> String {
@@ -226,7 +226,7 @@ pub fn export_text(value: &str, secrets: &[String]) -> String {
 
 pub fn csv_cell(value: &str, secrets: &[String]) -> String {
     let text = export_text(value, secrets);
-    let probe = pyutil::lstrip_chars(&text, " \t\r\n\u{feff}\u{0b}\u{0c}\0");
+    let probe = compat::lstrip_chars(&text, " \t\r\n\u{feff}\u{0b}\u{0c}\0");
     let suspicious = probe.starts_with(['=', '+', '-', '@']);
     if suspicious || text.starts_with(['\t', '\r', '\n']) { format!("'{text}") } else { text }
 }
@@ -266,7 +266,7 @@ pub fn valid_extra_key(key: &str) -> bool {
 pub fn reject_reason(candidate: &Value) -> String {
     let Some(obj) = candidate.as_object() else { return "row is not a dict".into() };
     let url = match obj.get("url") {
-        Some(Value::String(s)) if !pyutil::strip(s).is_empty() => pyutil::strip(s).to_string(),
+        Some(Value::String(s)) if !compat::strip(s).is_empty() => compat::strip(s).to_string(),
         _ => return "missing url".into(),
     };
     let scheme = urlsplit(&url).map(|u| u.scheme).unwrap_or_default();

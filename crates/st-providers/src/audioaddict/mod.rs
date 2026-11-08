@@ -11,7 +11,7 @@
 
 use regex::Regex;
 use serde_json::Value;
-use st_core::pyutil::{py_truthy, strip};
+use st_core::compat::{py_truthy, strip};
 use st_core::security::valid_url;
 use st_core::urlparse::{quote, urlsplit};
 use st_core::Row;
@@ -106,19 +106,19 @@ impl Provider for AudioAddict {
                 return Err(ProviderError::new("AttributeError", "channel has no attribute 'get'", origin));
             };
             let Some(key) = c.get("key").filter(|k| py_truthy(k)) else { continue };
-            let key = st_core::pyutil::py_str(key);
+            let key = st_core::compat::py_str(key);
             let name = match c.get("name") {
                 None => String::new(),
                 Some(Value::String(s)) => s.clone(),
                 Some(_) => return Err(ProviderError::new("TypeError", "can only concatenate str", origin)),
             };
-            let desc = c.get("description").filter(|d| py_truthy(d)).map(st_core::pyutil::py_str).unwrap_or_default();
+            let desc = c.get("description").filter(|d| py_truthy(d)).map(st_core::compat::py_str).unwrap_or_default();
             if let Some(q) = &q {
                 if !format!("{name} {desc}").to_lowercase().contains(q) {
                     continue;
                 }
             }
-            let mut fav = c.get("asset_url").filter(|a| py_truthy(a)).map(st_core::pyutil::py_str).unwrap_or_default();
+            let mut fav = c.get("asset_url").filter(|a| py_truthy(a)).map(st_core::compat::py_str).unwrap_or_default();
             if fav.starts_with("//") {
                 fav = format!("https:{fav}");
             }

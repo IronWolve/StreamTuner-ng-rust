@@ -6,7 +6,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::rc::Rc;
-use st_core::pyutil::thousands;
+use st_core::compat::thousands;
 use st_core::security::redact_url;
 use st_core::{ExtraColumn, ExtraValue, Row};
 use std::cmp::Ordering;

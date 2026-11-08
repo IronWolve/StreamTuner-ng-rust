@@ -10,7 +10,7 @@
 //! a station page that is not a list is an error; a search ignores the category and searches the whole directory.
 
 use serde_json::Value;
-use st_core::pyutil::{py_str, py_truthy, strip, title_case};
+use st_core::compat::{py_str, py_truthy, strip, title_case};
 use st_core::urlparse::quote;
 use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, SortSpec};
@@ -165,7 +165,7 @@ impl RadioBrowser {
                 let (Some(name), Some(code)) = (c.get("name").and_then(Value::as_str), c.get("iso_3166_1").and_then(Value::as_str)) else { continue };
                 let count = c.get("stationcount").and_then(Value::as_i64);
                 if !strip(name).is_empty() && code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()) && count.is_some_and(|n| n >= MIN_COUNTRY_STATIONS) {
-                    found.insert(format!("{COUNTRY}{}", st_core::pyutil::cut(strip(name), 80)), code.to_uppercase());
+                    found.insert(format!("{COUNTRY}{}", st_core::compat::cut(strip(name), 80)), code.to_uppercase());
                 }
             }
         }
@@ -327,7 +327,7 @@ impl Provider for RadioBrowser {
                 None => {
                     return Err(ProviderError::new(
                         "ValueError",
-                        format!("Unknown RadioBrowser country: {}", st_core::pyutil::cut(category, 80)),
+                        format!("Unknown RadioBrowser country: {}", st_core::compat::cut(category, 80)),
                         "radiobrowser::update_streams_page",
                     ))
                 }

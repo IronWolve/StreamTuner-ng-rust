@@ -1,6 +1,6 @@
 //! The universal station row and its normalisation (the original's `station_row`).
 
-use crate::pyutil::{self, cut};
+use crate::compat::{self, cut};
 use crate::security::*;
 use serde_json::{Map, Number, Value};
 use std::collections::BTreeSet;
@@ -72,7 +72,7 @@ pub struct Row {
 impl Row {
     /// The provider row builder (`make_row`): `listformat` defaults to `pls`.
     pub fn make(title: &str, url: &str) -> Row {
-        Row { title: pyutil::strip(title).to_string(), url: pyutil::strip(url).to_string(), listformat: "pls".into(), ..Row::default() }
+        Row { title: compat::strip(title).to_string(), url: compat::strip(url).to_string(), listformat: "pls".into(), ..Row::default() }
     }
 
     pub fn to_value(&self) -> Value {
@@ -107,7 +107,7 @@ impl Row {
 const I31: i128 = (1 << 31) - 1;
 const I53: i128 = 1 << 53;
 
-/// Python `int(v)` for a JSON value; `None` where Python raises.
+/// Lenient integer conversion of a JSON value; `None` where the original rejects it.
 pub fn py_int(v: &Value) -> Option<i128> {
     match v {
         Value::Bool(b) => Some(*b as i128),
@@ -121,12 +121,12 @@ pub fn py_int(v: &Value) -> Option<i128> {
                 if f.is_finite() { Some(f.trunc() as i128) } else { None }
             }
         }
-        Value::String(s) => pyutil::int_from_str(s),
+        Value::String(s) => compat::int_from_str(s),
         _ => None,
     }
 }
 
-/// A count field as the host reads it: Python `int()` semantics, clamped to 0..=2^31-1.
+/// A count field as the host reads it: lenient integer rules, clamped to 0..=2^31-1.
 pub fn to_count(v: Option<&Value>) -> u32 {
     v.and_then(py_int).map_or(0, |i| i.clamp(0, I31) as u32)
 }
@@ -145,7 +145,7 @@ fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<ExtraValue> {
         Some(ExtraKind::Float) => {
             let f = match value {
                 Value::Number(n) => n.as_f64(),
-                Value::String(s) => pyutil::float_from_str(s),
+                Value::String(s) => compat::float_from_str(s),
                 _ => None,
             }?;
             f.is_finite().then_some(ExtraValue::Float(f))
@@ -154,15 +154,15 @@ fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<ExtraValue> {
             let s = match value {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => {
-                    if n.is_f64() { pyutil::float_repr(n.as_f64()?) } else { n.to_string() }
+                    if n.is_f64() { compat::float_repr(n.as_f64()?) } else { n.to_string() }
                 }
                 _ => return None,
             };
             let lim = if k == ExtraKind::Date { 32 } else { MAX_EXTRA_TEXT };
-            Some(ExtraValue::Text(pyutil::strip(&cut(&pyutil::control_to_space(&s), lim)).to_string()))
+            Some(ExtraValue::Text(compat::strip(&cut(&compat::control_to_space(&s), lim)).to_string()))
         }
         None => match value {
-            Value::String(s) => Some(ExtraValue::Text(pyutil::strip(&cut(&pyutil::control_to_space(s), MAX_EXTRA_TEXT)).to_string())),
+            Value::String(s) => Some(ExtraValue::Text(compat::strip(&cut(&compat::control_to_space(s), MAX_EXTRA_TEXT)).to_string())),
             Value::Number(n) => {
                 if n.is_f64() {
                     let f = n.as_f64()?;
@@ -210,7 +210,7 @@ pub fn valid_columns(decl: &[ExtraColumn], problems: &mut Vec<String>) -> Vec<Ex
             problems.push(format!("more than {MAX_EXTRA_COLUMNS} extra columns; the rest are ignored"));
             break;
         }
-        let label = pyutil::strip(&pyutil::control_to_space(&item.label)).to_string();
+        let label = compat::strip(&compat::control_to_space(&item.label)).to_string();
         if label.is_empty() || label.chars().count() > 24 {
             problems.push("column label must be 1-24 characters".into());
         } else if !valid_extra_key(&item.key) {
@@ -239,7 +239,7 @@ fn text_field(m: &Map<String, Value>, key: &str) -> String {
 pub fn station_row(value: &Value, local: bool, columns: Option<&[ExtraColumn]>) -> Option<Row> {
     let m = value.as_object()?;
     let Value::String(raw) = m.get("url")? else { return None };
-    let url = tokenized_url(pyutil::strip(raw));
+    let url = tokenized_url(compat::strip(raw));
     if !valid_url(&url, true, false, local) {
         return None;
     }
@@ -253,7 +253,7 @@ pub fn station_row(value: &Value, local: bool, columns: Option<&[ExtraColumn]>) 
         ..Row::default()
     };
     let title = text_field(m, "title");
-    let title = pyutil::strip(&title);
+    let title = compat::strip(&title);
     row.title = if title.is_empty() { redact_url(&url) } else { title.to_string() };
     for (key, slot) in [("homepage", &mut row.homepage), ("favicon", &mut row.favicon)] {
         if let Some(Value::String(s)) = m.get(key) {

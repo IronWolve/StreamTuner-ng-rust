@@ -9,7 +9,7 @@
 //! stateAbbreviation,country}` and `streams{secure_shoutcast_stream, secure_hls_stream, shoutcast_stream, hls_stream}`.
 
 use serde_json::Value;
-use st_core::pyutil::{py_str, py_truthy};
+use st_core::compat::{py_str, py_truthy};
 use st_core::Row;
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use std::collections::{BTreeMap, HashSet};
@@ -145,7 +145,7 @@ impl IHeart {
             let city = mk.get("city").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
             let state = mk.get("stateAbbreviation").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
             let loc = [city, state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
-            let tag = st_core::pyutil::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
+            let tag = st_core::compat::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
             let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters")).map(py_str_opt).unwrap_or_default();
             let mut r = Row::make(&name, &url);
             r.homepage = format!("https://www.iheart.com/live/{}/", get(o, "id"));

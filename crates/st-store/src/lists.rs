@@ -4,7 +4,7 @@
 use crate::error::{Result, StoreError};
 use crate::files::{with_schema, Files, Kind, Layout};
 use serde_json::Value;
-use st_core::pyutil::thousands;
+use st_core::compat::thousands;
 use st_core::row::{station_row, station_rows, Row};
 use st_core::security::{tokenized_url, valid_url, MAX_ROWS, MAX_STORE_BYTES};
 use std::collections::HashSet;

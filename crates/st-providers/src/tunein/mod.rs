@@ -12,7 +12,7 @@
 use html_escape::decode_html_entities;
 use indexmap::IndexMap;
 use regex::Regex;
-use st_core::pyutil::cut;
+use st_core::compat::cut;
 use st_core::urlparse::quote_safe;
 use st_core::{to_count, Row};
 use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
@@ -258,7 +258,7 @@ impl Provider for TuneIn {
     fn resolve_url(&self, ctx: &CallContext, row: &Row) -> ProviderResult<Row> {
         let text = ctx.http.get_text(&row.url, &ctx.request()).map_err(|e| ProviderError::from_net(e, "tunein::resolve_url"))?;
         for line in text.lines() {
-            let line = st_core::pyutil::strip(line);
+            let line = st_core::compat::strip(line);
             if line.starts_with("http") {
                 let mut r = row.clone();
                 r.url = cut(line, usize::MAX);

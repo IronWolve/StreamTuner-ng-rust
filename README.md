@@ -1,7 +1,7 @@
 # StreamTuner-ng
 
 An internet-radio browser. Pick a directory in the sidebar, pick a category, double-click a station to play it.
-Version 2.0.1 is a Rust port of the earlier Python application: same directories, same behaviour, a new profile format.
+Version 2.0.1 is a Rust port of the earlier desktop application: same directories, same behaviour, a new profile format.
 
 Audio by libmpv, stations from the directories listed below.
 

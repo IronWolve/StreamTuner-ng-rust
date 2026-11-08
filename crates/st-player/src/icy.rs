@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 fn strip_ws(s: &str) -> &str {
-    st_core::pyutil::strip(s)
+    st_core::compat::strip(s)
 }
 
 pub fn clean_icy_title(title: &str) -> String {

@@ -4,7 +4,7 @@
 use crate::icy::clean_icy_title;
 use crate::mpv::{Ev, Mpv, Value};
 use crate::{Player, Snapshot};
-use st_core::pyutil::strip;
+use st_core::compat::strip;
 use st_core::security::{redact_text, valid_url};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};

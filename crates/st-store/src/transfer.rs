@@ -5,7 +5,7 @@ use crate::error::{Result, StoreError};
 use crate::files::SCHEMA;
 use serde_json::{Map, Value};
 use st_core::identity::{APP_ID, VERSION};
-use st_core::pyutil::{strip, title_case};
+use st_core::compat::{strip, title_case};
 use st_core::row::{station_rows, Row};
 use st_core::security::{csv_cell, scrub_data, valid_url, tokenized_url, MAX_IMPORT_BYTES, MAX_ROWS};
 
@@ -171,7 +171,7 @@ pub fn export_csv(rows: &[Row], secrets: &[String], labels: &dyn Fn(&str) -> Opt
                 None => String::new(),
                 Some((_, st_core::ExtraValue::Text(s))) => s.clone(),
                 Some((_, st_core::ExtraValue::Int(i))) => i.to_string(),
-                Some((_, st_core::ExtraValue::Float(f))) => st_core::pyutil::float_repr(*f),
+                Some((_, st_core::ExtraValue::Float(f))) => st_core::compat::float_repr(*f),
             });
         }
         out.push_str(&cells.iter().map(|c| csv_quote(&csv_cell(c, secrets))).collect::<Vec<_>>().join(","));

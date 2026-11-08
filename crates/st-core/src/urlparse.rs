@@ -1,7 +1,7 @@
-//! A faithful port of the parts of Python's `urllib.parse` the original uses:
+//! A faithful port of the URL helpers the original uses:
 //! `urlsplit`, `urlunsplit`, `quote`, `unquote`, `parse_qsl`, `urlencode`.
 //! Every security decision (valid_url, redaction, export) is built on these, so the
-//! behaviour follows CPython (3.13 line), checked by the differential tests.
+//! behaviour follows the reference implementation, checked by the differential tests.
 
 use unicode_normalization::UnicodeNormalization;
 
@@ -167,7 +167,7 @@ impl SplitUrl {
         })
     }
 
-    /// `.port`: `Ok(None)` when absent, an error where CPython raises `ValueError`.
+    /// `.port`: `Ok(None)` when absent, an error where the reference implementation rejects the value.
     pub fn port(&self) -> Result<Option<u32>, UrlError> {
         match self.hostinfo().1 {
             None => Ok(None),
@@ -214,7 +214,7 @@ pub fn quote(s: &str) -> String {
     out
 }
 
-/// `quote(s, safe=...)` with an explicit safe set (Python's default for `quote` is `safe='/'`).
+/// `quote(s, safe=...)` with an explicit safe set (the original's default safe set is `/`).
 pub fn quote_safe(s: &str, safe: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {

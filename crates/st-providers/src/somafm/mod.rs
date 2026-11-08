@@ -6,7 +6,7 @@
 //! rejects it; the best playlist is the highest `quality` (highest > high > low) with `mp3` winning ties.
 
 use serde_json::Value;
-use st_core::pyutil::{py_str, py_truthy};
+use st_core::compat::{py_str, py_truthy};
 use st_core::{to_count, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 

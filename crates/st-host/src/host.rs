@@ -434,7 +434,7 @@ impl PluginHost {
         let local = meta.as_ref().is_some_and(|m| m.local_files);
         match raw {
             Raw::Categories(c) => {
-                let cats: Vec<String> = c.into_iter().take(MAX_ROWS).map(|s| st_core::pyutil::cut(&s, 256)).collect();
+                let cats: Vec<String> = c.into_iter().take(MAX_ROWS).map(|s| st_core::compat::cut(&s, 256)).collect();
                 if cats.is_empty() {
                     let mut r = CallResult::new(Status::Empty);
                     r.data = Some(CallData::Categories(Vec::new()));
@@ -505,7 +505,7 @@ impl PluginHost {
                 let safe_errors: Vec<String> = errors
                     .iter()
                     .take(50)
-                    .map(|e| self.redact(&st_core::pyutil::cut(e, 2048)).chars().take(512).collect())
+                    .map(|e| self.redact(&st_core::compat::cut(e, 2048)).chars().take(512).collect())
                     .collect();
                 let mut r;
                 if !safe_errors.is_empty() || !complete {

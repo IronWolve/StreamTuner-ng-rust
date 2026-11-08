@@ -2,7 +2,7 @@
 //! See docs/plan.md section 9.2.
 
 pub mod identity;
-pub mod pyutil;
+pub mod compat;
 pub mod result;
 pub mod row;
 pub mod security;

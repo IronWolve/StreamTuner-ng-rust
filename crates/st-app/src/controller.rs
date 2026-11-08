@@ -6,7 +6,7 @@ use crate::list_providers::{BookmarksProvider, LocalProvider, FAVORITES, LOCAL};
 use crate::memcache::{MemCache, Stamp};
 use crate::pool::Pool;
 use serde_json::Value;
-use st_core::pyutil::thousands;
+use st_core::compat::thousands;
 use st_core::security::{redact_text, redact_url, valid_url};
 use st_core::{station_row, Row, Status};
 use st_host::{Call, CallData, Method, OptionSource, PluginHost, PluginState, ProviderMeta};

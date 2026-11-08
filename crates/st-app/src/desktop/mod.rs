@@ -127,7 +127,7 @@ impl RootView {
                     this.table.update(cx, |t, cx| t.set_filter(&text, cx));
                     let (shown, total) = this.table.read(cx).counts();
                     if !text.trim().is_empty() {
-                        let msg = if shown == 0 { "No matches in this list \u{2014} clear the filter or search this source".to_string() } else { format!("{} of {} stations", st_core::pyutil::thousands(shown as u64), st_core::pyutil::thousands(total as u64)) };
+                        let msg = if shown == 0 { "No matches in this list \u{2014} clear the filter or search this source".to_string() } else { format!("{} of {} stations", st_core::compat::thousands(shown as u64), st_core::compat::thousands(total as u64)) };
                         this.app.controller.set_status(&msg, false, None);
                     }
                 }

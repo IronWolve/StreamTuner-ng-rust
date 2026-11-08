@@ -5,7 +5,7 @@
 //! invalidates it. The `premium_stream_url` is the subscriber-only feed; this provider uses the free `stream_url`.
 
 use serde_json::Value;
-use st_core::pyutil::{py_str, py_truthy};
+use st_core::compat::{py_str, py_truthy};
 use st_core::Row;
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use std::time::Duration;
