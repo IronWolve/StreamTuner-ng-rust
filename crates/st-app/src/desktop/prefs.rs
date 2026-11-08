@@ -2,7 +2,6 @@
 
 use super::RootView;
 use gpui_kit::prelude::*;
-use gpui_kit::*;
 use serde_json::{json, Value};
 use st_ui::apply_theme;
 use st_ui::table::BUILTIN_KEYS;

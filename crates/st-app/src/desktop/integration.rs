@@ -1,5 +1,7 @@
 //! Desktop integration (plan 4.17): the tray icon and its menu, the Windows global media keys and OS notifications.
 //! Everything here is best effort: when a piece is not available the window works without it.
+// the tray and the media keys exist on Windows only; elsewhere their event types are never produced
+#![cfg_attr(not(windows), allow(dead_code))]
 
 use st_core::compat::cut;
 

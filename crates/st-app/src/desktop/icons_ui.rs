@@ -273,10 +273,6 @@ impl IconManager {
         n
     }
 
-    pub fn store(&self) -> &IconStore {
-        &self.store
-    }
-
     /// Apply finished fetches; the window repaints once per 150 ms when `repaint` is set.
     pub fn drain(&self) -> Drained {
         let rx = self.rx.lock().unwrap();

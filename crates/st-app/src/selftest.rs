@@ -4,7 +4,7 @@
 //! which is deleted before exit.
 
 use st_core::identity;
-use st_core::security::{csv_cell, export_url, redact_url, tokenized_url, valid_url};
+use st_core::security::{csv_cell, valid_url};
 use st_core::{Row, Status};
 use st_host::{Call, CallContext, Method, NoOptions, PluginHost, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use st_net::HttpService;

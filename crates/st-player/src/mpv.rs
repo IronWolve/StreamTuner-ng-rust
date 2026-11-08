@@ -6,6 +6,7 @@ use libloading::Library;
 use std::ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString};
 use std::path::PathBuf;
 
+#[allow(dead_code)]
 pub const FORMAT_STRING: c_int = 1;
 pub const FORMAT_NODE: c_int = 6;
 pub const EV_NONE: c_int = 0;
@@ -88,6 +89,7 @@ pub struct Mpv {
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, c_double) -> *mut Event,
+    #[allow(dead_code)]
     wakeup: unsafe extern "C" fn(Handle),
     free: unsafe extern "C" fn(*mut c_void),
     free_node_contents: unsafe extern "C" fn(*mut Node),
@@ -293,6 +295,7 @@ impl Mpv {
         }
     }
 
+    #[allow(dead_code)]
     pub fn wakeup(&self) {
         unsafe { (self.wakeup)(self.handle) }
     }
