@@ -716,7 +716,14 @@ impl Render for RootView {
             .bg(t.panel)
             .text_color(if v.status.error { color([205, 50, 45]) } else { t.text })
             .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(v.status.text.clone()))
-            .child(div().text_color(t.dim).whitespace_nowrap().child(if playing { v.stream_info.clone() } else if v.no_engine.is_some() { "\u{26a0} no audio engine".to_string() } else { String::new() }));
+            .child({
+                let label = div().id("stream-label").text_color(t.dim).whitespace_nowrap().child(if playing { v.stream_info.clone() } else if v.no_engine.is_some() { "\u{26a0} no audio engine".to_string() } else { String::new() });
+                // the reason the engine is missing is the label's tooltip
+                match v.no_engine.clone().filter(|_| !playing) {
+                    Some(why) => label.tooltip(move |window, cx| Tooltip::new(if why.is_empty() { "libmpv not found".to_string() } else { why.clone() }).build(window, cx)).into_any_element(),
+                    None => label.into_any_element(),
+                }
+            });
         div()
             .size_full()
             .flex()

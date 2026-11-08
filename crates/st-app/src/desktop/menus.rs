@@ -3,6 +3,7 @@
 use super::RootView;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_ui::Tokens;
@@ -40,8 +41,31 @@ fn palette_item(name: &str, th: &st_theme::Theme, checked: bool, me: &Me, id: St
     let (bg, panel, text) = (st_ui::color(th.bg), st_ui::color(th.panel), st_ui::color(th.text));
     let name = name.to_string();
     let me = me.clone();
+    let (card_name, card_id) = (name.clone(), SharedString::from(format!("pal-{id}")));
     PopupMenuItem::element(move |_w, _cx| {
-        div().flex().flex_row().items_center().gap_2().child(div().flex().flex_row().child(div().w(px(20.0)).h(px(18.0)).bg(bg)).child(div().w(px(20.0)).h(px(18.0)).bg(panel)).child(div().w(px(20.0)).h(px(18.0)).bg(text))).child(name.clone())
+        // hovering shows a preview card in the palette's own colours; clicking applies it (hover never changes the theme)
+        let (n, tip_name) = (name.clone(), card_name.clone());
+        div()
+            .id(card_id.clone())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(div().flex().flex_row().child(div().w(px(20.0)).h(px(18.0)).bg(bg)).child(div().w(px(20.0)).h(px(18.0)).bg(panel)).child(div().w(px(20.0)).h(px(18.0)).bg(text)))
+            .child(n)
+            .tooltip(move |window, cx| {
+                let tip_name = tip_name.clone();
+                Tooltip::element(move |_w, _cx| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .bg(bg)
+                        .text_color(text)
+                        .child(div().px_3().py_2().flex().flex_col().child(div().font_weight(FontWeight::BOLD).child(tip_name.clone())).child("Station \u{b7} Genre"))
+                        .child(div().px_3().py_2().bg(panel).child("Click to apply these colors"))
+                })
+                .build(window, cx)
+            })
     })
     .checked(checked)
     .on_click(move |_e, _w, cx| {
