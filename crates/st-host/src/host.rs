@@ -243,6 +243,14 @@ impl PluginHost {
         self.persist_state();
     }
 
+    /// Options: the log viewer's Clear. Empties the provider's log and its last-logged marker.
+    pub fn clear_log(&self, cid: &str) {
+        if let Some(h) = self.inner.lock().unwrap().health.get_mut(cid) {
+            h.log.clear();
+            h.last_logged.clear();
+        }
+    }
+
     /// Reload/Retry re-enables a provider that was auto-disabled in this session (and only that).
     pub fn reenable_if_auto_disabled(&self, cid: &str) -> bool {
         let was = self.inner.lock().unwrap().health.get(cid).is_some_and(|h| h.auto_disabled);

@@ -34,6 +34,8 @@ pub(super) struct TransferDone {
     to_options: bool,
     /// The favourites changed (CSV import).
     lists: bool,
+    /// A batch Add station finished: show Local with this text held in the notice.
+    local_added: bool,
 }
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
@@ -85,7 +87,7 @@ impl Controller {
                 Ok(()) => (format!("Exported {} station(s) \u{2192} {}", n(rows.len()), path.display()), false),
                 Err(e) => (format!("\u{26a0} Export failed: {}", redact_text(&e, &secrets)), true),
             };
-            TransferDone { text, error, imported: false, to_options: false, lists: false }
+            TransferDone { text, error, imported: false, to_options: false, lists: false, local_added: false }
         });
     }
 
@@ -94,7 +96,7 @@ impl Controller {
         self.set_status("Reading station file\u{2026}", false, None);
         let (bookmarks, secrets) = (self.d.bookmarks.clone(), self.d.settings.secret_values());
         self.submit_io(move || {
-            let done = |text: String, error: bool, lists: bool| TransferDone { text, error, imported: false, to_options: false, lists };
+            let done = |text: String, error: bool, lists: bool| TransferDone { text, error, imported: false, to_options: false, lists, local_added: false };
             let bytes = match read_limited(&path, st_core::security::MAX_IMPORT_BYTES) {
                 Ok(b) => b,
                 Err(e) => return done(format!("\u{26a0} Import failed: {}", redact_text(&e, &secrets)), true, false),
@@ -126,7 +128,7 @@ impl Controller {
                 Ok(()) => (format!("Exported to {}", path.display()), false),
                 Err(e) => (format!("Export failed: {}", redact_text(&e, &secrets)), true),
             };
-            TransferDone { text, error, imported: false, to_options: true, lists: false }
+            TransferDone { text, error, imported: false, to_options: true, lists: false, local_added: false }
         });
     }
 
@@ -140,7 +142,7 @@ impl Controller {
         let (settings, bookmarks, local) = (self.d.settings.clone(), self.d.bookmarks.clone(), self.d.local.clone());
         let (files, secrets) = (self.d.files.clone(), self.d.settings.secret_values());
         self.submit_io(move || {
-            let done = |text: String, error: bool, imported: bool| TransferDone { text, error, imported, to_options: true, lists: imported };
+            let done = |text: String, error: bool, imported: bool| TransferDone { text, error, imported, to_options: true, lists: imported, local_added: false };
             let bytes = match read_limited(&path, st_core::security::MAX_IMPORT_BYTES) {
                 Ok(b) => b,
                 Err(e) => return done(format!("Import failed: {}", redact_text(&e, &secrets)), true, false),
@@ -194,8 +196,56 @@ impl Controller {
         });
     }
 
+    /// Add station with several URLs (plan 8.1 step 6): at most 1,000, existing URLs skipped, never overwritten.
+    pub fn add_local_batch(&mut self, urls: Vec<String>) {
+        if self.batch_pending {
+            return;
+        }
+        if urls.is_empty() || !urls.iter().all(|u| valid_url(u, true, false, false)) {
+            self.set_status("\u{26a0} A stream URL was invalid; nothing was saved", true, None);
+            return;
+        }
+        if urls.len() > 1000 {
+            self.set_status("\u{26a0} A batch can contain at most 1,000 URLs; nothing was saved", true, None);
+            return;
+        }
+        self.batch_pending = true;
+        self.set_status(&format!("Preparing {} stream URLs for Local\u{2026}", n(urls.len())), false, None);
+        let local = self.d.local.clone();
+        let secrets = self.d.settings.secret_values();
+        self.submit_io(move || {
+            let rows = serde_json::Value::Array(urls.iter().map(|u| serde_json::json!({"title": redact_url(u), "url": u})).collect());
+            let fail = |text: String| TransferDone { text, error: true, imported: false, to_options: false, lists: false, local_added: false };
+            for attempt in 0..5 {
+                let plan = match local.prepare_many(&rows) {
+                    Ok(p) => p,
+                    Err(e) => return fail(format!("\u{26a0} Could not prepare Local stations: {}", redact_text(&e.to_string(), &secrets))),
+                };
+                match local.apply_many_plan(&plan) {
+                    Ok(true) => {
+                        let text = match plan.added {
+                            0 => "No new stations added; those stream URLs are already in Local".to_string(),
+                            1 => "Added 1 station to Local".to_string(),
+                            k => format!("Added {k} stations to Local"),
+                        };
+                        return TransferDone { text, error: false, imported: false, to_options: false, lists: false, local_added: plan.added > 0 };
+                    }
+                    Ok(false) if attempt < 4 => continue,
+                    Ok(false) => return fail("\u{26a0} Local stations changed repeatedly during this batch; nothing was saved. Try again.".into()),
+                    Err(e) => return fail(format!("\u{26a0} Could not save to Local: {}", redact_text(&e.to_string(), &secrets))),
+                }
+            }
+            fail("\u{26a0} Local stations changed repeatedly during this batch; nothing was saved. Try again.".into())
+        });
+    }
+
     pub(super) fn on_transfer(&mut self, d: TransferDone) {
         self.data_busy = false;
+        self.batch_pending = false;
+        if d.local_added {
+            self.show_local_after_add(&d.text);
+            return;
+        }
         if d.to_options {
             self.data_msg = d.text.clone();
         } else {

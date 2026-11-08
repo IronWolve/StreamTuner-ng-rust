@@ -203,5 +203,64 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<(String, String)>) {
     (out, errors)
 }
 
+/// A font family the settings may hold: at most 256 characters, no control characters, none of `" \\ { } ;`.
+pub fn valid_font_family(s: &str) -> bool {
+    s.chars().count() <= 256 && !s.chars().any(|c| c.is_control() || matches!(c, '"' | '\\' | '{' | '}' | ';'))
+}
+
+fn ascii_escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buf = [0u16; 2];
+            for u in c.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{u:04x}"));
+            }
+        }
+    }
+    out
+}
+
+/// The normalised file text of a theme: keys `name, dark, on_text`, the nine arrays, `wallpaper` only when present;
+/// indent 2 with ASCII escapes (the original's default).
+pub fn theme_file_text(t: &Theme) -> String {
+    let mut m = serde_json::Map::new();
+    m.insert("name".into(), Value::String(t.label.clone()));
+    m.insert("dark".into(), Value::Bool(t.dark));
+    m.insert("on_text".into(), Value::String(t.on_text.clone()));
+    for (k, v) in RGB_KEYS.iter().zip([t.bg, t.panel, t.panel2, t.text, t.on, t.accent, t.groove, t.scroll, t.scroll_hi]) {
+        m.insert((*k).into(), Value::Array(v.iter().map(|x| Value::from(*x)).collect()));
+    }
+    if let Some(w) = &t.wallpaper {
+        m.insert("wallpaper".into(), Value::String(w.clone()));
+    }
+    ascii_escaped(&serde_json::to_string_pretty(&Value::Object(m)).unwrap_or_default())
+}
+
+/// Options: Import theme. Reads a theme file (at most 64 KiB, not a symlink), validates it, and writes the normalised
+/// copy into `themes_dir` as `<stem>.json`; a stem that is a built-in id gets `-custom` appended.
+pub fn import_theme_file(path: &Path, themes_dir: &Path) -> Result<Theme, String> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() || meta.len() > 65536 {
+        return Err("Theme is too large or is a symbolic link".into());
+    }
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("JSONDecodeError: {e}"))?;
+    let mut stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("theme").to_string();
+    if builtin::BUILTIN.iter().any(|p| p.id == stem) {
+        stem.push_str("-custom");
+    }
+    let theme = validate_theme(&stem, &v)?;
+    std::fs::create_dir_all(themes_dir).map_err(|e| e.to_string())?;
+    let dest = themes_dir.join(format!("{stem}.json"));
+    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("The destination is a symbolic link".into());
+    }
+    std::fs::write(&dest, theme_file_text(&theme)).map_err(|e| e.to_string())?;
+    Ok(theme)
+}
+
 #[cfg(test)]
 include!("lib.tests.rs");

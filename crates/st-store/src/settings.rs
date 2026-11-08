@@ -125,6 +125,11 @@ impl Settings {
         self.files.save("settings", self.snapshot_value(), Layout::Pretty, MAX_STORE_BYTES)
     }
 
+    /// What the secret store's filesystem can enforce (for the Options text).
+    pub fn secrets_protection(&self) -> crate::secrets::Protection {
+        self.secrets.protection()
+    }
+
     /// Every stored secret value, for redaction.
     pub fn secret_values(&self) -> Vec<String> {
         self.secrets.redaction_values()

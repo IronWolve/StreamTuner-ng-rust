@@ -51,7 +51,7 @@ pub fn builtin_columns() -> Vec<ColumnDef> {
         d(Col::Country, "Country", 95.0, false),
         d(Col::Description, "Description", 200.0, false),
         d(Col::Playing, "Now Playing", 200.0, false),
-        d(Col::Url, "URL", 200.0, false),
+        d(Col::Url, "URL", 320.0, false),
     ]
 }
 
@@ -61,11 +61,35 @@ pub enum TableEvent {
     /// Right-click on a row at a window position.
     Context(Row, Point<Pixels>),
     Selected(Option<Row>),
+    /// A header edge drag ended: the widths changed and should be saved.
+    ColumnsChanged,
 }
 
 pub type FavFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// Builds the right-click menu of a row.
 pub type MenuFn = Rc<dyn Fn(PopupMenu, &Row, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+/// Builds the right-click menu of the header (the hidden-columns menu).
+pub type HeaderMenuFn = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// Built-in column keys in table order (the names stored in `visible_columns`).
+pub const BUILTIN_KEYS: [&str; 10] = ["title", "genre", "bitrate", "format", "listeners", "votes", "country", "description", "playing", "url"];
+
+/// The settings name of a column: the plain name for built-ins, `x:<key>` for a provider's extra column.
+pub fn col_key(c: &Col) -> String {
+    match c {
+        Col::Title => "title".into(),
+        Col::Genre => "genre".into(),
+        Col::Bitrate => "bitrate".into(),
+        Col::Format => "format".into(),
+        Col::Listeners => "listeners".into(),
+        Col::Votes => "votes".into(),
+        Col::Country => "country".into(),
+        Col::Description => "description".into(),
+        Col::Playing => "playing".into(),
+        Col::Url => "url".into(),
+        Col::Extra(k) => format!("x:{k}"),
+    }
+}
 
 pub struct StationTable {
     rows: Arc<Vec<Row>>,
@@ -80,8 +104,11 @@ pub struct StationTable {
     focus: FocusHandle,
     is_fav: FavFn,
     visible_cols: Vec<String>,
-    last_click: Option<(usize, std::time::Instant)>,
+    hidden_extra: Vec<String>,
+    /// A header-edge drag: (column key, mouse x at the start, width at the start).
+    resizing: Option<(String, f32, f32)>,
     menu: Option<MenuFn>,
+    header_menu: Option<HeaderMenuFn>,
 }
 
 impl EventEmitter<TableEvent> for StationTable {}
@@ -110,13 +137,56 @@ impl StationTable {
             focus: cx.focus_handle(),
             is_fav,
             visible_cols: Vec::new(),
-            last_click: None,
+            hidden_extra: Vec::new(),
+            resizing: None,
             menu: None,
+            header_menu: None,
         }
     }
 
     pub fn set_context_menu(&mut self, f: MenuFn) {
         self.menu = Some(f);
+    }
+
+    pub fn set_header_menu(&mut self, f: HeaderMenuFn) {
+        self.header_menu = Some(f);
+    }
+
+    /// Extra columns the user hid for this service (`hidden_extra_columns[cid]`, bare keys).
+    pub fn set_hidden_extra(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        self.hidden_extra = keys;
+        cx.notify();
+    }
+
+    /// Every column the Columns menu lists: (key, label, shown now). Built-ins always; extras of the current service.
+    pub fn column_choices(&self) -> Vec<(String, String, bool)> {
+        let shown: Vec<String> = self.visible().iter().map(|c| col_key(&c.col)).collect();
+        self.columns.iter().map(|c| (col_key(&c.col), c.label.clone(), shown.contains(&col_key(&c.col)))).collect()
+    }
+
+    /// Current widths by key, for `ui_columns`.
+    pub fn widths(&self) -> Vec<(String, f32)> {
+        self.columns.iter().map(|c| (col_key(&c.col), c.width)).collect()
+    }
+
+    pub fn set_widths(&mut self, w: &[(String, f32)], cx: &mut Context<Self>) {
+        for c in &mut self.columns {
+            if let Some((_, px)) = w.iter().find(|(k, _)| *k == col_key(&c.col)) {
+                c.width = px.clamp(30.0, 1200.0);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Reset columns: default widths, automatic visibility.
+    pub fn reset_columns(&mut self, cx: &mut Context<Self>) {
+        let defaults = builtin_columns();
+        for c in &mut self.columns {
+            c.width = defaults.iter().find(|d| d.col == c.col).map_or(100.0, |d| d.width);
+        }
+        self.visible_cols.clear();
+        self.hidden_extra.clear();
+        cx.notify();
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -285,7 +355,7 @@ impl StationTable {
             .iter()
             .filter(|c| match &c.col {
                 Col::Title => true,
-                Col::Extra(_) => populated(&c.col),
+                Col::Extra(k) => populated(&c.col) && !self.hidden_extra.contains(k),
                 col => {
                     let idx = [Col::Title, Col::Genre, Col::Bitrate, Col::Format, Col::Listeners, Col::Votes, Col::Country, Col::Description, Col::Playing, Col::Url].iter().position(|x| x == col).unwrap_or(0);
                     if self.visible_cols.is_empty() { *col != Col::Url && populated(col) } else { self.visible_cols.iter().any(|n| n == names[idx]) }
@@ -335,36 +405,73 @@ impl Render for StationTable {
         let cols = self.visible();
         let total_w: f32 = cols.iter().map(|c| c.width).sum();
         let sort = self.sort.clone();
-        let header = div().flex().flex_row().h(px(HEADER_HEIGHT)).w(px(total_w)).bg(t.panel2).children(cols.iter().enumerate().map(|(i, c)| {
-            let col = c.col.clone();
-            let active = sort.as_ref().filter(|(s, _)| *s == col).map(|(_, d)| *d);
-            let label = match active {
-                Some(true) => format!("{} \u{25be}", c.label),
-                Some(false) => format!("{} \u{25b4}", c.label),
-                None => c.label.clone(),
-            };
-            div()
-                .id(("hdr", i))
-                .w(px(c.width))
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px_2()
-                .border_r_1()
-                .border_color(t.bg)
-                .text_color(t.text)
-                .when(active.is_some(), |d| d.font_weight(FontWeight::BOLD))
-                .overflow_hidden()
-                .child(label)
-                .on_click(cx.listener(move |this, _ev, _w, cx| {
-                    let next = match &this.sort {
-                        Some((s, desc)) if *s == col => Some((col.clone(), !*desc)),
-                        _ => Some((col.clone(), false)),
-                    };
-                    this.set_sort(next, cx);
-                }))
-        }));
+        let last = cols.len().saturating_sub(1);
+        let header_menu = self.header_menu.clone();
+        let header = div()
+            .id("table-header")
+            .flex()
+            .flex_row()
+            .h(px(HEADER_HEIGHT))
+            .w_full()
+            .min_w(px(total_w))
+            .bg(t.panel2)
+            .children(cols.iter().enumerate().map(|(i, c)| {
+                let col = c.col.clone();
+                let key = col_key(&c.col);
+                let width = c.width;
+                let active = sort.as_ref().filter(|(s, _)| *s == col).map(|(_, d)| *d);
+                let label = match active {
+                    Some(true) => format!("{} \u{25be}", c.label),
+                    Some(false) => format!("{} \u{25b4}", c.label),
+                    None => c.label.clone(),
+                };
+                let cell = div()
+                    .id(("hdr", i))
+                    .relative()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px_2()
+                    .border_r_1()
+                    .border_color(t.bg)
+                    .text_color(t.text)
+                    .when(active.is_some(), |d| d.font_weight(FontWeight::BOLD))
+                    .overflow_hidden()
+                    .when(i == last, |d| d.flex_1().min_w(px(width)))
+                    .when(i != last, |d| d.flex_none().w(px(width)))
+                    .child(label)
+                    .child(
+                        div()
+                            .id(("grip", i))
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .h_full()
+                            .w(px(5.0))
+                            .cursor_col_resize()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                                    let x: f32 = ev.position.x.into();
+                                    this.resizing = Some((key.clone(), x, width));
+                                    cx.stop_propagation();
+                                }),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _ev, _w, cx| {
+                        let next = match &this.sort {
+                            Some((s, desc)) if *s == col => Some((col.clone(), !*desc)),
+                            _ => Some((col.clone(), false)),
+                        };
+                        this.set_sort(next, cx);
+                    }));
+                cell.into_any_element()
+            }));
+        let header = match header_menu {
+            Some(f) => header.context_menu(move |menu, window, cx| f(menu, window, cx)).into_any_element(),
+            None => header.into_any_element(),
+        };
         let count = self.order.len();
         let cols2 = cols.clone();
         let list = uniform_list(
@@ -384,13 +491,15 @@ impl Render for StationTable {
                             .flex()
                             .flex_row()
                             .h(px(ROW_HEIGHT))
-                            .w(px(total_w))
+                            .w_full()
+                            .min_w(px(total_w))
                             .border_b_1()
                             .border_color(t.grid)
                             .when(selected, |d| d.bg(t.on).text_color(t.on_text))
                             .when(!selected, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
-                            .children(cols2.iter().map(|c| {
-                                div().w(px(c.width)).h_full().flex().items_center().px_2().border_r_1().border_color(t.grid).overflow_hidden().whitespace_nowrap().child(this.cell(r, &c.col))
+                            .children(cols2.iter().enumerate().map(|(ci, c)| {
+                                let cell = div().h_full().flex().items_center().px_2().border_r_1().border_color(t.grid).overflow_hidden().whitespace_nowrap().child(this.cell(r, &c.col));
+                                if ci + 1 == cols2.len() { cell.flex_1().min_w(px(c.width)) } else { cell.flex_none().w(px(c.width)) }
                             }))
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 window.focus(&this.focus, cx);
@@ -420,7 +529,7 @@ impl Render for StationTable {
             }),
         )
         .track_scroll(&self.scroll)
-        .w(px(total_w))
+        .w_full()
         .flex_1();
         div()
             .id("station-table")
@@ -447,6 +556,24 @@ impl Render for StationTable {
             .border_1()
             .border_color(t.panel2)
             .overflow_x_hidden()
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+                if let Some((key, x0, w0)) = this.resizing.clone() {
+                    let x: f32 = ev.position.x.into();
+                    let w = (w0 + x - x0).clamp(30.0, 1200.0);
+                    if let Some(c) = this.columns.iter_mut().find(|c| col_key(&c.col) == key) {
+                        c.width = w;
+                    }
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _w, cx| {
+                    if this.resizing.take().is_some() {
+                        cx.emit(TableEvent::ColumnsChanged);
+                    }
+                }),
+            )
             .child(header)
             .child(list)
     }

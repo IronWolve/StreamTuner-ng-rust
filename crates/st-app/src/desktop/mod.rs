@@ -8,7 +8,8 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
-use gpui_kit::component::{Sizable as _, StyledExt as _};
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_core::identity;
@@ -22,7 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 mod dialogs;
+mod files;
 mod menus;
+mod options;
+mod prefs;
 
 actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch]);
 
@@ -56,11 +60,15 @@ pub struct RootView {
     pub(crate) categories_w: f32,
     pub(crate) search_scope: Scope,
     pub(crate) filter_seq: u64,
+    pub(crate) font_px: f32,
+    pub(crate) level_hist: Vec<f32>,
+    data_rev_seen: u64,
+    extra_cid: Option<String>,
     dragging: Option<u8>,
     pub quit: bool,
 }
 
-fn dot(status: Option<Status>) -> Hsla {
+pub(crate) fn dot(status: Option<Status>) -> Hsla {
     let c = status.map_or([120, 120, 120], |s| {
         let (r, g, b) = s.dot_color();
         [r, g, b]
@@ -87,6 +95,7 @@ impl RootView {
                 let (m2, r2) = (m.clone(), r.clone());
                 let (m3, r3) = (m.clone(), r.clone());
                 let (m4, r4) = (m.clone(), r.clone());
+                let r6 = r.clone();
                 let (m5, r5) = (m.clone(), r.clone());
                 let mut menu = menu
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Play").on_click(move |_e, _w, cx| {
@@ -109,9 +118,13 @@ impl RootView {
                             t.app.controller.set_status("URL copied", false, Some(3));
                             cx.notify();
                         })
+                    }))
+                    .item(gpui_kit::component::menu::PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
+                        let row = r6.clone();
+                        m4.update(cx, |t, cx| t.station_info_dialog(row, window, cx));
                     }));
-                if !r.homepage.is_empty() {
-                    menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Open website").on_click(move |_e, _w, cx| cx.open_url(&r4.homepage)));
+                if st_core::security::valid_url(&r.homepage, false, true, false) {
+                    menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Open Website").on_click(move |_e, _w, cx| cx.open_url(&r4.homepage)));
                 }
                 if in_local {
                     menu = menu.separator().item(gpui_kit::component::menu::PopupMenuItem::new("Remove").on_click(move |_e, _w, cx| {
@@ -167,7 +180,16 @@ impl RootView {
             Some(v) if v.len() == 3 && v.iter().all(|x| x.is_some_and(|n| n >= 0)) => (v[0].unwrap() as f32, v[1].unwrap() as f32),
             _ => (160.0, 170.0),
         };
-        RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, dragging: None, quit: false }
+        let me = cx.entity();
+        table.update(cx, |t, _| {
+            let m = me.clone();
+            t.set_header_menu(std::rc::Rc::new(move |menu, _w, cx| menus::columns_items(menu, &m, cx)));
+        });
+        let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, quit: false };
+        view.data_rev_seen = view.app.controller.data_rev;
+        view.apply_columns_from_settings(cx);
+        view
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -176,6 +198,30 @@ impl RootView {
         if self.ticks % 25 == 0 {
             self.app.controller.tick_1s();
             changed = true;
+        }
+        if self.app.controller.data_rev != self.data_rev_seen {
+            // a backup import changed settings: re-read what the window shows
+            self.data_rev_seen = self.app.controller.data_rev;
+            self.reapply_appearance(cx);
+            let v = self.app.controller.deps().settings.get_int("volume", 70).clamp(0, 100);
+            self.app.controller.set_volume(v as i32);
+            self.apply_columns_from_settings(cx);
+            changed = true;
+        }
+        if self.app.controller.view.current_service != self.extra_cid {
+            self.extra_cid = self.app.controller.view.current_service.clone();
+            self.apply_hidden_extra(cx);
+        }
+        if self.app.controller.view.visualization == "spectrogram" && self.app.controller.view.playing.is_some() {
+            let lv = self.app.controller.view.levels.unwrap_or([-100.0; 4]);
+            let frac = ((lv[0].max(lv[1]) + 60.0) / 60.0).clamp(0.0, 1.0);
+            self.level_hist.push(frac);
+            if self.level_hist.len() > 150 {
+                self.level_hist.remove(0);
+            }
+            changed = true;
+        } else if !self.level_hist.is_empty() {
+            self.level_hist.clear();
         }
         let rev = self.app.controller.view.rows_rev;
         if rev != self.last_rev {
@@ -199,6 +245,7 @@ impl RootView {
                 self.app.controller.play(r);
                 cx.notify();
             }
+            TableEvent::ColumnsChanged => self.save_column_widths(cx),
             TableEvent::Context(_, _) | TableEvent::Selected(_) => cx.notify(),
         }
     }
@@ -287,15 +334,6 @@ impl RootView {
         cx.notify();
     }
 
-    fn set_theme(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(t) = self.themes.iter().find(|t| t.id == id).cloned() {
-            apply_theme(&t, false, None, 14.0, cx);
-            self.theme_id = id.to_string();
-            let _ = self.app.controller.deps().settings.set("theme", serde_json::Value::String(id.to_string()));
-            cx.refresh_windows();
-        }
-    }
-
     /// Two level bars (left/right) with a peak tick, on a dB scale from -60 to 0 (plan 4.16, simplified).
     fn vu_meter(t: &st_ui::Tokens, levels: Option<[f32; 4]>) -> impl IntoElement {
         let [l, r, lp, rp] = levels.unwrap_or([-100.0; 4]);
@@ -306,6 +344,15 @@ impl RootView {
             div().w(px(90.0)).h(px(6.0)).bg(t.groove).relative().child(div().absolute().left_0().top_0().h_full().w(px(w)).bg(col)).child(div().absolute().top_0().h_full().w(px(2.0)).left(px(p.min(88.0))).bg(t.text))
         };
         div().flex().flex_col().gap(px(2.0)).child(bar(l, lp)).child(bar(r, rp))
+    }
+
+    /// 150 px of recent levels, newest at the right (plan 4.16, simplified).
+    fn level_history(t: &st_ui::Tokens, hist: &[f32]) -> impl IntoElement {
+        let bars = (0..150usize).map(|i| {
+            let v = if hist.len() >= 150 - i { hist[hist.len() - (150 - i)] } else { 0.0 };
+            div().w(px(1.0)).h(px((v * 24.0).max(1.0))).bg(if v > 0.95 { color([205, 50, 45]) } else if v > 0.8 { color([210, 150, 60]) } else { color([80, 230, 150]) })
+        });
+        div().w(px(150.0)).h(px(24.0)).flex().flex_row().items_end().bg(t.groove).children(bars)
     }
 
     fn pane_header(t: &st_ui::Tokens, text: &str) -> impl IntoElement {
@@ -405,7 +452,7 @@ impl Render for RootView {
                 this.app.controller.reload();
                 cx.notify();
             })))
-            .child(Button::new("addstation").label("Add station\u{2026}").on_click(cx.listener(|this, _e, w, cx| this.add_station_dialog(w, cx))))
+            .child(Button::new("addstation").label("Add station\u{2026}").disabled(self.app.controller.batch_pending).on_click(cx.listener(|this, _e, w, cx| this.add_station_dialog(w, cx))))
             .child(Button::new("fav").label("\u{2605} Favorite").when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
                     this.app.controller.toggle_favorite(&r);
@@ -444,6 +491,7 @@ impl Render for RootView {
             .child(div().flex_1().overflow_hidden().whitespace_nowrap().child(v.player_text.clone()))
             .child(div().text_color(t.dim).whitespace_nowrap().child(v.stream_info.clone()))
             .when(v.visualization == "vu" && playing, |d| d.child(Self::vu_meter(&t, v.levels)))
+            .when(v.visualization == "spectrogram" && playing, |d| d.child(Self::level_history(&t, &self.level_hist)))
             .child(div().w(px(120.0)).child(Slider::new(&self.volume)));
         let station_pane = div()
             .flex_1()
@@ -507,7 +555,7 @@ impl Render for RootView {
             .flex_col()
             .bg(t.bg)
             .text_color(t.text)
-            .text_size(px(14.0))
+            .text_size(px(self.font_px))
             .key_context("Root")
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
                 if let Some(which) = this.dragging {

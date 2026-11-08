@@ -177,6 +177,9 @@ pub struct Controller {
     pub data_busy: bool,
     /// Bumped when a backup import changed settings or lists, so the window re-reads what it shows.
     pub data_rev: u64,
+    /// A batch Add station is running (the Add action is disabled meanwhile).
+    pub batch_pending: bool,
+    notice_hold: Option<(String, Instant)>,
     pub view: View,
 }
 
@@ -291,6 +294,8 @@ impl Controller {
             data_msg: String::new(),
             data_busy: false,
             data_rev: 0,
+            batch_pending: false,
+            notice_hold: None,
             view,
         };
         c.refresh_services();
@@ -1101,6 +1106,18 @@ impl Controller {
             changed = true;
             self.handle(ev);
         }
+        if let Some((text, until)) = self.notice_hold.clone() {
+            if Instant::now() >= until {
+                self.notice_hold = None;
+                if self.view.notice == text {
+                    self.view.notice.clear();
+                    changed = true;
+                }
+            } else if self.view.notice != text {
+                self.view.notice = text;
+                changed = true;
+            }
+        }
         // the meter reads the adapter's cached snapshot, only while a visualisation is on and a stream plays
         let want = self.view.playing.is_some() && self.view.visualization != "off";
         if want != self.meter_on {
@@ -1303,13 +1320,13 @@ impl Controller {
             return;
         }
         if final_rows.is_empty() {
-            self.view.notice = if message.is_empty() { self.empty_message() } else { message.clone() };
+            self.view.notice = if message.is_empty() || message == "no results" { self.empty_message() } else { message.clone() };
         }
         let status_text = match &search {
             Some(q) => format!("{} results \u{2014} {title}: \u{201c}{q}\u{201d}", n(final_rows.len())),
             None => {
                 let mut t = format!("Loaded {} stations from {title}", n(final_rows.len()));
-                if !message.is_empty() {
+                if !message.is_empty() && message != "no results" {
                     t.push_str(&format!(" ({message})"));
                 }
                 t
@@ -1515,10 +1532,16 @@ impl Controller {
 
     fn apply_now_playing(&mut self, title: &str) {
         let t = self.redact(title);
-        let site = self.view.playing.as_ref().map(|p| self.title_of(&p.source)).unwrap_or_default();
-        if self.song_history.first().map(|(s, _)| s.as_str()) != Some(t.as_str()) {
+        let site = self.view.playing.as_ref().map(|p| (p.row.title.clone(), self.title_of(&p.source))).map(|(station, service)| match (station.is_empty(), service.is_empty()) {
+            (false, false) => format!("{station} ({service})"),
+            (false, true) => station,
+            _ => service,
+        });
+        let site = site.unwrap_or_default();
+        // a new entry is dropped only when both the song and the site equal the newest entry
+        if self.song_history.first() != Some(&(t.clone(), site.clone())) {
             self.song_history.insert(0, (t.clone(), site));
-            self.song_history.truncate(200);
+            self.song_history.truncate(500);
         }
         if let Some(p) = &mut self.view.playing {
             p.row.playing = t.clone();
@@ -1565,18 +1588,34 @@ impl Controller {
         }
     }
 
+    /// Show `text` in the notice for 5 s whatever the list loads write meanwhile (plan 13.1 #33).
+    pub(crate) fn hold_notice(&mut self, text: &str) {
+        self.view.notice = text.to_string();
+        self.notice_hold = Some((text.to_string(), Instant::now() + Duration::from_secs(5)));
+        self.set_status(text, false, Some(5));
+    }
+
+    /// After a Local add: the Local service is selected (its list is re-filled when it already is) and the result stays.
+    pub(crate) fn show_local_after_add(&mut self, text: &str) {
+        self.cache_gen += 1;
+        self.mem.clear();
+        if self.view.current_service.as_deref() == Some(LOCAL) {
+            self.select_category("My Stations");
+        } else {
+            self.select_service(LOCAL);
+        }
+        self.hold_notice(text);
+    }
+
     pub fn add_local(&mut self, title: &str, url: &str) -> Result<(), String> {
         let url = url.trim();
-        let mut row = Row::make(title, url);
+        let mut row = Row::make(title.trim(), url);
         row.listformat = "pls".into();
         if row.title.is_empty() {
             row.title = redact_url(url);
         }
-        let saved = self.d.local.add(&row).map_err(|e| e.to_string())?;
-        self.set_status(&format!("Saved {} to Local", saved.title), false, Some(5));
-        if self.view.current_service.as_deref() == Some(LOCAL) {
-            self.select_category("My Stations");
-        }
+        let saved = self.d.local.add(&row).map_err(|e| self.redact(&e.to_string()))?;
+        self.show_local_after_add(&format!("Saved {} to Local", saved.title));
         Ok(())
     }
 

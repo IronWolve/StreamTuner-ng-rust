@@ -49,7 +49,6 @@ impl Tokens {
         let a = if wallpaper { 0.80 } else { 1.0 };
         let on_text = st_theme::colors::parse_color(&t.on_text).unwrap_or([255, 255, 255, 255]);
         let lit = t.lit();
-        let dim_target = if t.dark { [255, 255, 255] } else { [0, 0, 0] };
         Tokens {
             id: t.id.clone(),
             dark: t.dark,
@@ -126,6 +125,12 @@ pub fn apply(t: &Theme, wallpaper: bool, font_family: Option<&str>, font_px: f32
         c.button_primary_active = tk.lit.into();
         c.button_primary_foreground = tk.lit_text.into();
         c.ring = tk.lit.into();
+        c.tab = tk.panel.into();
+        c.tab_active = tk.panel.into();
+        c.tab_bar = tk.panel.into();
+        c.tab_bar_segmented = tk.panel2.into();
+        c.tab_foreground = tk.dim.into();
+        c.tab_active_foreground = tk.text.into();
         if let Some(f) = font_family {
             k.font_family = f.to_string().into();
         }

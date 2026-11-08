@@ -21,6 +21,35 @@ fn check(label: &str, on: bool, me: &Me, f: impl Fn(&mut RootView, &mut Window, 
     item(label, me, f).checked(on)
 }
 
+/// One checkable item per table column (Station locked on), then Reset columns; built each time the menu opens.
+pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu {
+    let choices = me.read(cx).table.read(cx).column_choices();
+    for (key, label, shown) in choices {
+        if key == "title" {
+            menu = menu.item(PopupMenuItem::new(label).checked(true).disabled(true));
+        } else {
+            let k = key.clone();
+            menu = menu.item(check(&label, shown, me, move |t, _w, cx| t.toggle_column(&k, cx)));
+        }
+    }
+    menu.separator().item(item("Reset columns", me, |t, _w, cx| t.reset_columns(cx)))
+}
+
+/// A palette entry: three 20x18 swatches (background, panel, text) and the name.
+fn palette_item(name: &str, th: &st_theme::Theme, checked: bool, me: &Me, id: String) -> PopupMenuItem {
+    let (bg, panel, text) = (st_ui::color(th.bg), st_ui::color(th.panel), st_ui::color(th.text));
+    let name = name.to_string();
+    let me = me.clone();
+    PopupMenuItem::element(move |_w, _cx| {
+        div().flex().flex_row().items_center().gap_2().child(div().flex().flex_row().child(div().w(px(20.0)).h(px(18.0)).bg(bg)).child(div().w(px(20.0)).h(px(18.0)).bg(panel)).child(div().w(px(20.0)).h(px(18.0)).bg(text))).child(name.clone())
+    })
+    .checked(checked)
+    .on_click(move |_e, _w, cx| {
+        let id = id.clone();
+        me.update(cx, |t, cx| t.set_theme(&id, cx));
+    })
+}
+
 impl RootView {
     pub(crate) fn menubar(&self, t: &Tokens, cx: &mut Context<Self>) -> AnyElement {
         let me = cx.entity();
@@ -39,26 +68,45 @@ impl RootView {
                 let r = m.read(cx);
                 (r.themes.iter().filter(|t| t.group.is_none()).map(|t| (t.id.clone(), t.label.clone())).collect::<Vec<_>>(), r.theme_id.clone())
             };
-            let palettes: Vec<(String, String, String)> = m.read(cx).themes.iter().filter_map(|t| t.group.as_ref().map(|g| (g.clone(), t.id.clone(), t.name.clone().unwrap_or_default()))).collect();
-            let mut menu = menu
-                .item(item("Reload current channel   F5", &m2, |t, _w, cx| {
-                    t.app.controller.reload();
-                    cx.notify();
-                }))
-                .item(item("Song history\u{2026}", &m2, |t, w, cx| t.song_history_dialog(w, cx)))
-                .separator();
+            let all_themes = m.read(cx).themes.clone();
+            let settings = m.read(cx).app.controller.deps().settings.clone();
+            let art = settings.get_bool("show_album_art", true);
+            let viz = settings.get_str("visualization", "vu");
+            let wp_on = settings.get_bool("wallpaper_enabled", true);
+            let wp_img = settings.get_str("wallpaper_image", "").trim().to_string();
+            let mut menu = menu.item(item("Reload current channel   F5", &m2, |t, _w, cx| {
+                t.app.controller.reload();
+                cx.notify();
+            }));
+            let mcol = m2.clone();
+            menu = menu.submenu("Columns", window, cx, move |sub, _w, cx| columns_items(sub, &mcol, cx));
+            menu = menu.item(check("Show album art", art, &m2, |t, _w, cx| {
+                let on = !t.app.controller.deps().settings.get_bool("show_album_art", true);
+                t.put("show_album_art", serde_json::Value::Bool(on));
+                cx.notify();
+            }));
+            let mv = m2.clone();
+            menu = menu.submenu("Visualization", window, cx, move |mut sub, _w, _cx| {
+                for (label, mode) in [("Off", "off"), ("VU Meter", "vu"), ("Level history", "spectrogram")] {
+                    sub = sub.item(check(label, viz == mode, &mv, move |t, _w, cx| {
+                        t.app.controller.set_visualization(mode);
+                        cx.notify();
+                    }));
+                }
+                sub
+            });
+            menu = menu.item(item("Song history\u{2026}", &m2, |t, w, cx| t.song_history_dialog(w, cx))).separator();
             let mc = m2.clone();
-            let pal = palettes.clone();
+            let themes_for_colors = all_themes.clone();
             let cur = current.clone();
             menu = menu.submenu("Colors", window, cx, move |mut sub, window, cx| {
                 for group in ["Bold", "Soft", "Classic"] {
-                    let items: Vec<(String, String)> = pal.iter().filter(|(g, _, _)| g == group).map(|(_, id, n)| (id.clone(), n.clone())).collect();
+                    let items: Vec<st_theme::Theme> = themes_for_colors.iter().filter(|t| t.group.as_deref() == Some(group)).cloned().collect();
                     let mc = mc.clone();
                     let cur = cur.clone();
                     sub = sub.submenu(group, window, cx, move |mut s2, _w, _cx| {
-                        for (id, name) in &items {
-                            let idc = id.clone();
-                            s2 = s2.item(check(name, cur == *id, &mc, move |t, _w, cx| t.set_theme(&idc, cx)));
+                        for th in &items {
+                            s2 = s2.item(palette_item(th.name.as_deref().unwrap_or(&th.label), th, cur == th.id, &mc, th.id.clone()));
                         }
                         s2
                     });
@@ -72,6 +120,15 @@ impl RootView {
                     sub = sub.item(check(label, current == *id, &mt, move |t, _w, cx| t.set_theme(&idc, cx)));
                 }
                 sub
+            });
+            let mw = m2.clone();
+            menu = menu.submenu("Wallpaper", window, cx, move |mut sub, _w, _cx| {
+                sub = sub.item(check("Off", !wp_on, &mw, |t, _w, cx| t.set_wallpaper(None, cx))).separator();
+                for (spec, label) in super::prefs::WALLPAPERS {
+                    sub = sub.item(check(label, wp_on && wp_img == spec, &mw, move |t, _w, cx| t.set_wallpaper(Some(spec), cx)));
+                }
+                let custom = wp_on && !wp_img.is_empty() && !super::prefs::WALLPAPERS.iter().any(|(s, _)| *s == wp_img);
+                sub.separator().item(check("Load image\u{2026}", custom, &mw, |t, _w, cx| t.load_wallpaper_image(cx)))
             });
             menu
         });
