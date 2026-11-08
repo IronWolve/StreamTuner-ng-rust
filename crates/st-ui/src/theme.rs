@@ -117,6 +117,14 @@ pub fn apply(t: &Theme, wallpaper: bool, font_family: Option<&str>, font_px: f32
         c.status_bar = tk.panel.into();
         c.sidebar = tk.panel.into();
         c.sidebar_foreground = tk.text.into();
+        c.button = tk.panel2.into();
+        c.button_hover = tk.on.into();
+        c.button_active = tk.on.into();
+        c.button_foreground = tk.text.into();
+        c.button_primary = tk.lit.into();
+        c.button_primary_hover = tk.lit.into();
+        c.button_primary_active = tk.lit.into();
+        c.button_primary_foreground = tk.lit_text.into();
         c.ring = tk.lit.into();
         if let Some(f) = font_family {
             k.font_family = f.to_string().into();

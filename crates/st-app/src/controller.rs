@@ -135,6 +135,7 @@ pub struct Controller {
     play_started: Option<Instant>,
     pending_play: bool,
     last_np: String,
+    pub song_history: Vec<(String, String)>,
     status_expires: Option<Instant>,
     pub view: View,
 }
@@ -234,6 +235,7 @@ impl Controller {
             play_started: None,
             pending_play: false,
             last_np: String::new(),
+            song_history: Vec::new(),
             status_expires: None,
             view,
         };
@@ -1039,6 +1041,11 @@ impl Controller {
 
     fn apply_now_playing(&mut self, title: &str) {
         let t = self.redact(title);
+        let site = self.view.playing.as_ref().map(|p| self.title_of(&p.source)).unwrap_or_default();
+        if self.song_history.first().map(|(s, _)| s.as_str()) != Some(t.as_str()) {
+            self.song_history.insert(0, (t.clone(), site));
+            self.song_history.truncate(200);
+        }
         if let Some(p) = &mut self.view.playing {
             p.row.playing = t.clone();
         }

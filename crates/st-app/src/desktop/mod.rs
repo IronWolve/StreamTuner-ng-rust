@@ -19,6 +19,11 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod dialogs;
+mod menus;
+
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay]);
+
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
 const PLAYER_H: f32 = 39.0;
@@ -30,17 +35,17 @@ const MARGIN: f32 = 6.0;
 const HANDLE: f32 = 4.0;
 
 pub struct RootView {
-    app: App,
-    table: Entity<StationTable>,
-    search: Entity<InputState>,
-    volume: Entity<SliderState>,
-    themes: Vec<Theme>,
-    theme_id: String,
-    last_rev: u64,
-    ticks: u32,
-    services_w: f32,
-    categories_w: f32,
-    search_scope: SearchScope,
+    pub(crate) app: App,
+    pub(crate) table: Entity<StationTable>,
+    pub(crate) search: Entity<InputState>,
+    pub(crate) volume: Entity<SliderState>,
+    pub(crate) themes: Vec<Theme>,
+    pub(crate) theme_id: String,
+    pub(crate) last_rev: u64,
+    pub(crate) ticks: u32,
+    pub(crate) services_w: f32,
+    pub(crate) categories_w: f32,
+    pub(crate) search_scope: SearchScope,
     pub quit: bool,
 }
 
@@ -224,7 +229,7 @@ impl Render for RootView {
         };
         let playing = v.playing.is_some();
         let fav_state = self.table.read(cx).selected_row().map(|r| self.app.controller.is_favorite(&r.url)).unwrap_or(false);
-        let menubar = div().h(px(MENU_H)).w_full().flex().items_center().px_2().gap_4().bg(t.panel2).text_color(t.text).children(["File", "View", "Services", "Playback", "Tools", "Help"].map(|m| div().child(m)));
+        let menubar = self.menubar(&t, cx);
         let toolbar = div()
             .h(px(TOOLBAR_H))
             .w_full()
@@ -323,6 +328,29 @@ impl Render for RootView {
             .bg(t.bg)
             .text_color(t.text)
             .text_size(px(14.0))
+            .key_context("Root")
+            .on_action(cx.listener(|this, _: &OpenLocation, w, cx| this.open_location_dialog(w, cx)))
+            .on_action(cx.listener(|this, _: &AddStation, w, cx| this.add_station_dialog(w, cx)))
+            .on_action(cx.listener(|_this, _: &Quit, _w, cx| cx.quit()))
+            .on_action(cx.listener(|this, _: &ReloadCurrent, _w, cx| {
+                this.app.controller.reload();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &OpenOptions, w, cx| this.options_dialog(w, cx)))
+            .on_action(cx.listener(|this, _: &FocusSearch, w, cx| {
+                this.search.update(cx, |s, cx| s.focus(w, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFavorite, _w, cx| {
+                if let Some(r) = this.table.read(cx).selected_row() {
+                    this.app.controller.toggle_favorite(&r);
+                    cx.notify();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &StopPlayback, _w, cx| {
+                this.app.controller.stop();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
             .child(menubar)
             .child(div().flex_1().w_full().px(px(MARGIN)).pt(px(MARGIN)).flex().flex_col().gap(px(MARGIN)).child(toolbar).child(playerbar).child(panes))
             .child(status)
@@ -343,6 +371,18 @@ pub fn run(data: DataDir) -> ExitCode {
     let holder: Arc<Mutex<Option<(App, Vec<Theme>, String)>>> = Arc::new(Mutex::new(Some((app, builtin, theme_id))));
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-l", OpenLocation, None),
+            KeyBinding::new("ctrl-n", AddStation, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("f5", ReloadCurrent, None),
+            KeyBinding::new("ctrl-r", ReloadCurrent, None),
+            KeyBinding::new("ctrl-,", OpenOptions, None),
+            KeyBinding::new("ctrl-f", FocusSearch, None),
+            KeyBinding::new("ctrl-d", ToggleFavorite, None),
+            KeyBinding::new("ctrl-.", StopPlayback, None),
+            KeyBinding::new("ctrl-space", TogglePlay, None),
+        ]);
         let Some((app, themes, theme_id)) = holder.lock().unwrap().take() else { return };
         let t = st_theme::find(&themes, &theme_id);
         apply_theme(&t, false, None, 14.0, cx);
