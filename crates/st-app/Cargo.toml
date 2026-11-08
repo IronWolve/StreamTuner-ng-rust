@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[lib]
+name = "st_app"
+
 [dependencies]
 st-core = { path = "../st-core" }
 st-store = { path = "../st-store" }
@@ -13,3 +16,5 @@ st-host = { path = "../st-host" }
 st-providers = { path = "../st-providers" }
 st-player = { path = "../st-player" }
 st-theme = { path = "../st-theme" }
+serde_json = { version = "1", features = ["preserve_order"] }
+indexmap = "2"

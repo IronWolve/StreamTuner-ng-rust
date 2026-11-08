@@ -721,6 +721,8 @@ checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
 name = "st-app"
 version = "2.0.1"
 dependencies = [
+ "indexmap",
+ "serde_json",
  "st-core",
  "st-host",
  "st-net",

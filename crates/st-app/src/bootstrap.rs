@@ -1,0 +1,40 @@
+//! Start-up wiring (plan 6.9): data folder, stores, secrets, settings, provider host, player.
+
+use crate::controller::{Controller, Deps};
+use st_net::HttpService;
+use st_player::{EngineConfig, EnginePlayer, Player};
+use st_store::cache::DiskCache;
+use st_store::files::Files;
+use st_store::lists::{Bookmarks, LocalStations};
+use st_store::paths::DataDir;
+use st_store::secrets::{check_protection, Secrets};
+use st_store::settings::Settings;
+use std::path::Path;
+use std::sync::Arc;
+
+/// Everything created at start; the data folder keeps its instance lock for as long as this lives.
+pub struct App {
+    pub controller: Controller,
+    pub data: Option<DataDir>,
+    pub load_errors: Vec<String>,
+    pub themes_dir: std::path::PathBuf,
+}
+
+/// Build the application on an opened data folder.
+pub fn open(root: &Path, data: Option<DataDir>, player: Option<Arc<dyn Player>>) -> App {
+    let files = Files::new(root);
+    let mut errs: Vec<String> = Vec::new();
+    let protection = check_protection(root);
+    let secrets = Secrets::load(&files, protection, &mut errs);
+    let settings = Settings::load(&files, &secrets, &mut errs);
+    let bookmarks = Bookmarks::load(&files, &mut errs);
+    let local = LocalStations::load(&files, &mut errs);
+    files.enable_async();
+    let http = Arc::new(HttpService::new());
+    let host = Arc::new(Controller::make_host(&settings, &secrets, http));
+    let _ = Controller::register_builtin(&host, &bookmarks, &local);
+    let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig::default())));
+    let disk = DiskCache::new(root);
+    let controller = Controller::new(Deps { host, player, settings, bookmarks, local, disk, files });
+    App { controller, data, load_errors: errs, themes_dir: root.join("themes") }
+}
