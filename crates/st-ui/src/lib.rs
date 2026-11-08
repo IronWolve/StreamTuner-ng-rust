@@ -3,5 +3,6 @@
 
 pub mod table;
 pub mod theme;
+pub mod wallpaper;
 
 pub use theme::{apply as apply_theme, color, tokens, Tokens};

@@ -9,3 +9,4 @@ rust-version.workspace = true
 st-core = { path = "../st-core" }
 st-theme = { path = "../st-theme" }
 gpui-kit = { version = "=0.9.0", default-features = false, features = ["component", "assets"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }

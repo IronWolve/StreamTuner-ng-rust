@@ -8,6 +8,8 @@
 !README.md
 !LICENSE
 !NOTICE
+!assets/
+!assets/**
 !crates/
 !crates/*/
 !crates/*/Cargo.toml

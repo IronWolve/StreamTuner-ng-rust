@@ -34,21 +34,15 @@ impl RootView {
         let fam = s.get_str("app_font_family", "");
         let fam = if fam.is_empty() || !st_theme::valid_font_family(&fam) { None } else { Some(fam) };
         self.font_px = s.get_int("app_font_size", 14).clamp(8, 28) as f32;
+        self.sync_wallpaper(cx);
         let wp = self.wallpaper_active();
         apply_theme(&t, wp, fam.as_deref(), self.font_px, cx);
         cx.refresh_windows();
     }
 
-    /// Whether a wallpaper is drawn: enabled, and either an explicit choice or the theme's own.
+    /// Whether a wallpaper is wanted: the panels are 80 % opaque while one is shown or loading.
     pub(crate) fn wallpaper_active(&self) -> bool {
-        if !self.wallpaper_enabled() {
-            return false;
-        }
-        let img = self.wallpaper_image();
-        if !img.is_empty() {
-            return true;
-        }
-        st_theme::find(&self.themes, &self.theme_id).wallpaper.is_some()
+        self.wp.wanted.is_some()
     }
 
     pub(crate) fn set_theme(&mut self, id: &str, cx: &mut Context<Self>) {

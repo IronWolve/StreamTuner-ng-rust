@@ -29,6 +29,7 @@ mod options;
 mod prefs;
 mod shutdown;
 mod sidebar;
+mod wallpaper;
 
 actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch]);
 
@@ -70,6 +71,7 @@ pub struct RootView {
     pub(crate) closing: Option<std::time::Instant>,
     pub(crate) retry_pending: bool,
     pub(crate) shut: bool,
+    pub(crate) wp: wallpaper::WallpaperState,
 }
 
 pub(crate) fn dot(status: Option<Status>) -> Hsla {
@@ -190,15 +192,20 @@ impl RootView {
             t.set_header_menu(std::rc::Rc::new(move |menu, _w, cx| menus::columns_items(menu, &m, cx)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(100.0, 420.0), categories_w: cw.clamp(100.0, 420.0), search_scope: Scope::Loaded, filter_seq: 0, font_px, level_hist: Vec::new(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
+        view.sync_wallpaper(cx);
+        view.reapply_appearance(cx);
         view
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
         let mut changed = self.app.controller.pump();
+        if self.poll_wallpaper() {
+            changed = true;
+        }
         if self.ticks % 25 == 0 {
             self.app.controller.tick_1s();
             changed = true;
@@ -613,7 +620,15 @@ impl Render for RootView {
             .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
             .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
             .child(menubar)
-            .child(div().flex_1().w_full().px(px(MARGIN)).pt(px(MARGIN)).flex().flex_col().gap(px(MARGIN)).child(toolbar).child(playerbar).child(panes))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .relative()
+                    .overflow_hidden()
+                    .children(self.wallpaper_layer())
+                    .child(div().size_full().px(px(MARGIN)).pt(px(MARGIN)).flex().flex_col().gap(px(MARGIN)).child(toolbar).child(playerbar).child(panes)),
+            )
             .child(status)
     }
 }

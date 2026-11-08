@@ -121,6 +121,9 @@ impl OptionsView {
         let on = !self.setting_bool(k, d, cx);
         self.root.update(cx, |r, cx| {
             r.put(k, Value::Bool(on));
+            if k == "wallpaper_enabled" {
+                r.reapply_appearance(cx);
+            }
             cx.notify();
         });
         cx.notify();
