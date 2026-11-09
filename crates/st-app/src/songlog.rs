@@ -4,7 +4,10 @@
 //! entry comes first and nothing is dropped: the list is kept until the user clears it.
 
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use st_store::files::atomic_write;
+use st_store::StoreError;
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -45,10 +48,55 @@ fn text(o: &serde_json::Map<String, Value>, k: &str) -> String {
     o.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The saved history; a missing or damaged file gives an empty one (an entry that cannot be read is skipped).
+/// Move a history file that cannot be read as a list to `song_history.json.bad-<n>` (the first number not taken), so the
+/// damaged bytes are kept and no later save or earlier set-aside file is overwritten. The name is claimed first with an
+/// empty file, which the move then replaces.
+fn set_aside(root: &Path) -> std::io::Result<()> {
+    let from = root.join(FILE);
+    for n in 1..=u32::MAX {
+        let to = root.join(format!("{FILE}.bad-{n}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+            Ok(claim) => {
+                drop(claim);
+                return std::fs::rename(&from, &to).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&to);
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free name for the damaged song history"))
+}
+
+/// The data folders whose damaged history file could not be moved aside yet: nothing is saved there until it is.
+fn stuck() -> &'static Mutex<HashSet<PathBuf>> {
+    static STUCK: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    STUCK.get_or_init(Default::default)
+}
+
+fn keep_aside(root: &Path) {
+    if set_aside(root).is_err() {
+        stuck().lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf());
+    }
+}
+
+/// The saved history. A missing file gives an empty list. A file that cannot be read as a list is damaged: it is moved
+/// aside (see `set_aside`) and the history starts empty, so the next save can never replace it. An entry that cannot be
+/// read inside a good list is skipped.
 pub fn load(root: &Path) -> Vec<SongEntry> {
-    let Ok(raw) = std::fs::read_to_string(root.join(FILE)) else { return Vec::new() };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else { return Vec::new() };
+    let raw = match std::fs::read_to_string(root.join(FILE)) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
+        Err(_) => {
+            keep_aside(root);
+            return Vec::new();
+        }
+    };
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
+        keep_aside(root);
+        return Vec::new();
+    };
     items
         .iter()
         .filter_map(|v| {
@@ -69,19 +117,33 @@ fn written() -> &'static Mutex<HashMap<PathBuf, u64>> {
     LAST.get_or_init(Default::default)
 }
 
-/// Save the history as version `rev`: written beside the file and moved into place, so a crash never leaves half a
-/// file. A version older than one already saved is skipped.
+/// Save the history as version `rev` through the store's atomic writer: a uniquely named private file beside the target,
+/// flushed to disk, then moved into place, so a crash never leaves half a file and a linked history file is refused.
+/// A version older than one already saved is skipped.
 pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()> {
     let mut last = written().lock().unwrap_or_else(|e| e.into_inner());
     if last.get(root).is_some_and(|w| *w > rev) {
         return Ok(());
     }
+    // a damaged file that is still in place: try to move it aside again, and never write over it
+    if stuck().lock().unwrap_or_else(|e| e.into_inner()).contains(root) {
+        match set_aside(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        stuck().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+    }
     let items: Vec<Value> = entries.iter().map(|e| json!({ "song": e.song, "station": e.station, "source": e.source, "cid": e.cid, "url": e.url, "lf": e.listformat, "at": e.at })).collect();
     let body = serde_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".into());
     let target = root.join(FILE);
-    let tmp = root.join(format!("{FILE}.tmp"));
-    std::fs::write(&tmp, body)?;
-    std::fs::rename(&tmp, &target)?;
+    atomic_write(&target, body.as_bytes(), &mut || {
+        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
+        }
+        Ok(())
+    })
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
     last.insert(root.to_path_buf(), rev);
     Ok(())
 }
