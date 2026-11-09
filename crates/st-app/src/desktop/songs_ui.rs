@@ -126,8 +126,11 @@ pub(crate) fn entry_matches(e: &SongEntry, words: &[String]) -> bool {
     words.iter().all(|w| hay.contains(w.as_str()))
 }
 
+/// One CSV cell: the shared helper (the one station exports use) first makes a leading `=`, `+`, `-`, `@`, tab or line
+/// break harmless to a spreadsheet, then the text is quoted when it needs it.
 fn csv_cell(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+    let s = st_core::security::csv_cell(s, &[]);
+    if s.contains([',', '"', '\n', '\r']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s }
 }
 
 /// The entries as CSV: a header, then one line each with the local time, artist, title, station, feed and the station's
