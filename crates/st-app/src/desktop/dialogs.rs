@@ -295,6 +295,7 @@ impl RootView {
                 .collect();
             let all = items.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
             let url = row.url.clone();
+            let song = row.playing.trim().to_string();
             Box::new(move |_w, _cx| {
                 let (all, url) = (all.clone(), url.clone());
                 let grid = div().flex().flex_col().gap_1().children(fields.iter().map(|(k, state)| {
@@ -306,13 +307,18 @@ impl RootView {
                         .child(div().w(px(130.0)).flex_none().font_weight(FontWeight::BOLD).child(k.clone()))
                         .child(div().flex_1().min_w(px(0.0)).child(Textarea::new(state).readonly(true).appearance(false).bordered(false).with_size(gpui_kit::component::Size::Size(px(font_px / 0.875)))))
                 }));
+                let mut footer: Vec<AnyElement> = Vec::new();
+                if !song.is_empty() {
+                    let song = song.clone();
+                    footer.push(Button::new("si-search").label("Search the web").tooltip("Search the web for the song that is playing").on_click(move |_, _w, cx| cx.open_url(&super::songs_ui::search_url(&song))).into_any_element());
+                }
                 Parts {
                     body: grid.into_any_element(),
-                    footer: Some(buttons(vec![
+                    footer: Some(buttons(footer.into_iter().chain(vec![
                         Button::new("si-copy-all").label("Copy all").tooltip("Copy every line").on_click(move |_, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(all.clone()))).into_any_element(),
                         Button::new("si-copy").label("Copy URL").on_click(move |_, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(url.clone()))).into_any_element(),
                         close_button("si-close").into_any_element(),
-                    ])),
+                    ]).collect())),
                 }
             })
         });

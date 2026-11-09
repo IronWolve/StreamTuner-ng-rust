@@ -146,6 +146,13 @@ pub(crate) fn plain_text(entries: &[&SongEntry]) -> String {
     entries.iter().map(|e| format!("{}\t{}\t{}\r\n", full_time(e.at), e.song, e.station)).collect()
 }
 
+/// The "Search the web for this song" menu item: opens the default browser on a search for the song. Used by every
+/// menu that has a song to offer (the player bar, a station row, this window's rows).
+pub(crate) fn search_item(song: &str) -> PopupMenuItem {
+    let url = search_url(song);
+    PopupMenuItem::new("Search the web for this song").on_click(move |_e, _w, cx| cx.open_url(&url))
+}
+
 /// A web search for the song, as an `https` address.
 pub(crate) fn search_url(song: &str) -> String {
     let q: String = url::form_urlencoded::byte_serialize(song.trim().as_bytes()).collect();
@@ -477,7 +484,7 @@ fn row_menu(menu: PopupMenu, e: &SongEntry, root: &Entity<RootView>, me: &Entity
         menu = menu.item(PopupMenuItem::new("Copy title").on_click(move |_ev, _w, cx| copy(&r4, &title, "Title", cx)));
     }
     menu = menu.item(PopupMenuItem::new("Copy station").on_click(move |_ev, _w, cx| copy(&r5, &e5.station, "Station", cx)));
-    menu = menu.separator().item(PopupMenuItem::new("Search the web for this song").on_click(move |_ev, _w, cx| cx.open_url(&search_url(&e6.song))));
+    menu = menu.separator().item(search_item(&e6.song));
     menu.separator().item(PopupMenuItem::new("Remove from history").on_click(move |_ev, _w, cx| m7.update(cx, |v, cx| v.remove(&e7, cx))))
 }
 

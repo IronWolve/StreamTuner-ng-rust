@@ -92,6 +92,8 @@ pub struct RootView {
     pub(crate) cat_typed: panes::TypeAhead,
     /// The main window's bounds as of the last frame, for centring dialog windows over it.
     pub(crate) win_bounds: Bounds<Pixels>,
+    /// The right-click menu of the player bar is open: its hover tip stays away so it does not cover the first items.
+    np_menu: bool,
     data_rev_seen: u64,
     extra_cid: Option<String>,
     dragging: Option<u8>,
@@ -186,6 +188,7 @@ impl RootView {
                             cx.notify();
                         })
                     }));
+                    menu = menu.item(songs_ui::search_item(&song));
                 }
                 let mut menu = menu
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
@@ -276,7 +279,7 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: ScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: ScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -694,7 +697,23 @@ impl Render for RootView {
             .child(Button::new("play").label(if playing { "\u{25a0}" } else { "\u{25b6}" }).tooltip("Play / Stop").w(px(40.0)).when(playing, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| this.toggle_play(cx))))
             .child({
                 let me = cx.entity();
-                let np = div().id("now-playing").flex_1().overflow_hidden().whitespace_nowrap().child(v.player_text.clone()).tooltip(|window, cx| Tooltip::new("Right-click for track options (copy, info, website)").build(window, cx));
+                let np = div()
+                    .id("now-playing")
+                    .flex_1()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .child(v.player_text.clone())
+                    .when(!self.np_menu, |d| d.tooltip(|window, cx| Tooltip::new("Right-click for track options (copy, search the web, info, website)").build(window, cx)))
+                    .on_mouse_down(MouseButton::Right, cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
+                        this.np_menu = true;
+                        cx.notify();
+                    }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _w, cx| {
+                        if !*hovered && this.np_menu {
+                            this.np_menu = false;
+                            cx.notify();
+                        }
+                    }));
                 np.context_menu(move |menu, _window, cx| {
                     let Some(p) = me.read(cx).app.controller.view.playing.clone() else { return menu };
                     let (row, text) = (p.row.clone(), p.row.playing.clone());
@@ -702,6 +721,7 @@ impl Render for RootView {
                     if !text.is_empty() {
                         let t = text.clone();
                         menu = menu.item(PopupMenuItem::new("Copy playing track").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(t.clone()))));
+                        menu = menu.item(songs_ui::search_item(&text));
                     }
                     let (u, r2, m2, hp) = (row.url.clone(), row.clone(), me.clone(), row.homepage.clone());
                     menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(u.clone())))).separator().item(PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
