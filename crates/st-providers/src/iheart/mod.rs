@@ -69,6 +69,10 @@ impl IHeart {
                         Some(v) => st_core::row::py_int(v).ok_or_else(|| err("ValueError", "invalid literal for int() with base 10"))?,
                     };
                     let n = n.max(0) as usize;
+                    if n == 0 && !hits.is_empty() {
+                        // stations without a usable total (0, false, null or "") are one page of a directory of unknown size
+                        return Err(err("ValueError", "iHeart station page has an unusable total"));
+                    }
                     total = Some(n);
                     n
                 }
