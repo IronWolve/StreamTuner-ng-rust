@@ -70,6 +70,17 @@ impl RadioBrowser {
         !label.is_empty() && label.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     }
 
+    /// The mirror list before discovery: the fallback, preceded by the hidden `radiobrowser_srv` setting when that is a
+    /// mirror name. The setting is glued into the host name, so anything that is not one lowercase label is ignored.
+    fn initial_order(pref: &str) -> Vec<String> {
+        let mut order = vec!["de1".to_string()];
+        if !pref.is_empty() && Self::valid_mirror_name(&format!("{pref}.api.radio-browser.info")) {
+            order.retain(|x| x != pref);
+            order.insert(0, pref.to_string());
+        }
+        order
+    }
+
     /// GET `<mirror>/json/<endpoint>` with failover; raises the last error only if every mirror fails.
     fn get(&self, ctx: &CallContext, endpoint: &str, params: Vec<(String, String)>, timeout: Option<Duration>) -> ProviderResult<Value> {
         let origin = "radiobrowser::get";
@@ -88,12 +99,7 @@ impl RadioBrowser {
             let mut s = self.state.lock().unwrap();
             if !s.primed {
                 s.primed = true;
-                s.order = vec!["de1".into()];
-                let pref = ctx.options.get("radiobrowser_srv").unwrap_or_default();
-                if !pref.is_empty() {
-                    s.order.retain(|x| *x != pref);
-                    s.order.insert(0, pref.clone());
-                }
+                s.order = Self::initial_order(&ctx.options.get("radiobrowser_srv").unwrap_or_default());
             }
             let d = !s.discovered;
             s.discovered = true; // set before the attempt: a failed discovery is never retried
