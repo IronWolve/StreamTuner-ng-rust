@@ -28,7 +28,7 @@ impl RootView {
             self.win_w = w;
             self.viz_width = VIZ_W;
         }
-        if mode == "off" || !playing || self.window_hidden {
+        if mode == "off" || !playing || self.window_hidden || !window.is_visible() {
             self.viz_last = now;
             let dirty = self.vu != VuState::default() || self.hist.column_count() > 0 || self.hist_img.is_some();
             if dirty {

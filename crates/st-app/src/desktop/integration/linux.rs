@@ -181,7 +181,11 @@ impl Platform {
 }
 
 fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
-    let media = mpris::Service::start(inbox.clone());
+    let mut media = mpris::Service::start(inbox.clone());
+    // like the tray, the media service is looked for again when it could not start or the bus went away
+    let mut media_retry_at = Instant::now() + RETRY_EVERY;
+    // the newest playback state, handed to a media service that comes up late
+    let mut playback = Playback::default();
     let mut tray: Option<Handle<StTray>> = None;
     let mut retry_at = Instant::now();
     loop {
@@ -218,7 +222,19 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                     if let Some(m) = &media {
                         m.set_playback(&pb);
                     }
+                    playback = pb;
                 }
+            }
+        }
+        if media.as_ref().is_some_and(|m| m.is_closed()) {
+            media = None;
+            media_retry_at = Instant::now() + RETRY_EVERY;
+        }
+        if media.is_none() && Instant::now() >= media_retry_at {
+            media = mpris::Service::start(inbox.clone());
+            match &media {
+                Some(m) => m.set_playback(&playback),
+                None => media_retry_at = Instant::now() + RETRY_EVERY,
             }
         }
         if tray.as_ref().is_some_and(|h| h.is_closed()) {

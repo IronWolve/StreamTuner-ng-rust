@@ -416,7 +416,8 @@ impl RootView {
         use integration::{MediaKey, UiEvent};
         match ev {
             UiEvent::ToggleWindow => {
-                self.window_hidden = !self.window_hidden;
+                // the window's own state decides, not only our flag: a minimise from the title bar never touched the flag
+                self.window_hidden = integration::click_hides_window(self.window_hidden, window.is_visible());
                 integration::set_window_visible(window, !self.window_hidden);
             }
             UiEvent::ShowWindow => {
@@ -424,6 +425,15 @@ impl RootView {
                 integration::set_window_visible(window, true);
             }
             UiEvent::PlayStop | UiEvent::Media(MediaKey::PlayPause) => self.toggle_play(cx),
+            intent @ (UiEvent::Play | UiEvent::Pause) => match integration::explicit_act(&intent, self.app.controller.view.playing.is_some()) {
+                Some(integration::Act::Start) => {
+                    if let Some(r) = self.table.read(cx).selected_row() {
+                        self.app.controller.play(&r);
+                    }
+                }
+                Some(integration::Act::Stop) => self.app.controller.stop(),
+                None => {}
+            },
             UiEvent::Stop | UiEvent::Media(MediaKey::Stop) => self.app.controller.stop(),
             UiEvent::Favorite(i) => {
                 let favs = self.app.controller.deps().bookmarks.favorites();

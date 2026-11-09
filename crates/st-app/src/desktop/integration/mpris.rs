@@ -1,6 +1,8 @@
 //! The media keys on Linux: this app as a media player on the session bus (the MPRIS interfaces). That is how the
 //! desktop's media keys, the shell's now-playing widget and command-line controllers reach it, on X11 and Wayland alike.
-//! Play and Pause act on the current state: Play does nothing while a station plays, Pause does nothing while stopped.
+//! Play and Pause are sent as explicit intents; the window applies them to what the player is doing at that moment
+//! (Play does nothing while a station plays, Pause does nothing while stopped), because the state kept here is up to a
+//! second old.
 //! No stream address is ever published: only the station name and the announced track.
 
 use super::linux::{push, Inbox};
@@ -139,9 +141,7 @@ impl Player {
     }
 
     fn pause(&self) {
-        if lock(&self.state).pb.playing {
-            push(&self.inbox, UiEvent::Stop);
-        }
+        push(&self.inbox, UiEvent::Pause);
     }
 
     fn play_pause(&self) {
@@ -153,9 +153,7 @@ impl Player {
     }
 
     fn play(&self) {
-        if !lock(&self.state).pb.playing {
-            push(&self.inbox, UiEvent::PlayStop);
-        }
+        push(&self.inbox, UiEvent::Play);
     }
 
     // a live stream has no position
@@ -259,6 +257,11 @@ impl Service {
             }
         }
         None
+    }
+
+    /// True once the bus connection is gone (the bus quit or the socket failed); the name is lost with it.
+    pub fn is_closed(&self) -> bool {
+        self.conn.is_closed()
     }
 
     /// Record what plays now and tell listeners that the status and the metadata changed.

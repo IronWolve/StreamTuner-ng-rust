@@ -38,6 +38,13 @@ pub(crate) enum UiEvent {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ShowWindow,
     PlayStop,
+    /// A media player's explicit Play: start the selected station unless one plays or connects. Unlike `PlayStop` it is
+    /// never a toggle, so a second Play (or one that follows a click on the Play button) cannot stop what the first started.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Play,
+    /// A media player's explicit Pause: stop a station that plays or connects, do nothing when stopped.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    Pause,
     Stop,
     Favorite(usize),
     Quit,
@@ -246,6 +253,30 @@ impl Integration {
     pub fn queue(&self) -> Queue {
         self.queue.clone()
     }
+}
+
+/// What the window does for an explicit Play or Pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Act {
+    Start,
+    Stop,
+}
+
+/// An explicit Play or Pause measured against what the controller is doing right now (`playing`: a station plays or
+/// connects), never against a snapshot the bus saw earlier. Any other event is no business of this function.
+pub(crate) fn explicit_act(ev: &UiEvent, playing: bool) -> Option<Act> {
+    match (ev, playing) {
+        (UiEvent::Play, false) => Some(Act::Start),
+        (UiEvent::Pause, true) => Some(Act::Stop),
+        _ => None,
+    }
+}
+
+/// What a tray click does (plan 4.17): hide the window only when it is shown and its frames are being presented (so not
+/// minimised from its title bar), otherwise show it. `window_hidden` is the app's own flag, `presented` the window's
+/// real state. True means hide.
+pub(crate) fn click_hides_window(window_hidden: bool, presented: bool) -> bool {
+    !window_hidden && presented
 }
 
 /// Show or hide the main window (the tray's Show / Hide and close-to-tray).
