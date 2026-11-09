@@ -149,6 +149,8 @@ pub fn atomic_write(target: &Path, bytes: &[u8], gate: &mut dyn FnMut() -> Resul
     result
 }
 
+const PROTECTED_REFUSAL: &str = "Refusing to overwrite an unreadable preserved data file";
+
 fn file_name(name: &str) -> String {
     format!("{name}.json")
 }
@@ -273,18 +275,25 @@ impl Files {
         }
         let value = Arc::new(value);
         let mut g = self.shared.inner.lock().unwrap();
+        if g.async_on && g.protected.contains(name) {
+            // never queued: a preserved file can never be written, so a retry would hold up Quit for ever
+            let e = StoreError::msg(PROTECTED_REFUSAL);
+            g.errors.push(format!("{name}.json save failed: {e}"));
+            return Err(e);
+        }
         g.seq += 1;
         let snap = Snapshot { seq: g.seq, value: value.clone(), layout, limit };
         if g.async_on {
             g.pending.shift_remove(name);
             g.pending.insert(name.to_string(), snap);
             if !g.started {
-                g.started = true;
                 let me = self.clone();
                 std::thread::Builder::new()
                     .name("store-writer".into())
                     .spawn(move || me.writer_loop())
                     .map_err(|e| StoreError::msg(format!("OSError: {e}")))?;
+                // only once the thread exists: after a failed start the next save tries again instead of queueing for nobody
+                g.started = true;
             }
             self.shared.cv.notify_all();
             return Ok(());
@@ -315,7 +324,7 @@ impl Files {
                 }
             }
             if g.protected.contains(&nm) {
-                return Err(StoreError::msg("Refusing to overwrite an unreadable preserved data file"));
+                return Err(StoreError::msg(PROTECTED_REFUSAL));
             }
             if g.invalid.contains(&nm) && target.exists() {
                 let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -362,7 +371,8 @@ impl Files {
                     let mut msg = format!("{name}.json save failed: {e}");
                     msg.truncate(msg.char_indices().nth(2048).map_or(msg.len(), |(i, _)| i));
                     g.errors.push(msg);
-                    if !g.pending.contains_key(&name) {
+                    // a file that became protected after this was queued can never be written: no retry
+                    if !g.pending.contains_key(&name) && !g.protected.contains(&name) {
                         g.failed.insert(name, snap);
                     }
                 }
