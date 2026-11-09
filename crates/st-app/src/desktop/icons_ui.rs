@@ -40,7 +40,11 @@ struct State {
     current_service: String,
     mode: IconMode,
     cancel: CancelToken,
+    /// Station-icon generation: advances when the feed changes or the cache is cleared, and drops station replies from before.
     epoch: u64,
+    /// Service-logo generation: advances only when the cache is cleared. A feed switch must not drop a sidebar logo,
+    /// because its id stays in `service_asked` and is never requested again.
+    svc_epoch: u64,
     dirty: bool,
     art: Option<(String, Arc<RenderImage>)>,
 }
@@ -79,6 +83,7 @@ impl IconManager {
                 mode,
                 cancel: CancelToken::new(),
                 epoch: 0,
+                svc_epoch: 0,
                 dirty: false,
                 art: None,
             }),
@@ -192,7 +197,7 @@ impl IconManager {
             if home.is_empty() || !st.service_asked.insert(cid.clone()) {
                 continue;
             }
-            let (store, tx, epoch, small) = (self.store.clone(), self.tx.clone(), st.epoch, Self::small(&st));
+            let (store, tx, epoch, small) = (self.store.clone(), self.tx.clone(), st.svc_epoch, Self::small(&st));
             let (cid, home) = (cid.clone(), home.clone());
             let _ = self.pool.submit(5, move || {
                 let img = store.service_icon(&cid, &home, small, None).and_then(|p| std::fs::read(p).ok()).and_then(|b| st_ui::render_image_from_bytes(&b));
@@ -262,6 +267,7 @@ impl IconManager {
         st.cancel.cancel();
         st.cancel = CancelToken::new();
         st.epoch += 1;
+        st.svc_epoch += 1;
         st.slots.clear();
         st.order.clear();
         st.retry_at.clear();
@@ -302,7 +308,7 @@ impl IconManager {
                     out.repaint = true;
                 }
                 Done::Service { cid, epoch, img } => {
-                    if epoch == st.epoch {
+                    if epoch == st.svc_epoch {
                         if let Some(i) = img {
                             st.service.insert(cid, i);
                             out.repaint = true;
@@ -334,3 +340,6 @@ impl IconManager {
         out
     }
 }
+
+#[cfg(test)]
+include!("icons_ui.tests.rs");
