@@ -117,6 +117,8 @@ enum Event {
     Resolved { play_gen: u64, row: Row, result: st_core::CallResult<CallData> },
     Transfer(transfer::TransferDone),
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
+    /// The saved lists a Reload all run was waiting for, with the open list at the time of the request.
+    ReloadIndex { id: u64, current: (Option<String>, Option<String>), pairs: Vec<(String, String)> },
     BgDone { job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String },
     /// A favorite's stream announced (or did not announce) its song.
     SongFound { round: u64, url: String, title: Option<String> },
@@ -131,6 +133,8 @@ struct AllSearch {
     failures: Vec<(String, String)>,
     seen: HashSet<String>,
     rows: Vec<Row>,
+    /// When the window was last given `rows`.
+    last_publish: Instant,
 }
 
 struct BgJob {
@@ -174,6 +178,8 @@ struct SongHunt {
 
 /// Lists refreshed at the same time by a Reload all run: two when nothing is playing, one while music plays.
 const RELOAD_ALL_PARALLEL: usize = 2;
+/// An all-sources search shows results that arrived but were held back by the size rule once this long has passed.
+const ALL_PUBLISH_STALE: Duration = Duration::from_millis(500);
 /// The pause between two lists of a Reload all run while music plays.
 const RELOAD_ALL_PAUSE: Duration = Duration::from_secs(1);
 /// Favorites asked for their song at the same time: three when nothing is playing, two while music plays.
@@ -247,6 +253,8 @@ pub struct Controller {
     all: Option<AllSearch>,
     bg: HashMap<(String, String), BgJob>,
     ra: Option<ReloadAll>,
+    /// A Reload all run whose list of saved lists is still being read by a worker (its id).
+    ra_index: Option<u64>,
     http: Option<Arc<HttpService>>,
     /// The song each favorite's stream last announced, shown in the Playing column of Favorites and History.
     fav_songs: HashMap<String, String>,
@@ -392,6 +400,7 @@ impl Controller {
             all: None,
             bg: HashMap::new(),
             ra: None,
+            ra_index: None,
             http: None,
             fav_songs: HashMap::new(),
             hunt: SongHunt::default(),
@@ -979,7 +988,7 @@ impl Controller {
         self.view.can_cancel = true;
         self.view.notice = msg.clone();
         self.set_status(&msg, false, None);
-        self.all = Some(AllSearch { view: self.view_gen, query: query.to_string(), cancel, pending: ids.clone(), failures: Vec::new(), seen: HashSet::new(), rows: Vec::new() });
+        self.all = Some(AllSearch { view: self.view_gen, query: query.to_string(), cancel, pending: ids.clone(), failures: Vec::new(), seen: HashSet::new(), rows: Vec::new(), last_publish: Instant::now() });
         for cid in ids {
             self.spawn_all_pages(&cid);
         }
@@ -1093,14 +1102,13 @@ impl Controller {
         } else if pending == 0 && total == 0 {
             text = "No matching stations \u{2014} try a different search".into();
         }
-        let shown: Vec<Row> = a.rows.clone();
-        let last_rows = shown.len();
-        let _ = last_rows;
         let (failed, still) = (!a.failures.is_empty(), pending > 0);
-        let rows_changed = total != self.view.rows.len();
-        if rows_changed {
-            self.view.rows = Arc::new(shown);
-            self.view.rows_rev += 1;
+        // like a live load, the window gets a new list when the first rows arrive, when the search ends and when the
+        // results have grown by an eighth (at least 1,000); `pump` shows a smaller rest after a moment. A page that adds
+        // nothing, or too little, copies nothing: one copy per page of a growing list made 100 pages cost 50 times the rows.
+        let published = self.view.rows.len();
+        if total != published && (published == 0 || !still || total.saturating_sub(published) >= (published / 8).max(1000)) {
+            self.publish_all_rows();
         }
         self.view.notice = text.clone();
         self.view.notice_tip = tip.join("\n");
@@ -1108,6 +1116,17 @@ impl Controller {
         self.view.can_retry = failed && !still;
         self.view.loading = still;
         self.set_status(&text, false, None);
+    }
+
+    /// Give the window the all-sources results so far. They only ever grow at the end, so the table extends its list.
+    fn publish_all_rows(&mut self) {
+        let Some(a) = self.all.as_mut() else { return };
+        let base = self.view.rows.len();
+        self.view.rows = Arc::new(a.rows.clone());
+        a.last_publish = Instant::now();
+        self.view.rows_append_base = base;
+        self.view.rows_rev += 1;
+        self.view.rows_append_rev = self.view.rows_rev;
     }
 
     /// Retry re-runs only the failed services of an all-sources search (re-enabling auto-disabled ones).
@@ -1346,17 +1365,40 @@ impl Controller {
     /// fetched again in the background, two at a time, and each feed's categories with its first list. What is shown
     /// stays usable throughout; Cancel stops the run.
     pub fn reload_all(&mut self) {
-        if self.ra.is_some() {
+        if self.ra.is_some() || self.ra_index.is_some() {
             self.set_status("Reload all is already running \u{2014} Cancel stops it", false, Some(4));
             return;
         }
         let current = (self.view.current_service.clone(), self.view.current_category.clone());
         let opened = current.0.is_some();
         self.reload();
+        // the saved lists are found by the cache worker: the disk cache may hold hundreds of files, and the window keeps
+        // handling input meanwhile; the run itself starts when the answer arrives (`start_reload_all`)
+        self.job_seq += 1;
+        let id = self.job_seq;
+        let (tx, disk, current_c) = (self.tx.clone(), self.d.disk.clone(), current.clone());
+        let job = move || {
+            let mut pairs = disk.entries();
+            pairs.sort();
+            let _ = tx.send(Event::ReloadIndex { id, current: current_c, pairs });
+        };
+        if self.cache.submit(2, job).is_err() {
+            self.set_status(crate::pool::QUEUE_FULL, true, None);
+            return;
+        }
+        self.ra_index = Some(id);
+        self.view.reload_all = true;
+        if !opened {
+            // with a list open, its own loading line is already on the status bar
+            self.set_status("Reload all: reading the saved lists\u{2026}", false, None);
+        }
+    }
+
+    /// The second half of Reload all, once the saved lists are known: queue them and start.
+    fn start_reload_all(&mut self, id: u64, current: (Option<String>, Option<String>), pairs: Vec<(String, String)>) {
+        let opened = current.0.is_some();
         let mut queue: VecDeque<(String, String, bool)> = VecDeque::new();
         let mut seen_feed: HashSet<String> = HashSet::new();
-        let mut pairs = self.d.disk.entries();
-        pairs.sort();
         for (cid, cat) in pairs {
             if cid == FAVORITES || cid == LOCAL || !self.d.host.is_enabled(&cid) || self.meta(&cid).is_none() {
                 continue;
@@ -1385,6 +1427,7 @@ impl Controller {
             }
         }
         if queue.is_empty() {
+            self.view.reload_all = false;
             if !opened {
                 self.set_status("Nothing saved to reload yet \u{2014} open a feed first", false, Some(4));
             }
@@ -1411,8 +1454,7 @@ impl Controller {
         if let Some(h) = &self.http {
             h.reset_peak();
         }
-        self.job_seq += 1;
-        self.ra = Some(ReloadAll { id: self.job_seq, queue, waiting, total, done: 0, failed: 0, pause_until: None });
+        self.ra = Some(ReloadAll { id, queue, waiting, total, done: 0, failed: 0, pause_until: None });
         self.view.reload_all = true;
         self.pump_reload_all();
     }
@@ -1486,6 +1528,12 @@ impl Controller {
 
     /// Stop a Reload all run: queued lists are dropped and the ones in flight are cancelled (saved copies stay).
     fn cancel_reload_all(&mut self) {
+        if self.ra_index.take().is_some() {
+            // still reading the saved lists: nothing has started, and the answer is dropped when it arrives
+            self.view.reload_all = false;
+            self.set_status("Reload all cancelled", false, Some(6));
+            return;
+        }
         let Some(r) = self.ra.take() else { return };
         for ((c, k), job) in self.bg.iter() {
             if r.waiting.contains(&(c.clone(), k.clone())) {
@@ -1618,6 +1666,10 @@ impl Controller {
             changed = true;
             self.handle(ev);
         }
+        if self.all.as_ref().is_some_and(|a| a.rows.len() != self.view.rows.len() && a.last_publish.elapsed() >= ALL_PUBLISH_STALE) {
+            self.publish_all_rows();
+            changed = true;
+        }
         if let Some((text, until)) = self.notice_hold.clone() {
             if Instant::now() >= until {
                 self.notice_hold = None;
@@ -1742,6 +1794,12 @@ impl Controller {
                 }
             }
             Event::Transfer(done) => self.on_transfer(done),
+            Event::ReloadIndex { id, current, pairs } => {
+                if self.ra_index == Some(id) {
+                    self.ra_index = None;
+                    self.start_reload_all(id, current, pairs);
+                }
+            }
             Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
             Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, complete, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, complete, error),
             Event::SongFound { round, url, title } => self.on_song_found(round, url, title),
