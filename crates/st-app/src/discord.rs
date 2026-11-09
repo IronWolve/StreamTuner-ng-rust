@@ -144,6 +144,7 @@ fn run(queue: Arc<Queue>, connector: Arc<Connector>, client_id: String) {
             }
             g.take().unwrap()
         };
+        let closing = item == Item::Close;
         let result: std::io::Result<bool> = (|| {
             match item {
                 Item::Clear | Item::Close => {
@@ -194,6 +195,10 @@ fn run(queue: Arc<Queue>, connector: Arc<Connector>, client_id: String) {
             // any failure tears the connection down; the next item reconnects (no retry of the failed one)
             Err(_) => {
                 (live, last) = (None, None);
+                // the clear before a Close is best effort: nobody sends another item after it, so the worker ends anyway
+                if closing {
+                    return;
+                }
             }
         }
     }
