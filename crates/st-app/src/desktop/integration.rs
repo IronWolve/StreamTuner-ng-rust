@@ -35,6 +35,7 @@ pub(crate) struct Playback {
 pub(crate) enum UiEvent {
     ToggleWindow,
     /// Bring the window up and to the front (a media-player "Raise"); unlike `ToggleWindow` it never hides it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ShowWindow,
     PlayStop,
     Stop,
