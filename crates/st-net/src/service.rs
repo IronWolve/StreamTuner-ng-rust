@@ -343,6 +343,8 @@ impl HttpService {
                 return Err(NetError::Request(format!("HTTPError fetching {}", redact_url(&url))));
             }
             let declared = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).map(str::to_string);
+            // A prefix read ends by itself, and the read loop still caps it, so a long announced length is not a reason to refuse.
+            let declared = declared.filter(|_| opts.stop_when.is_none());
             if let Some(n) = declared.as_deref().filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
                 if n.parse::<u64>().map_or(true, |n| n > opts.max_bytes) {
                     return Err(NetError::Value("Response exceeds the size limit".into()));
