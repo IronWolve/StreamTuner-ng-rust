@@ -131,6 +131,9 @@ impl RootView {
     pub fn new(app: App, themes: Vec<Theme>, theme_id: String, window: &mut Window, cx: &mut Context<Self>) -> RootView {
         let mut app = app;
         app.controller.start();
+        // data files the stores kept but could not load: tell the user once, after the first screen is set
+        let notes = std::mem::take(&mut app.load_errors);
+        app.controller.show_startup_notes(notes);
         let fav_book = app.controller.deps().bookmarks.clone();
         let is_fav: st_ui::table::FavFn = Arc::new(move |u: &str| fav_book.is_favorite(u));
         let table = cx.new(|cx| StationTable::new(is_fav, cx));

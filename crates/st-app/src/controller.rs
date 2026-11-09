@@ -30,6 +30,8 @@ pub const LISTENERS_CATEGORY: &str = "\u{2605} With Listeners";
 const DISPLAY_CAP: usize = 100_000;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
+/// How long each start-up message about a preserved data file stays up before the next one.
+const STARTUP_NOTE_HOLD: Duration = Duration::from_secs(8);
 /// The background refresh of the visible category runs every 20 minutes (plan 5.4).
 pub const BACKGROUND_REFRESH_SECS: u64 = 20 * 60;
 
@@ -248,6 +250,8 @@ pub struct Controller {
     /// A batch Add station is running (the Add action is disabled meanwhile).
     pub batch_pending: bool,
     notice_hold: Option<(String, Instant)>,
+    /// Start-up messages about preserved data files still waiting their turn (see `show_startup_notes`).
+    startup_notes: Vec<String>,
     discord: Option<DiscordPresence>,
     discord_throttle: Throttle,
     discord_connector: Option<Arc<dyn Fn() -> discord::Connector + Send + Sync>>,
@@ -386,6 +390,7 @@ impl Controller {
             data_rev: 0,
             batch_pending: false,
             notice_hold: None,
+            startup_notes: Vec::new(),
             discord: None,
             discord_throttle: Throttle::new(),
             discord_connector: None,
@@ -1599,6 +1604,9 @@ impl Controller {
                 changed = true;
             }
         }
+        if self.notice_hold.is_none() && self.next_startup_note() {
+            changed = true;
+        }
         // the meter reads the adapter's cached snapshot, only while a visualisation is on and a stream plays
         let want = self.view.playing.is_some() && self.view.visualization != "off";
         if want != self.meter_on {
@@ -2206,6 +2214,26 @@ impl Controller {
                 self.set_status(&format!("\u{26a0} {m}"), true, None);
             }
         }
+    }
+
+    /// Messages the stores collected when they kept a data file they could not load (a newer format, an original-app
+    /// file): each is shown once, naming the file, one after another, in the notice and the status bar. The notice is held
+    /// like `hold_notice`, so the Favorites load that follows the first screen does not replace it.
+    pub fn show_startup_notes(&mut self, notes: Vec<String>) {
+        self.startup_notes = notes;
+        self.next_startup_note();
+    }
+
+    /// Show the next waiting start-up message; false when there is none.
+    fn next_startup_note(&mut self) -> bool {
+        if self.startup_notes.is_empty() {
+            return false;
+        }
+        let text = format!("\u{26a0} {}", self.startup_notes.remove(0));
+        self.view.notice = text.clone();
+        self.notice_hold = Some((text.clone(), Instant::now() + STARTUP_NOTE_HOLD));
+        self.set_status_for(&text, true, Some(STARTUP_NOTE_HOLD));
+        true
     }
 
     /// Show `text` in the notice for 5 s whatever the list loads write meanwhile (plan 13.1 #33).
