@@ -117,7 +117,7 @@ enum Event {
     Resolved { play_gen: u64, row: Row, result: st_core::CallResult<CallData> },
     Transfer(transfer::TransferDone),
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
-    BgDone { cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String },
+    BgDone { job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String },
     /// A favorite's stream announced (or did not announce) its song.
     SongFound { round: u64, url: String, title: Option<String> },
 }
@@ -135,6 +135,8 @@ struct AllSearch {
 
 struct BgJob {
     cancel: CancelToken,
+    /// Which refresh holds the key: a cancelled older one finishing late must not free its successor's slot.
+    id: u64,
 }
 
 /// The rows without a repeated address (the first of each is kept, in order).
@@ -145,6 +147,8 @@ fn dedup_rows(rows: Vec<Row>) -> Vec<Row> {
 
 /// A "Reload all" run: the saved lists still to refresh, those queued or running, and the counts for the status line.
 struct ReloadAll {
+    /// Tells this run's lists from those of an earlier run or of the timed refresh when they finish.
+    id: u64,
     /// (feed, category, refresh the feed's categories too)
     queue: VecDeque<(String, String, bool)>,
     waiting: HashSet<(String, String)>,
@@ -188,6 +192,11 @@ struct LoadHandle {
     /// The addresses already taken in this load: a station that a later page lists again (Shoutcast lists one under
     /// each of its genres) is shown once, as in the original.
     seen: HashSet<String>,
+    /// What the pages so far said: any of them partial (not complete, or with errors), the first errors and whether the
+    /// display cap cut the list. A clean last page does not make a load whole when an earlier page was not.
+    partial: bool,
+    errors: Vec<String>,
+    capped: bool,
 }
 
 /// Everything the controller is built from; tests pass fakes.
@@ -699,7 +708,8 @@ impl Controller {
             } else {
                 self.set_status("Loading the full list to find stations with listeners\u{2026}", false, None);
                 self.view.notice = "Loading the full list to find stations with listeners\u{2026}".into();
-                self.start_load(&cid, &all, None, false, true);
+                // the pages stay off screen: only the filtered list is shown, when the load has ended (see `on_page`)
+                self.start_load(&cid, &all, None, true, true);
             }
             return;
         }
@@ -761,7 +771,7 @@ impl Controller {
         let cancel = CancelToken::new();
         let meta = self.meta(cid);
         let (ps, pb) = meta.as_ref().map_or((None, None), |m| (m.page_size, m.page_batch_size));
-        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), seen: HashSet::new() });
+        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), seen: HashSet::new(), partial: false, errors: Vec::new(), capped: false });
         self.view.loading = true;
         self.view.can_cancel = true;
         self.view.can_retry = false;
@@ -837,7 +847,8 @@ impl Controller {
     }
 
     pub fn cancel_loading(&mut self) {
-        if self.load.is_some() {
+        // an all-sources search keeps its record after it has finished, so only one with services still pending counts
+        if self.load.is_some() || self.all.as_ref().is_some_and(|a| !a.pending.is_empty()) {
             self.cancel_load();
             self.view_gen += 1;
             self.view.notice.clear();
@@ -873,6 +884,9 @@ impl Controller {
             return;
         }
         self.set_status(&format!("Refreshing {title} \u{2014} saved stations remain available"), false, None);
+        // the provider's snapshot goes stale before either job starts: whichever runs first must fetch, not be handed
+        // the old list (which would then be saved as fresh)
+        self.d.host.invalidate_cache(&cid);
         let svc = self.svc_gen;
         self.spawn_categories(svc, &cid, Method::RefreshCategories);
         if let Some(c) = cat {
@@ -1128,12 +1142,13 @@ impl Controller {
         if cid == FAVORITES || cid == LOCAL || cat.is_empty() || self.view.in_search || self.view.rows.is_empty() {
             return;
         }
-        self.bg_refresh_pair(&cid, &cat, true);
+        self.bg_refresh_pair(&cid, &cat, true, 0);
     }
 
-    /// Refresh one saved list in the background (`with_categories`: the feed's category list too). Returns false when
-    /// nothing was started: a derived view, the same key already in flight, or the key being loaded in the foreground.
-    fn bg_refresh_pair(&mut self, cid: &str, cat: &str, with_categories: bool) -> bool {
+    /// Refresh one saved list in the background (`with_categories`: the feed's category list too; `run`: the Reload all run
+    /// it belongs to, 0 for none). Returns false when nothing was started: a derived view, the same key already in
+    /// flight, or the key being loaded in the foreground.
+    fn bg_refresh_pair(&mut self, cid: &str, cat: &str, with_categories: bool, run: u64) -> bool {
         let (cid, cat) = (cid.to_string(), cat.to_string());
         let Some(meta) = self.meta(&cid) else { return false };
         if meta.listeners_category.as_deref() == Some(cat.as_str()) {
@@ -1146,13 +1161,15 @@ impl Controller {
         let epoch = *self.epochs.get(&cid).unwrap_or(&0);
         let cgen = self.cache_gen;
         let cancel = CancelToken::new();
-        self.bg.insert(key, BgJob { cancel: cancel.clone() });
+        self.job_seq += 1;
+        let job_id = self.job_seq;
+        self.bg.insert(key, BgJob { cancel: cancel.clone(), id: job_id });
         let host = self.d.host.clone();
         let tx = self.tx.clone();
         let (ps, pb) = (meta.page_size, meta.page_batch_size);
         let job = move || {
             let done = |cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: &str| {
-                let _ = tx.send(Event::BgDone { cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, complete, error: error.to_string() });
+                let _ = tx.send(Event::BgDone { job: job_id, run, cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, complete, error: error.to_string() });
             };
             let mut cats = None;
             if with_categories {
@@ -1394,7 +1411,8 @@ impl Controller {
         if let Some(h) = &self.http {
             h.reset_peak();
         }
-        self.ra = Some(ReloadAll { queue, waiting, total, done: 0, failed: 0, pause_until: None });
+        self.job_seq += 1;
+        self.ra = Some(ReloadAll { id: self.job_seq, queue, waiting, total, done: 0, failed: 0, pause_until: None });
         self.view.reload_all = true;
         self.pump_reload_all();
     }
@@ -1419,7 +1437,8 @@ impl Controller {
             };
             let Some(i) = pick else { break };
             let Some((cid, cat, with_categories)) = self.ra.as_mut().and_then(|r| r.queue.remove(i)) else { break };
-            if !self.bg_refresh_pair(&cid, &cat, with_categories) {
+            let run = self.ra.as_ref().map_or(0, |r| r.id);
+            if !self.bg_refresh_pair(&cid, &cat, with_categories, run) {
                 if let Some(r) = self.ra.as_mut() {
                     r.waiting.remove(&(cid, cat));
                     r.done += 1;
@@ -1429,10 +1448,10 @@ impl Controller {
         self.ra_status();
     }
 
-    /// One list of the run came back (or was skipped): count it, start the next, report.
-    fn ra_step(&mut self, key: &(String, String), failed: bool) {
+    /// One list came back (or was skipped): when it is one of the run's, count it; start the next, report.
+    fn ra_step(&mut self, key: &(String, String), failed: bool, in_run: bool) {
         let Some(r) = self.ra.as_mut() else { return };
-        if r.waiting.remove(key) {
+        if in_run && r.waiting.remove(key) {
             r.done += 1;
             if failed {
                 r.failed += 1;
@@ -1478,17 +1497,20 @@ impl Controller {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_bg_done(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
+    fn on_bg_done(&mut self, job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
         let failed = !complete || rows.is_empty();
         let key = (cid.clone(), cat.clone());
-        self.bg.remove(&key);
+        // only the refresh that holds the key frees it; a cancelled one finishing late finds a newer one there
+        if self.bg.get(&key).is_some_and(|b| b.id == job) {
+            self.bg.remove(&key);
+        }
         self.apply_bg_result(cid, cat, epoch, cgen, cats, rows, complete, error);
-        self.ra_step(&key, failed);
+        let in_run = self.ra.as_ref().is_some_and(|r| r.id == run);
+        self.ra_step(&key, failed, in_run);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn apply_bg_result(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
-        self.bg.remove(&(cid.clone(), cat.clone()));
         if epoch != *self.epochs.get(&cid).unwrap_or(&0) || cgen != self.cache_gen {
             return;
         }
@@ -1721,7 +1743,7 @@ impl Controller {
             }
             Event::Transfer(done) => self.on_transfer(done),
             Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
-            Event::BgDone { cid, cat, epoch, cgen, cats, rows, complete, error } => self.on_bg_done(cid, cat, epoch, cgen, cats, rows, complete, error),
+            Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, complete, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, complete, error),
             Event::SongFound { round, url, title } => self.on_song_found(round, url, title),
             Event::Resolved { play_gen, row, result } => {
                 if play_gen != self.play_gen {
@@ -1769,6 +1791,11 @@ impl Controller {
             self.set_status(&format!("Loaded {} stations; retrying next batch\u{2026}", n(have)), false, None);
             return;
         }
+        if let Some(l) = self.load.as_mut() {
+            l.partial |= !complete || !errors.is_empty();
+            let room = 3usize.saturating_sub(l.errors.len());
+            l.errors.extend(errors.iter().take(room).cloned());
+        }
         let mut capped = false;
         // the last page may hold only stations already listed: the list collected so far still has to be shown
         if !rows.is_empty() || (last && !retain && self.live_buf.len() != self.view.rows.len()) {
@@ -1797,17 +1824,23 @@ impl Controller {
                 }
             }
         }
+        if capped {
+            if let Some(l) = self.load.as_mut() {
+                l.capped = true;
+            }
+        }
         if !last {
             let shown = if retain { self.retain_buf.len() } else { self.live_buf.len() };
             self.set_status(&format!("Loading {category}\u{2026} {} stations", n(shown)), false, None);
             return;
         }
-        // completion: the job's own record goes first, then the payload is judged
-        self.load = None;
+        // completion: the job's own record goes first, then the payload is judged by every page, not only the last
+        let Some(done) = self.load.take() else { return };
         self.view.loading = false;
         self.view.can_cancel = false;
         let ok = matches!(status, Status::Ok | Status::Empty | Status::Partial);
-        let incomplete = !complete || capped || !ok;
+        let incomplete = done.partial || done.capped || !ok;
+        let errors = done.errors;
         let final_rows: Arc<Vec<Row>> = if retain && ok && !incomplete {
             let v = Arc::new(std::mem::take(&mut self.retain_buf));
             self.view.rows = v.clone();
@@ -1829,7 +1862,14 @@ impl Controller {
         }
         if incomplete {
             let first: Vec<String> = errors.iter().take(3).cloned().collect();
-            let txt = format!("Partial list: {} stations. Saved complete list retained. {}", n(final_rows.len()), first.join(" "));
+            let listeners = self.meta(&cid).and_then(|m| m.listeners_category);
+            let derived = search.is_none() && listeners.is_some() && self.view.current_category == listeners;
+            let txt = if derived && final_rows.is_empty() {
+                // nothing is on screen: the listeners view cannot be made from a part of the list
+                format!("Partial list: {} stations loaded, so the stations with listeners cannot be listed. {}", n(self.retain_buf.len()), first.join(" "))
+            } else {
+                format!("Partial list: {} stations. Saved complete list retained. {}", n(final_rows.len()), first.join(" "))
+            };
             self.view.can_retry = true;
             self.view.notice = txt.clone();
             self.set_status(&txt, false, None);
