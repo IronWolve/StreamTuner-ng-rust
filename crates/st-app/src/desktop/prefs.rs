@@ -215,21 +215,21 @@ impl RootView {
         self.reapply_appearance(cx);
     }
 
-    /// File picker for a custom image; the chosen file is copied into `themes/wallpapers/` and its bare name stored.
+    /// File picker for a custom image; the chosen file is copied into `themes/wallpapers/` (never over an earlier image) and its
+    /// bare name stored.
     pub(crate) fn load_wallpaper_image(&mut self, cx: &mut Context<Self>) {
         self.pick_file(cx, |this, path, cx| {
             let ok_type = path.extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_SUFFIXES.contains(&e.to_ascii_lowercase().as_str()));
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string).filter(|_| ok_type) else {
+            if !ok_type || path.file_name().and_then(|n| n.to_str()).is_none() {
                 this.app.controller.set_status("\u{26a0} Choose a .png, .jpg, .jpeg, .webp, .bmp or .gif image", true, Some(5));
                 cx.notify();
                 return;
-            };
+            }
             let dir: PathBuf = this.app.themes_dir.join("wallpapers");
-            let copied = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(&path, dir.join(&name)));
-            match copied {
-                Ok(_) => this.set_wallpaper(Some(&name), cx),
+            match super::wallpaper::import_wallpaper(&path, &dir) {
+                Ok(name) => this.set_wallpaper(Some(&name), cx),
                 Err(e) => {
-                    this.app.controller.set_status(&format!("\u{26a0} Could not copy the image: {e}"), true, Some(6));
+                    this.app.controller.set_status(&format!("\u{26a0} {e}"), true, Some(6));
                     cx.notify();
                 }
             }

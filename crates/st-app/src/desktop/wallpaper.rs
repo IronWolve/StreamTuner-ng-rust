@@ -34,12 +34,132 @@ impl WallpaperState {
     }
 }
 
-/// A bare file name inside `themes/wallpapers/` or `themes/`; never an absolute path or one with a directory part.
+/// A bare file name inside `themes/wallpapers/` or `themes/`; never an absolute path or one with a directory part, and
+/// never a link (a link dropped into the folder could lead anywhere).
 fn resolve_file(themes: &std::path::Path, name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." || std::path::Path::new(name).is_absolute() {
         return None;
     }
-    [themes.join("wallpapers").join(name), themes.join(name)].into_iter().find(|p| p.is_file())
+    [themes.join("wallpapers").join(name), themes.join(name)].into_iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
+}
+
+/// The largest image the picker accepts: the decoder holds the whole file in memory.
+pub(crate) const MAX_WALLPAPER_BYTES: u64 = 32 << 20;
+
+/// `photo.png` -> `photo-2.png`: the number goes before the extension.
+fn numbered_name(name: &str, n: u32) -> String {
+    let p = std::path::Path::new(name);
+    match (p.file_stem().and_then(|s| s.to_str()), p.extension().and_then(|e| e.to_str())) {
+        (Some(stem), Some(ext)) => format!("{stem}-{n}.{ext}"),
+        _ => format!("{name}-{n}"),
+    }
+}
+
+/// Do both paths lead to the same file (an alias, a link or a hard link counts)?
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if let (Ok(x), Ok(y)) = (a.canonicalize(), b.canonicalize()) {
+        if x == y {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(x), Ok(y)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return x.dev() == y.dev() && x.ino() == y.ino();
+        }
+    }
+    false
+}
+
+/// Read until `buf` is full or the file ends; how many bytes arrived.
+fn fill(f: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match f.read(&mut buf[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(n)
+}
+
+/// Do two files hold the same bytes?
+fn same_bytes(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    let (mut ba, mut bb) = (vec![0u8; 64 << 10], vec![0u8; 64 << 10]);
+    loop {
+        let (Ok(na), Ok(nb)) = (fill(&mut fa, &mut ba), fill(&mut fb, &mut bb)) else { return false };
+        if na != nb || ba[..na] != bb[..nb] {
+            return false;
+        }
+        if na == 0 {
+            return true;
+        }
+    }
+}
+
+/// Bring a chosen image into the wallpapers folder `dir` and return the bare name to store. The chosen file is never
+/// written to: an image that is already there (the same file, or the same bytes under its name or a numbered one) is
+/// simply selected; anything else is copied to a new temporary file inside `dir` and moved to the first free name
+/// (`a.png`, `a-2.png`, ...) only once the copy is complete, so an earlier import is never overwritten. Links in the
+/// folder are never reused or replaced. A file over `MAX_WALLPAPER_BYTES` is refused.
+pub(crate) fn import_wallpaper(src: &std::path::Path, dir: &std::path::Path) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let name = src.file_name().and_then(|n| n.to_str()).ok_or("That file has no usable name")?.to_string();
+    let meta = std::fs::metadata(src).map_err(|e| format!("Could not read the image: {e}"))?;
+    if !meta.is_file() {
+        return Err("That is not an image file".to_string());
+    }
+    if meta.len() > MAX_WALLPAPER_BYTES {
+        return Err(format!("That image is {:.1} MB, which is too large; the largest wallpaper is {} MB", meta.len() as f64 / 1_048_576.0, MAX_WALLPAPER_BYTES >> 20));
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create the wallpapers folder: {e}"))?;
+    let mut free = None;
+    for n in 1..=999u32 {
+        let cand = if n == 1 { name.clone() } else { numbered_name(&name, n) };
+        let path = dir.join(&cand);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                free = Some(cand);
+                break;
+            }
+            Err(e) => return Err(format!("Could not check the wallpapers folder: {e}")),
+            Ok(m) if m.file_type().is_symlink() => {}
+            Ok(m) => {
+                if same_file(src, &path) || (m.is_file() && m.len() == meta.len() && same_bytes(src, &path)) {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    let final_name = free.ok_or("The wallpapers folder already holds too many images with that name")?;
+    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let tmp = dir.join(format!(".import-{}-{ns}.tmp", std::process::id()));
+    let copied = (|| -> std::io::Result<()> {
+        let mut input = std::fs::File::open(src)?.take(MAX_WALLPAPER_BYTES + 1);
+        let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let n = std::io::copy(&mut input, &mut out)?;
+        if n > MAX_WALLPAPER_BYTES {
+            return Err(std::io::Error::other("the image grew while it was being copied"));
+        }
+        out.flush()?;
+        out.sync_all()
+    })();
+    let published = copied.and_then(|()| {
+        // the name was free a moment ago; a rename would silently replace a file that appeared since
+        if std::fs::symlink_metadata(dir.join(&final_name)).is_ok() {
+            return Err(std::io::Error::other("a file with that name appeared; try again"));
+        }
+        std::fs::rename(&tmp, dir.join(&final_name))
+    });
+    match published {
+        Ok(()) => Ok(final_name),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("Could not copy the image: {e}"))
+        }
+    }
 }
 
 fn file_key(path: &std::path::Path) -> String {
@@ -151,3 +271,6 @@ impl RootView {
         )
     }
 }
+
+#[cfg(test)]
+include!("wallpaper.tests.rs");
