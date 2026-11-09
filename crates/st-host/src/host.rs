@@ -255,6 +255,16 @@ impl PluginHost {
         }
     }
 
+    /// Forget a provider's cached snapshots now, on the calling thread. Reload does this before it starts any job, so no
+    /// job can be handed the list the provider fetched earlier (the category refresh does the same, but only when it runs).
+    pub fn invalidate_cache(&self, cid: &str) {
+        let provider = self.inner.lock().unwrap().providers.get(cid).map(|e| e.provider.clone());
+        if let Some(p) = provider {
+            // a provider's own code never takes the caller down, as in `call`
+            let _ = catch_unwind(AssertUnwindSafe(|| p.invalidate_cache()));
+        }
+    }
+
     /// Reload/Retry re-enables a provider that was auto-disabled in this session (and only that).
     pub fn reenable_if_auto_disabled(&self, cid: &str) -> bool {
         let was = self.inner.lock().unwrap().health.get(cid).is_some_and(|h| h.auto_disabled);
