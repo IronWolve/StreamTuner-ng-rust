@@ -169,7 +169,7 @@ impl RootView {
                     }))
                     .separator()
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| {
-                        let text = st_core::security::redact_url(&r3.url);
+                        let text = r3.url.clone();
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         m3.update(cx, |t, cx| {
                             t.app.controller.set_status("URL copied", false, Some(3));
@@ -703,7 +703,7 @@ impl Render for RootView {
                         let t = text.clone();
                         menu = menu.item(PopupMenuItem::new("Copy playing track").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(t.clone()))));
                     }
-                    let (u, r2, m2, hp) = (st_core::security::redact_url(&row.url), row.clone(), me.clone(), row.homepage.clone());
+                    let (u, r2, m2, hp) = (row.url.clone(), row.clone(), me.clone(), row.homepage.clone());
                     menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(u.clone())))).separator().item(PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
                         let r = r2.clone();
                         m2.update(cx, |t, cx| t.station_info_dialog(r, window, cx));

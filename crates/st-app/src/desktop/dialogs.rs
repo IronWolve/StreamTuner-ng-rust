@@ -12,7 +12,7 @@ use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_core::identity;
-use st_core::security::{redact_url, valid_url};
+use st_core::security::valid_url;
 use st_core::Row;
 use st_ui::tokens;
 
@@ -281,8 +281,8 @@ impl RootView {
                 };
                 items.push((label, text));
             }
-            items.push(("Homepage".into(), redact_url(&row.homepage)));
-            items.push(("URL".into(), redact_url(&row.url)));
+            items.push(("Homepage".into(), row.homepage.clone()));
+            items.push(("URL".into(), row.url.clone()));
             items.retain(|(_, v)| !v.trim().is_empty());
             // every value is read-only text that can be selected with the mouse and copied (Ctrl+C or right-click)
             let fields: Vec<(String, Entity<TextareaState>)> = items
@@ -294,7 +294,7 @@ impl RootView {
                 })
                 .collect();
             let all = items.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
-            let url = redact_url(&row.url);
+            let url = row.url.clone();
             Box::new(move |_w, _cx| {
                 let (all, url) = (all.clone(), url.clone());
                 let grid = div().flex().flex_col().gap_1().children(fields.iter().map(|(k, state)| {

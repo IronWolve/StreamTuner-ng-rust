@@ -8,7 +8,6 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::rc::Rc;
 use st_core::compat::thousands;
-use st_core::security::redact_url;
 use st_core::{ExtraColumn, ExtraValue, Row};
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -776,7 +775,7 @@ impl StationTable {
             Col::Country => r.country.clone(),
             Col::Description => r.description.clone(),
             Col::Playing => r.playing.clone(),
-            Col::Url => redact_url(&r.url),
+            Col::Url => r.url.clone(),
             Col::Extra(k) => {
                 let kind = self.extra.iter().find(|e| &e.key == k).map(|e| e.kind);
                 let text = extra_text(r, k, kind == Some(st_core::ExtraKind::Int));
