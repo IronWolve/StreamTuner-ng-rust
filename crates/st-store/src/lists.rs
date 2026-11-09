@@ -321,6 +321,11 @@ impl Bookmarks {
         })
     }
 
+    /// Whether the file can be replaced; an error while it is kept as found because it could not be read.
+    pub fn check_writable(&self) -> Result<()> {
+        assert_writable(&self.files, "bookmarks")
+    }
+
     /// Apply a plan if the lists it was computed from are unchanged; false means re-plan.
     pub fn apply_import_plan(&self, plan: &BookmarkPlan) -> Result<bool> {
         let mut g = self.state.lock().unwrap();
@@ -421,6 +426,11 @@ impl LocalStations {
         }
         let cand: Vec<Row> = baseline.iter().cloned().chain(additions.iter().cloned()).collect();
         Ok(LocalPlan { added: additions.len(), cand: Arc::new(cand), baseline })
+    }
+
+    /// Whether the file can be replaced; an error while it is kept as found because it could not be read.
+    pub fn check_writable(&self) -> Result<()> {
+        assert_writable(&self.files, "local")
     }
 
     pub fn apply_many_plan(&self, plan: &LocalPlan) -> Result<bool> {

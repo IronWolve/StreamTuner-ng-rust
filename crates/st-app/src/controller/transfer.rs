@@ -173,28 +173,66 @@ impl Controller {
             };
             let (mut fav_added, mut loc_added) = (0usize, 0usize);
             let mut merged = false;
+            // Favorites and Local are two files: when a failure comes after one of them took its part, the text says what
+            // was saved and the shown lists refresh
+            let partial = |why: &str, fav: usize, loc: usize| TransferDone {
+                text: format!("Import incomplete (+{fav} favorites, +{loc} local saved): {why}"),
+                error: true,
+                imported: false,
+                to_options: true,
+                lists: true,
+                local_added: false,
+            };
+            let stopped = |e: &dyn std::fmt::Display, fav: usize, loc: usize| {
+                let why = redact_text(&e.to_string(), &secrets);
+                if fav + loc == 0 {
+                    done(format!("Import failed: {}. Nothing was imported.", why.trim_end_matches('.')), true, false)
+                } else {
+                    partial(&why, fav, loc)
+                }
+            };
             for _attempt in 0..5 {
                 let pb = match bookmarks.prepare_import(&imp.favorites, &imp.history) {
                     Ok(p) => p,
-                    Err(e) => return done(format!("Import failed: {}", redact_text(&e.to_string(), &secrets)), true, false),
+                    Err(e) => return stopped(&e, fav_added, loc_added),
                 };
                 let pl = match local.prepare_many(&imp.stations) {
                     Ok(p) => p,
-                    Err(e) => return done(format!("Import failed: {}", redact_text(&e.to_string(), &secrets)), true, false),
+                    Err(e) => return stopped(&e, fav_added, loc_added),
                 };
-                match (bookmarks.apply_import_plan(&pb), local.apply_many_plan(&pl)) {
-                    (Ok(true), Ok(true)) => {
-                        fav_added = pb.favorites_added;
-                        loc_added = pl.added;
+                // nothing is saved unless every list that has something to take can be written
+                if pb.changed {
+                    if let Err(e) = bookmarks.check_writable() {
+                        return stopped(&e, fav_added, loc_added);
+                    }
+                }
+                if pl.added > 0 {
+                    if let Err(e) = local.check_writable() {
+                        return stopped(&e, fav_added, loc_added);
+                    }
+                }
+                // a plan that went stale is made again; what an earlier round saved stays counted
+                match bookmarks.apply_import_plan(&pb) {
+                    Ok(true) => fav_added += pb.favorites_added,
+                    Ok(false) => continue,
+                    Err(e) => return stopped(&e, fav_added, loc_added),
+                }
+                match local.apply_many_plan(&pl) {
+                    Ok(true) => {
+                        loc_added += pl.added;
                         merged = true;
                         break;
                     }
-                    (Err(e), _) | (_, Err(e)) => return done(format!("Import failed: {}", redact_text(&e.to_string(), &secrets)), true, false),
-                    _ => continue,
+                    Ok(false) => {}
+                    Err(e) => return stopped(&e, fav_added, loc_added),
                 }
             }
             if !merged {
-                return done("Import paused because Favorites or Local kept changing; please try again.".into(), true, false);
+                return if fav_added + loc_added == 0 {
+                    done("Import paused because Favorites or Local kept changing; please try again.".into(), true, false)
+                } else {
+                    partial("Favorites or Local kept changing; please try again.", fav_added, loc_added)
+                };
             }
             for (k, v) in allowed_settings(&imp.settings) {
                 let _ = settings.set(&k, v);
