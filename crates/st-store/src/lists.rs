@@ -21,6 +21,10 @@ fn estimate(rows: &[&[Row]]) -> u64 {
     4096 + rows.iter().flat_map(|l| l.iter()).map(row_budget).sum::<u64>()
 }
 
+fn budget_of(rows: &[Row]) -> u64 {
+    rows.iter().map(row_budget).sum()
+}
+
 /// Rewrite every `url` string value (depth <= 20) through `tokenized_url`; true if anything changed.
 pub fn migrate_legacy_urls(v: &mut Value, depth: usize) -> bool {
     if depth > 20 {
@@ -85,6 +89,8 @@ struct BState {
     favorites: Arc<Vec<Row>>,
     history: Arc<Vec<Row>>,
     fav_urls: HashSet<String>,
+    /// Sum of `row_budget` over `favorites`, kept in step with every change so a save does not re-encode them.
+    fav_budget: u64,
 }
 
 /// A merge plan computed off-thread; valid only while the lists it was computed from are unchanged.
@@ -93,6 +99,7 @@ pub struct BookmarkPlan {
     baseline_hist: Arc<Vec<Row>>,
     cand_fav: Arc<Vec<Row>>,
     cand_hist: Arc<Vec<Row>>,
+    cand_fav_budget: u64,
     pub favorites_added: usize,
     pub history_added: usize,
     pub changed: bool,
@@ -118,7 +125,15 @@ impl Bookmarks {
             }
         }
         let fav_urls = favorites.iter().map(|r| r.url.clone()).collect();
-        Bookmarks { files: files.clone(), state: Arc::new(Mutex::new(BState { favorites: Arc::new(favorites), history: Arc::new(history), fav_urls })) }
+        let fav_budget = budget_of(&favorites);
+        let state = BState { favorites: Arc::new(favorites), history: Arc::new(history), fav_urls, fav_budget };
+        Bookmarks { files: files.clone(), state: Arc::new(Mutex::new(state)) }
+    }
+
+    /// The kept sum of favourite budgets (a test hook: it must equal the sum computed from `favorites()`).
+    #[doc(hidden)]
+    pub fn fav_budget(&self) -> u64 {
+        self.state.lock().unwrap().fav_budget
     }
 
     pub fn favorites(&self) -> Arc<Vec<Row>> {
@@ -133,17 +148,21 @@ impl Bookmarks {
         self.state.lock().unwrap().fav_urls.contains(url)
     }
 
-    fn save(&self, fav: &[Row], hist: &[Row]) -> Result<()> {
-        let est = estimate(&[fav, hist]);
+    /// `fav_budget` is the budget of `fav`: the size estimate is that number plus the (at most 60) history rows,
+    /// the same total as encoding every row. The document is built where it is written, from these two lists,
+    /// which are never changed (a later change makes new lists), so the caller does not walk the favourites.
+    fn save(&self, fav: &Arc<Vec<Row>>, fav_budget: u64, hist: &Arc<Vec<Row>>) -> Result<()> {
+        let est = 4096 + fav_budget + budget_of(hist);
         if est > MAX_STORE_BYTES {
             return Err(StoreError::msg(format!(
                 "Favorites and History would exceed the supported {}-byte storage limit",
                 thousands(MAX_STORE_BYTES)
             )));
         }
-        self.files.save(
+        let (fav, hist) = (fav.clone(), hist.clone());
+        self.files.save_deferred(
             "bookmarks",
-            with_schema(vec![("favorites", values(fav)), ("history", values(hist))]),
+            move || with_schema(vec![("favorites", values(&fav)), ("history", values(&hist))]),
             Layout::Pretty,
             MAX_STORE_BYTES,
         )
@@ -160,11 +179,14 @@ impl Bookmarks {
         if g.favorites.len() >= MAX_ROWS {
             return Err(StoreError::msg(format!("Favorites supports at most {} stations", thousands(MAX_ROWS as u64))));
         }
+        let budget = g.fav_budget + row_budget(&row);
         let mut next = (*g.favorites).clone();
         next.push(row.clone());
-        self.save(&next, &g.history)?;
+        let next = Arc::new(next);
+        self.save(&next, budget, &g.history)?;
         g.fav_urls.insert(row.url);
-        g.favorites = Arc::new(next);
+        g.favorites = next;
+        g.fav_budget = budget;
         Ok(())
     }
 
@@ -190,11 +212,14 @@ impl Bookmarks {
             )));
         }
         let n = additions.len();
+        let budget = g.fav_budget + budget_of(&additions);
         let mut next = (*g.favorites).clone();
         next.extend(additions);
-        self.save(&next, &g.history)?;
+        let next = Arc::new(next);
+        self.save(&next, budget, &g.history)?;
         g.fav_urls = have;
-        g.favorites = Arc::new(next);
+        g.favorites = next;
+        g.fav_budget = budget;
         Ok(n)
     }
 
@@ -205,9 +230,13 @@ impl Bookmarks {
             return Ok(());
         }
         let next: Vec<Row> = g.favorites.iter().filter(|r| r.url != url).cloned().collect();
-        self.save(&next, &g.history)?;
+        let gone: u64 = g.favorites.iter().filter(|r| r.url == url).map(row_budget).sum();
+        let budget = g.fav_budget.saturating_sub(gone);
+        let next = Arc::new(next);
+        self.save(&next, budget, &g.history)?;
         g.fav_urls.remove(url);
-        g.favorites = Arc::new(next);
+        g.favorites = next;
+        g.fav_budget = budget;
         Ok(())
     }
 
@@ -229,13 +258,16 @@ impl Bookmarks {
         }
         let mut g = self.state.lock().unwrap();
         let mut changed = false;
+        let mut budget = g.fav_budget;
         let next: Vec<Row> = g
             .favorites
             .iter()
             .map(|r| {
                 if r.url == url && r.favicon.is_empty() {
                     changed = true;
-                    Row { favicon: favicon.to_string(), ..r.clone() }
+                    let stamped = Row { favicon: favicon.to_string(), ..r.clone() };
+                    budget = budget.saturating_sub(row_budget(r)) + row_budget(&stamped);
+                    stamped
                 } else {
                     r.clone()
                 }
@@ -244,8 +276,10 @@ impl Bookmarks {
         if !changed {
             return Ok(());
         }
-        self.save(&next, &g.history)?;
-        g.favorites = Arc::new(next);
+        let next = Arc::new(next);
+        self.save(&next, budget, &g.history)?;
+        g.favorites = next;
+        g.fav_budget = budget;
         Ok(())
     }
 
@@ -257,8 +291,9 @@ impl Bookmarks {
         let mut next: Vec<Row> = g.history.iter().filter(|r| r.url != row.url).cloned().collect();
         next.insert(0, row);
         next.truncate(HISTORY_MAX);
-        self.save(&g.favorites, &next)?;
-        g.history = Arc::new(next);
+        let next = Arc::new(next);
+        self.save(&g.favorites, g.fav_budget, &next)?;
+        g.history = next;
         Ok(())
     }
 
@@ -275,9 +310,9 @@ impl Bookmarks {
 
     /// Plan a backup merge: favourites no-clobber, history prepended and trimmed to 60.
     pub fn prepare_import(&self, favorites: &Value, history: &Value) -> Result<BookmarkPlan> {
-        let (bf, bh) = {
+        let (bf, bh, bf_budget) = {
             let g = self.state.lock().unwrap();
-            (g.favorites.clone(), g.history.clone())
+            (g.favorites.clone(), g.history.clone(), g.fav_budget)
         };
         let mut have: HashSet<String> = bf.iter().map(|r| r.url.clone()).collect();
         if favorites.as_array().is_some_and(|a| a.len() > MAX_ROWS) {
@@ -304,7 +339,8 @@ impl Bookmarks {
         let cand_hist: Vec<Row> = if fresh.is_empty() { (*bh).clone() } else { fresh.iter().chain(bh.iter()).take(HISTORY_MAX).cloned().collect() };
         let cand_fav: Vec<Row> = bf.iter().cloned().chain(additions.iter().cloned()).collect();
         let changed = !additions.is_empty() || !fresh.is_empty();
-        if changed && estimate(&[&cand_fav, &cand_hist]) > MAX_STORE_BYTES {
+        let cand_fav_budget = bf_budget + budget_of(&additions);
+        if changed && 4096 + cand_fav_budget + budget_of(&cand_hist) > MAX_STORE_BYTES {
             return Err(StoreError::msg(format!(
                 "Favorites and History would exceed the supported {}-byte storage limit",
                 thousands(MAX_STORE_BYTES)
@@ -316,6 +352,7 @@ impl Bookmarks {
             changed,
             cand_fav: Arc::new(cand_fav),
             cand_hist: Arc::new(cand_hist),
+            cand_fav_budget,
             baseline_fav: bf,
             baseline_hist: bh,
         })
@@ -336,9 +373,10 @@ impl Bookmarks {
             return Ok(true);
         }
         assert_writable(&self.files, "bookmarks")?;
-        self.save(&plan.cand_fav, &plan.cand_hist)?;
+        self.save(&plan.cand_fav, plan.cand_fav_budget, &plan.cand_hist)?;
         g.fav_urls = plan.cand_fav.iter().map(|r| r.url.clone()).collect();
         g.favorites = plan.cand_fav.clone();
+        g.fav_budget = plan.cand_fav_budget;
         g.history = plan.cand_hist.clone();
         Ok(true)
     }
