@@ -150,6 +150,18 @@ impl LevelHistory {
         self.push_db(rms, pk - rms);
     }
 
+    /// One window tick: the engine's levels as `(rms, peak)` in dB for the two channels, or none. True when the
+    /// picture changed, which is when the window needs a new image; false once the fade to black is complete.
+    pub fn step(&mut self, levels: Option<([f32; 2], [f32; 2])>) -> bool {
+        match levels {
+            Some((rms, peak)) => {
+                self.push_levels(rms, peak);
+                true
+            }
+            None => self.idle(),
+        }
+    }
+
     /// Playing without levels: a black column per tick until 256 have passed; false once nothing changes any more.
     pub fn idle(&mut self) -> bool {
         self.t += 1;

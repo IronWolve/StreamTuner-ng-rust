@@ -42,17 +42,26 @@ impl RootView {
         }
         let scale = now.duration_since(self.viz_last).as_secs_f32() * 1000.0 / TICK_MS;
         self.viz_last = now;
-        match self.app.controller.view.levels {
+        let moved = match self.app.controller.view.levels {
             Some(l) => {
                 self.vu.update([l[0], l[1]], [l[2], l[3]], scale);
-                self.hist.push_levels([l[0], l[1]], [l[2], l[3]]);
+                self.hist.step(Some(([l[0], l[1]], [l[2], l[3]])))
             }
             None => {
                 self.vu.idle(scale);
-                self.hist.idle();
+                self.hist.step(None)
             }
+        };
+        if mode != "spectrogram" {
+            // the picture is not shown now; free it so a later switch back cannot show an old one
+            if let Some(old) = self.hist_img.take() {
+                cx.drop_image(old, Some(window));
+            }
+            return true;
         }
-        if mode == "spectrogram" {
+        // a new picture only when the history moved; the step that finishes the fade is the last one that moves,
+        // so the black picture it builds is drawn, and the ticks after it build and repaint nothing
+        if moved {
             let n = (self.viz_width.round() as usize).clamp(1, HISTORY_COLS);
             if let Some(img) = st_ui::bgra_image(n as u32, HISTORY_ROWS as u32, self.hist.bgra(n)) {
                 if let Some(old) = self.hist_img.replace(img) {
@@ -60,7 +69,7 @@ impl RootView {
                 }
             }
         }
-        true
+        moved
     }
 
     /// The meter: two bars with a gradient that is fixed across the full width and only revealed, plus peak ticks.
