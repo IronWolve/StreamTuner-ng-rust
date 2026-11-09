@@ -35,7 +35,7 @@ Every directory is a small Rust module under `crates/st-providers/src/<id>/`. Re
 commented provider that shows categories, paging, search, resolve, options and extra columns. To add yours:
 
 1. Create `crates/st-providers/src/<id>/mod.rs` implementing `Provider` (metadata, categories, stations, optional
-   resolve), with its recorded responses under `tests/fixtures/` and its tests under `tests/`.
+   resolve).
 2. Add one line to `crates/st-providers/src/registry.rs` (the only place that lists providers) and a `pub mod <id>;`
    line to `crates/st-providers/src/lib.rs`.
 3. Add the new directory to the explicit source allowlist in `.gitignore` if the existing patterns do not cover it
