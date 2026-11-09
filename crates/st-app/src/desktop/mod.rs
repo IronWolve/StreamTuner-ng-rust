@@ -190,6 +190,10 @@ impl RootView {
                     }));
                     menu = menu.item(songs_ui::search_item(&song));
                 }
+                // every station can be looked up, also a saved favorite that has no song
+                if !r.title.trim().is_empty() {
+                    menu = menu.item(songs_ui::station_search_item(&r.title));
+                }
                 let mut menu = menu
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
                         let row = r6.clone();
@@ -722,6 +726,9 @@ impl Render for RootView {
                         let t = text.clone();
                         menu = menu.item(PopupMenuItem::new("Copy playing track").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(t.clone()))));
                         menu = menu.item(songs_ui::search_item(&text));
+                    }
+                    if !row.title.trim().is_empty() {
+                        menu = menu.item(songs_ui::station_search_item(&row.title));
                     }
                     let (u, r2, m2, hp) = (row.url.clone(), row.clone(), me.clone(), row.homepage.clone());
                     menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(u.clone())))).separator().item(PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {

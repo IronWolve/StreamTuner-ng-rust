@@ -295,7 +295,8 @@ impl RootView {
                 .collect();
             let all = items.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
             let url = row.url.clone();
-            let song = row.playing.trim().to_string();
+            // the song that is playing, else the station's name: something to look up
+            let (song, search_text) = (row.playing.trim().to_string(), if row.playing.trim().is_empty() { row.title.trim().to_string() } else { row.playing.trim().to_string() });
             Box::new(move |_w, _cx| {
                 let (all, url) = (all.clone(), url.clone());
                 let grid = div().flex().flex_col().gap_1().children(fields.iter().map(|(k, state)| {
@@ -308,9 +309,9 @@ impl RootView {
                         .child(div().flex_1().min_w(px(0.0)).child(Textarea::new(state).readonly(true).appearance(false).bordered(false).with_size(gpui_kit::component::Size::Size(px(font_px / 0.875)))))
                 }));
                 let mut footer: Vec<AnyElement> = Vec::new();
-                if !song.is_empty() {
-                    let song = song.clone();
-                    footer.push(Button::new("si-search").label("Search the web").tooltip("Search the web for the song that is playing").on_click(move |_, _w, cx| cx.open_url(&super::songs_ui::search_url(&song))).into_any_element());
+                if !search_text.is_empty() {
+                    let (text, tip) = (search_text.clone(), if song.is_empty() { "Search the web for this station" } else { "Search the web for the song that is playing" });
+                    footer.push(Button::new("si-search").label("Search the web").tooltip(tip).on_click(move |_, _w, cx| cx.open_url(&super::songs_ui::search_url(&text))).into_any_element());
                 }
                 Parts {
                     body: grid.into_any_element(),

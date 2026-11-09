@@ -149,8 +149,17 @@ pub(crate) fn plain_text(entries: &[&SongEntry]) -> String {
 /// The "Search the web for this song" menu item: opens the default browser on a search for the song. Used by every
 /// menu that has a song to offer (the player bar, a station row, this window's rows).
 pub(crate) fn search_item(song: &str) -> PopupMenuItem {
-    let url = search_url(song);
-    PopupMenuItem::new("Search the web for this song").on_click(move |_e, _w, cx| cx.open_url(&url))
+    web_search_item("Search the web for this song", song)
+}
+
+/// "Search the web for this station": the same for a station whose song is not known (a saved favorite, for one).
+pub(crate) fn station_search_item(title: &str) -> PopupMenuItem {
+    web_search_item("Search the web for this station", title)
+}
+
+fn web_search_item(label: &'static str, text: &str) -> PopupMenuItem {
+    let url = search_url(text);
+    PopupMenuItem::new(label).on_click(move |_e, _w, cx| cx.open_url(&url))
 }
 
 /// A web search for the song, as an `https` address.
