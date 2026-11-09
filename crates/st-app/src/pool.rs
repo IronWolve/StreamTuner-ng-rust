@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 pub const QUEUE_FULL: &str = "Background queue is full; try again shortly";
@@ -20,7 +21,8 @@ struct State {
 
 pub struct Pool {
     name: &'static str,
-    max_threads: std::sync::atomic::AtomicUsize,
+    /// The live limit; the workers read it too, so lowering it retires the surplus.
+    max_threads: Arc<AtomicUsize>,
     max_queue: usize,
     state: Arc<(Mutex<State>, Condvar)>,
 }
@@ -29,7 +31,7 @@ impl Pool {
     pub fn new(name: &'static str, max_threads: usize) -> Pool {
         Pool {
             name,
-            max_threads: std::sync::atomic::AtomicUsize::new(max_threads),
+            max_threads: Arc::new(AtomicUsize::new(max_threads)),
             max_queue: 128,
             state: Arc::new((Mutex::new(State { queue: BTreeMap::new(), len: 0, threads: 0, idle: 0, stop: false }), Condvar::new())),
         }
@@ -44,21 +46,37 @@ impl Pool {
         }
         g.queue.entry(priority).or_default().push_back(Box::new(job));
         g.len += 1;
-        if g.idle == 0 && g.threads < self.max_threads.load(std::sync::atomic::Ordering::SeqCst) {
-            g.threads += 1;
-            let st = self.state.clone();
-            let name = format!("{}-{}", self.name, g.threads);
-            if std::thread::Builder::new().name(name).spawn(move || worker(st)).is_err() {
-                g.threads -= 1;
-            }
+        if g.idle == 0 && g.threads < self.max_threads.load(Ordering::SeqCst) {
+            self.spawn_locked(&mut g);
         }
         cv.notify_one();
         Ok(())
     }
 
-    /// Resize the pool: new work may use up to `n` threads at once (running threads finish their jobs).
+    /// Start one more worker (the caller holds the lock and has checked the limit); false when the OS refuses.
+    fn spawn_locked(&self, g: &mut State) -> bool {
+        g.threads += 1;
+        let (st, max) = (self.state.clone(), self.max_threads.clone());
+        let name = format!("{}-{}", self.name, g.threads);
+        if std::thread::Builder::new().name(name).spawn(move || worker(st, max)).is_err() {
+            g.threads -= 1;
+            return false;
+        }
+        true
+    }
+
+    /// Resize the pool: at most `n` jobs run at once from the next job on. Running jobs are never interrupted; a
+    /// surplus worker retires when its job ends (or at once if it is idle); raising starts workers for queued jobs.
     pub fn set_max_threads(&self, n: usize) {
-        self.max_threads.store(n.clamp(1, 32), std::sync::atomic::Ordering::SeqCst);
+        let n = n.clamp(1, 32);
+        self.max_threads.store(n, Ordering::SeqCst);
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        let mut want = g.len.saturating_sub(g.idle);
+        while want > 0 && g.threads < n && self.spawn_locked(&mut g) {
+            want -= 1;
+        }
+        cv.notify_all();
     }
 
     pub fn pending(&self) -> usize {
@@ -72,12 +90,21 @@ impl Pool {
     }
 }
 
-fn worker(st: Arc<(Mutex<State>, Condvar)>) {
+fn worker(st: Arc<(Mutex<State>, Condvar)>, max: Arc<AtomicUsize>) {
     let (lock, cv) = &*st;
     loop {
         let job = {
             let mut g = lock.lock().unwrap();
             loop {
+                // A lowered limit is checked here, under the lock, before any job is taken: it covers a worker that just
+                // finished a job and one that was asleep. The limit is at least 1, so another worker always remains.
+                if g.threads > max.load(Ordering::SeqCst) {
+                    g.threads -= 1;
+                    if g.len > 0 {
+                        cv.notify_one(); // the wake-up that reached this worker was meant for a queued job
+                    }
+                    return;
+                }
                 if let Some((&p, _)) = g.queue.iter().find(|(_, q)| !q.is_empty()) {
                     let job = g.queue.get_mut(&p).unwrap().pop_front().unwrap();
                     g.len -= 1;
