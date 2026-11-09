@@ -88,14 +88,18 @@ impl AddStationBody {
                 cx.notify();
                 res
             });
-            if let Err(e) = res {
-                let msg = format!("\u{26a0} Could not save to Local: {e}");
-                self.root.update(cx, |r, cx| {
-                    r.app.controller.set_status(&msg, true, None);
-                    cx.notify();
-                });
+            match res {
+                Ok(()) => window.remove_window(),
+                Err(e) => {
+                    // the dialog stays open with the typed URL, so the save can be tried again
+                    let msg = format!("\u{26a0} Could not save to Local: {e}");
+                    set_problem(&self.problem, &msg, cx);
+                    self.root.update(cx, |r, cx| {
+                        r.app.controller.set_status(&msg, true, None);
+                        cx.notify();
+                    });
+                }
             }
-            window.remove_window();
         }
     }
 }
