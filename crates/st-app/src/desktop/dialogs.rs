@@ -199,30 +199,35 @@ impl RootView {
         // the app's logo, decoded once and kept for later openings
         static LOGO_IMAGE: std::sync::OnceLock<Option<std::sync::Arc<RenderImage>>> = std::sync::OnceLock::new();
         let logo = LOGO_IMAGE.get_or_init(|| st_ui::wallpaper::render_image_from_bytes(crate::selftest::LOGO)).clone();
-        let spec = self.dialog_spec("about", "About", (480.0, 500.0), (360.0, 400.0));
+        let spec = self.dialog_spec("about", "About", (480.0, 440.0), (360.0, 380.0));
         dialogwin::open(cx, spec, move |_window, _cx| -> Builder {
             Box::new(move |_w, cx| {
                 let t = tokens(cx).clone();
                 Parts {
                     body: div()
+                        .w_full()
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_2()
-                        .children(logo.clone().map(|img| gpui_kit::img(ImageSource::Render(img)).w(px(112.0)).h(px(112.0)).flex_none().object_fit(ObjectFit::Contain)))
+                        .gap_1()
+                        .children(logo.clone().map(|img| div().mb_2().child(gpui_kit::img(ImageSource::Render(img)).w(px(128.0)).h(px(128.0)).flex_none().object_fit(ObjectFit::Contain))))
                         .child(
                             div()
+                                .w_full()
                                 .flex()
                                 .flex_row()
+                                .justify_center()
                                 .items_baseline()
-                                .gap_1()
-                                .child(div().text_size(px(20.0)).font_weight(FontWeight::BOLD).text_color(color([80, 230, 150])).child(identity::APP_NAME))
-                                .child(div().child(identity::VERSION)),
+                                .gap_2()
+                                .child(div().text_size(px(22.0)).font_weight(FontWeight::BOLD).text_color(color([80, 230, 150])).child(identity::APP_NAME))
+                                .child(div().text_color(t.dim).child(identity::VERSION)),
                         )
-                        .child("A modern internet-radio browser.")
-                        .child("Audio by libmpv \u{b7} built in Rust \u{b7} stations from RadioBrowser.")
-                        .child(div().flex().flex_row().gap_1().child("Ported & reimagined by").child(div().font_weight(FontWeight::BOLD).child("IronWolve")))
-                        .child(div().id("about-link").text_color(t.lit).child("github.com/IronWolve/StreamTuner-ng").on_click(|_, _w, cx| cx.open_url("https://github.com/IronWolve/StreamTuner-ng")))
+                        .child(div().w_full().text_center().child("A modern internet-radio browser."))
+                        .child(div().my_2().w(px(200.0)).h(px(1.0)).bg(t.grid))
+                        .child(div().w_full().text_center().text_color(t.dim).child("Audio by libmpv \u{b7} built in Rust"))
+                        .child(div().w_full().text_center().text_color(t.dim).child("Stations from RadioBrowser"))
+                        .child(div().w_full().mt_2().flex().flex_row().justify_center().gap_1().child("Ported & reimagined by").child(div().font_weight(FontWeight::BOLD).child("IronWolve")))
+                        .child(div().w_full().flex().flex_row().justify_center().child(div().id("about-link").text_color(t.lit).hover(|h| h.underline()).cursor_pointer().child("github.com/IronWolve/StreamTuner-ng").on_click(|_, _w, cx| cx.open_url("https://github.com/IronWolve/StreamTuner-ng"))))
                         .into_any_element(),
                     footer: Some(buttons(vec![close_button("ab-close").into_any_element()])),
                 }
