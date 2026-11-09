@@ -2037,10 +2037,10 @@ impl Controller {
         self.io.set_max_threads(n);
     }
 
-    /// Options, Cache & Data tab: how many seconds of a station are collected before it plays (and after a dropout).
+    /// Options, Cache & Data tab: how many seconds of a station are collected before it starts playing (0 = at once).
     pub fn set_buffer_secs(&mut self, secs: u32) {
-        let secs = secs.clamp(1, st_player::MAX_BUFFER_SECS);
-        let _ = self.d.settings.set("stream_buffer_secs", Value::Number(secs.into()));
+        let secs = secs.min(st_player::MAX_BUFFER_SECS);
+        let _ = self.d.settings.set("stream_preroll_secs", Value::Number(secs.into()));
         self.d.player.set_buffer_secs(secs);
     }
 

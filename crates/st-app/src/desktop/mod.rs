@@ -444,11 +444,7 @@ impl RootView {
             }
             TableEvent::ColumnsChanged => self.save_column_widths(cx),
             TableEvent::Clicked(r) => {
-                // {title}  ·  {bitrate}k {codec}  ·  {url}, the bitrate part only when known, the URL redacted
-                let codec = r.format.replace("audio/", "");
-                let bc = if r.bitrate > 0 { format!("{}k {}", r.bitrate, codec).trim().to_string() } else { String::new() };
-                let parts = [r.title.clone(), bc, st_core::security::redact_url(&r.url)];
-                let text = parts.iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  \u{b7}  ");
+                let text = selected_row_text(r);
                 self.app.controller.set_status(&text, false, None);
                 cx.notify();
             }
@@ -1090,3 +1086,15 @@ fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
 
 #[allow(dead_code)]
 fn _row_unused(_: &Row) {}
+
+/// What the status bar says when a station is clicked: `{title}  ·  {bitrate}k {codec}  ·  {url}`, the bitrate part only
+/// when it is known. The address is shown as it is saved, as in the original (the URL column and Copy URL show it
+/// redacted).
+fn selected_row_text(r: &Row) -> String {
+    let codec = r.format.replace("audio/", "");
+    let bc = if r.bitrate > 0 { format!("{}k {}", r.bitrate, codec).trim().to_string() } else { String::new() };
+    [r.title.clone(), bc, r.url.clone()].iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  \u{b7}  ")
+}
+
+#[cfg(test)]
+include!("mod.tests.rs");

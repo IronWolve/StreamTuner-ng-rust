@@ -24,24 +24,28 @@ pub struct EngineConfig {
     pub ca_file: Option<PathBuf>,
     /// The `User-Agent` of the engine's own stream requests (the app passes its one agent).
     pub user_agent: Option<String>,
-    /// Seconds of a stream to collect before it starts and again after a dropout; 0 means `DEFAULT_BUFFER_SECS`.
+    /// Seconds of a stream to collect before it starts playing; 0 (the default) starts at once.
     pub buffer_secs: u32,
 }
 
-pub const DEFAULT_BUFFER_SECS: u32 = 5;
+pub const DEFAULT_BUFFER_SECS: u32 = 0;
 pub const MAX_BUFFER_SECS: u32 = 30;
+/// After a dropout the engine always collects at least this much before it resumes, so a thin connection does not
+/// stutter on and off.
+pub const REBUFFER_SECS: u32 = 3;
 
-/// The engine settings that make up the stream buffer for `secs` seconds (0 = the default): playback waits until that
-/// much is collected, at the start and after a dropout, instead of stuttering through a thin buffer; the engine keeps
-/// 10 seconds more than that ahead when the server sends faster than real time; the sound output holds half a second,
-/// which carries it over a moment when the computer is busy.
-pub fn buffer_options(secs: u32) -> Vec<(&'static str, String)> {
-    let secs = if secs == 0 { DEFAULT_BUFFER_SECS } else { secs.clamp(1, MAX_BUFFER_SECS) };
+/// The engine settings for a pre-roll of `preroll` seconds (0 = none). With a pre-roll a station waits until that much
+/// of it is collected before the sound starts, which gives a cushion against skipping; without one it starts at once.
+/// Either way the engine keeps 10 seconds more than it waits for ahead when the server sends faster than real time, and
+/// the sound output holds half a second, which carries it over a moment when the computer is busy.
+pub fn buffer_options(preroll: u32) -> Vec<(&'static str, String)> {
+    let preroll = preroll.min(MAX_BUFFER_SECS);
+    let wait = preroll.max(REBUFFER_SECS);
     vec![
-        ("cache-pause-initial", "yes".into()),
-        ("cache-pause-wait", secs.to_string()),
-        ("demuxer-readahead-secs", (secs + 10).to_string()),
-        ("cache-secs", (secs + 10).to_string()),
+        ("cache-pause-initial", if preroll > 0 { "yes" } else { "no" }.into()),
+        ("cache-pause-wait", wait.to_string()),
+        ("demuxer-readahead-secs", (wait + 10).to_string()),
+        ("cache-secs", (wait + 10).to_string()),
         ("demuxer-max-bytes", "16MiB".into()),
         ("audio-buffer", "0.5".into()),
     ]
