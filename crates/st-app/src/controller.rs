@@ -135,6 +135,12 @@ struct BgJob {
     cancel: CancelToken,
 }
 
+/// The rows without a repeated address (the first of each is kept, in order).
+fn dedup_rows(rows: Vec<Row>) -> Vec<Row> {
+    let mut seen: HashSet<String> = HashSet::with_capacity(rows.len());
+    rows.into_iter().filter(|r| seen.insert(r.url.clone())).collect()
+}
+
 /// A "Reload all" run: the saved lists still to refresh, those queued or running, and the counts for the status line.
 struct ReloadAll {
     /// (feed, category, refresh the feed's categories too)
@@ -177,6 +183,9 @@ struct LoadHandle {
     search: Option<String>,
     retain: bool,
     cacheable: bool,
+    /// The addresses already taken in this load: a station that a later page lists again (Shoutcast lists one under
+    /// each of its genres) is shown once, as in the original.
+    seen: HashSet<String>,
 }
 
 /// Everything the controller is built from; tests pass fakes.
@@ -743,7 +752,7 @@ impl Controller {
         let cancel = CancelToken::new();
         let meta = self.meta(cid);
         let (ps, pb) = meta.as_ref().map_or((None, None), |m| (m.page_size, m.page_batch_size));
-        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none() });
+        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), seen: HashSet::new() });
         self.view.loading = true;
         self.view.can_cancel = true;
         self.view.can_retry = false;
@@ -1672,7 +1681,8 @@ impl Controller {
                 match hit {
                     Some((rows, age)) => {
                         let stamp = Stamp::aged(age);
-                        let arc = Arc::new(rows);
+                        // lists saved by earlier versions may repeat a station
+                        let arc = Arc::new(dedup_rows(rows));
                         self.mem.put(&cid, &cat, arc.clone(), stamp);
                         self.view.rows = arc.clone();
                         self.view.rows_rev += 1;
@@ -1733,6 +1743,9 @@ impl Controller {
             return;
         }
         let (retain, cacheable, category, search) = (l.retain, l.cacheable, l.category.clone(), l.search.clone());
+        if let Some(l) = self.load.as_mut() {
+            rows.retain(|r| l.seen.insert(r.url.clone()));
+        }
         if cid == FAVORITES {
             self.overlay_songs(&mut rows);
         }
@@ -1744,7 +1757,8 @@ impl Controller {
             return;
         }
         let mut capped = false;
-        if !rows.is_empty() {
+        // the last page may hold only stations already listed: the list collected so far still has to be shown
+        if !rows.is_empty() || (last && !retain && self.live_buf.len() != self.view.rows.len()) {
             if retain {
                 self.retain_buf.extend(rows);
                 if self.retain_buf.len() > DISPLAY_CAP {

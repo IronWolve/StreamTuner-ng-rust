@@ -40,7 +40,7 @@ mod traymenu;
 mod viz_ui;
 mod wallpaper;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, ReloadAll, OpenOptions, FocusSearch, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, ReloadAll, OpenOptions, FocusSearch, SearchAllSources, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -675,7 +675,7 @@ impl Render for RootView {
             .child(div().flex_1().child(Input::new(&self.search).cleanable(true)))
             .child({
                 let (me, cur) = (cx.entity(), self.search_scope);
-                Button::new("scope").label(scope_label).dropdown_menu(move |menu: PopupMenu, _w, _cx| {
+                Button::new("scope").label(format!("{scope_label} \u{25be}")).tooltip("Where to search \u{2014} Loaded list: filter what is shown. This source: this feed's own search. All sources: every feed that can search (Ctrl+Shift+F)").dropdown_menu(move |menu: PopupMenu, _w, _cx| {
                     let mut menu = menu;
                     for (label, sc) in [("Loaded list", Scope::Loaded), ("This source", Scope::ThisSource), ("All sources", Scope::AllSources)] {
                         let me = me.clone();
@@ -935,6 +935,14 @@ impl Render for RootView {
                     s.select_all(w, cx);
                 });
             }))
+            .on_action(cx.listener(|this, _: &SearchAllSources, w, cx| {
+                // straight to a search of every feed that can search: scope set, box focused, text kept
+                this.set_scope(Scope::AllSources, w, cx);
+                this.search.update(cx, |s, cx| {
+                    s.focus(w, cx);
+                    s.select_all(w, cx);
+                });
+            }))
             .on_action(cx.listener(|this, _: &ToggleFavorite, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
                     this.toggle_favorite_row(&r);
@@ -1014,6 +1022,7 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-r", ReloadCurrent, None),
             KeyBinding::new("ctrl-,", OpenOptions, None),
             KeyBinding::new("ctrl-f", FocusSearch, None),
+            KeyBinding::new("ctrl-shift-f", SearchAllSources, None),
             KeyBinding::new("ctrl-d", ToggleFavorite, None),
             KeyBinding::new("ctrl-.", StopPlayback, None),
             KeyBinding::new("ctrl-space", TogglePlay, None),
