@@ -19,6 +19,8 @@ use st_theme::Theme;
 use st_ui::{tokens, Tokens};
 
 const TABS: [&str; 5] = ["Plugins", "Themes", "General", "Tray", "Cache & Data"];
+/// The index of "Cache & Data" in `TABS`.
+const DATA_TAB: usize = 4;
 
 const TRAY_ICONS: [(&str, &str, &str); 6] = [("note", "\u{1f3b5}", "Music note"), ("notes", "\u{1f3b6}", "Music notes"), ("speaker", "\u{1f50a}", "Speaker"), ("radio", "\u{1f4fb}", "Radio"), ("headphones", "\u{1f3a7}", "Headphones"), ("antenna", "\u{1f4e1}", "Broadcast")];
 
@@ -34,6 +36,47 @@ pub struct OptionsView {
     threads: Entity<SliderState>,
     buffer: Entity<SliderState>,
     scroll: ScrollHandle,
+    /// What the Cache & Data tab shows: measured off the UI thread when the tab opens and after a clear or an import, never
+    /// while painting. `None` until the first measurement is back.
+    usage: Option<Usage>,
+    usage_seq: u64,
+}
+
+/// The sizes the Cache & Data tab reports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Usage {
+    /// Bytes of the files directly in `cache/`.
+    cache: u64,
+    /// Bytes of the files directly in `icons/`.
+    icons: u64,
+    /// Bytes of everything under the data folder.
+    total: u64,
+    /// Station-cache files (`cache/*.json`).
+    files: usize,
+}
+
+/// Measure the data folder: one directory listing each of `cache/` and `icons/` and a walk of the whole folder.
+fn measure(data_dir: &std::path::Path) -> Usage {
+    fn files_in(p: &std::path::Path) -> Vec<std::fs::DirEntry> {
+        std::fs::read_dir(p).map(|rd| rd.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+    fn file_bytes(entries: &[std::fs::DirEntry]) -> u64 {
+        entries.iter().filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()
+    }
+    let cache = files_in(&data_dir.join("cache"));
+    Usage {
+        cache: file_bytes(&cache),
+        icons: file_bytes(&files_in(&data_dir.join("icons"))),
+        total: dir_total(data_dir),
+        files: cache.iter().filter(|e| e.path().extension().is_some_and(|x| x == "json")).count(),
+    }
+}
+
+fn usage_text(u: Option<Usage>) -> String {
+    match u {
+        Some(u) => format!("Station cache: {}  ({} files)\nIcon cache: {}\nTotal: {}", mb(u.cache), u.files, mb(u.icons), mb(u.total)),
+        None => "Measuring\u{2026}".to_string(),
+    }
 }
 
 /// The tallest a dropdown list may be: most of the window, so long lists (themes, fonts) show many entries at once.
@@ -127,8 +170,16 @@ impl OptionsView {
                     break;
                 };
                 if now != seen {
+                    let finished = seen.0 && !now.0;
                     seen = now;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    let updated = this.update(cx, |t, cx| {
+                        // an import changes what is on disk
+                        if finished && t.tab == DATA_TAB {
+                            t.refresh_usage(cx);
+                        }
+                        cx.notify();
+                    });
+                    if updated.is_err() {
                         break;
                     }
                 }
@@ -137,7 +188,25 @@ impl OptionsView {
         .detach();
         // the listen key is saved when the window goes, however it is closed
         cx.on_release(|this, cx| this.flush_key(cx)).detach();
-        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, buffer, scroll: ScrollHandle::new() }
+        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, buffer, scroll: ScrollHandle::new(), usage: None, usage_seq: 0 }
+    }
+
+    /// Measure the data folder on a background thread and show the result when it is back. A newer request supersedes an
+    /// older one that is still running.
+    fn refresh_usage(&mut self, cx: &mut Context<Self>) {
+        let data_dir = self.root.read(cx).app.themes_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        self.usage_seq += 1;
+        let seq = self.usage_seq;
+        cx.spawn(async move |this, cx| {
+            let usage = cx.background_executor().spawn(async move { measure(&data_dir) }).await;
+            let _ = this.update(cx, |t, cx| {
+                if t.usage_seq == seq {
+                    t.usage = Some(usage);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Save a changed listen key without a view context (the window is closing).
@@ -222,23 +291,26 @@ impl OptionsView {
                             .items_center()
                             .gap_3()
                             .child(div().size(px(9.0)).rounded_full().bg(dot))
-                            .child(div().flex_1().child(Checkbox::new(SharedString::from(format!("en-{id}"))).label(m.title.clone()).checked(enabled).on_click(cx.listener(move |_this, _on: &bool, _w, cx| {
-                                h1.set_enabled(&i1, !h1.is_enabled(&i1));
+                            .child(div().flex_1().child(Checkbox::new(SharedString::from(format!("en-{id}"))).label(m.title.clone()).checked(enabled).on_click(cx.listener(move |_this, on: &bool, _w, cx| {
+                                // the box is drawn from the last render: store the state it asks for and redraw this window
+                                h1.set_enabled(&i1, *on);
                                 r1.update(cx, |r, cx| {
                                     r.app.controller.refresh_services();
                                     cx.notify();
                                 });
+                                cx.notify();
                             }))))
-                            .child(Checkbox::new(SharedString::from(format!("ic-{id}"))).label("icons").checked(icons).tooltip("Load each station's icon from its stream when available (if possible). Off = just this service's logo for every station \u{2014} handy on huge directories.").on_click(cx.listener(move |_this, _on: &bool, _w, _cx| {
-                                let k = format!("stream_icons_{i2}");
-                                let _ = h3.set(&k, Value::Bool(!h3.get_bool(&k, true)));
+                            .child(Checkbox::new(SharedString::from(format!("ic-{id}"))).label("icons").checked(icons).tooltip("Load each station's icon from its stream when available (if possible). Off = just this service's logo for every station \u{2014} handy on huge directories.").on_click(cx.listener(move |_this, on: &bool, _w, cx| {
+                                let _ = h3.set(&format!("stream_icons_{i2}"), Value::Bool(*on));
+                                cx.notify();
                             })))
-                            .child(Checkbox::new(SharedString::from(format!("sb-{id}"))).label("Show in sidebar").checked(visible).disabled(!enabled).on_click(cx.listener(move |_this, _on: &bool, _w, cx| {
-                                h2.set_visible(&i3, !h2.is_visible(&i3));
+                            .child(Checkbox::new(SharedString::from(format!("sb-{id}"))).label("Show in sidebar").checked(visible).disabled(!enabled).on_click(cx.listener(move |_this, on: &bool, _w, cx| {
+                                h2.set_visible(&i3, *on);
                                 r2.update(cx, |r, cx| {
                                     r.app.controller.refresh_services();
                                     cx.notify();
                                 });
+                                cx.notify();
                             })))
                             .child(Button::new(SharedString::from(format!("log-{id}"))).label("View Log").small().on_click(cx.listener(move |_this, _e, window, cx| {
                                 let (i, tt) = (i4.clone(), title.clone());
@@ -457,9 +529,6 @@ impl OptionsView {
     fn data_tab(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let r = self.root.read(cx);
         let data_dir = r.app.themes_dir.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-        let (cache, icons) = r.app.controller.disk_usage();
-        let total = dir_total(&data_dir);
-        let files = std::fs::read_dir(data_dir.join("cache")).map(|rd| rd.filter_map(Result::ok).filter(|e| e.path().extension().is_some_and(|x| x == "json")).count()).unwrap_or(0);
         let mode = r.app.controller.deps().settings.get_str("station_icon_mode", "small");
         let mode = if ["off", "full", "small"].contains(&mode.as_str()) { mode } else { "small".to_string() };
         let threads = r.app.controller.deps().settings.get_int("io_threads", 4).clamp(4, 20);
@@ -485,7 +554,7 @@ impl OptionsView {
                 r5.update(cx, |_, cx| cx.reveal_path(&d));
             }))))
             .child(heading("Disk usage"))
-            .child(div().text_color(t.dim).child(format!("Station cache: {}  ({} files)\nIcon cache: {}\nTotal: {}", mb(cache), files, mb(icons), mb(total))))
+            .child(div().text_color(t.dim).child(usage_text(self.usage)))
             .child(heading("Station icons"))
             .child(div().flex().flex_row().gap_2().child(seg("ic-off", "Off", "off", &mode, cx)).child(seg("ic-on", "On", "full", &mode, cx)).child(seg("ic-small", "Downscaled", "small", &mode, cx)))
             .child(hint(t, "Off \u{2014} use each service's own logo (no station-icon fetching). On \u{2014} cache a larger PNG icon (up to 1024 pixels). Downscaled \u{2014} cache a 64-pixel thumbnail (keeps the art at a fraction of the disk; a little one-time CPU per icon). Applies to newly-fetched icons \u{2014} use Clear icon cache below to re-fetch existing ones at the new size."))
@@ -504,6 +573,7 @@ impl OptionsView {
                     .child(Button::new("clr-cache").label("Clear station cache").on_click(cx.listener(move |this, _e, _w, cx| {
                         let n = r1.update(cx, |r, _| r.app.controller.clear_station_cache());
                         this.set_data_msg(format!("Cleared {} station-cache file(s).", st_core::compat::thousands(n as u64)), cx);
+                        this.refresh_usage(cx);
                     })))
                     .child(Button::new("clr-icons").label("Clear icon cache").on_click(cx.listener(move |this, _e, _w, cx| {
                         let n = r2.update(cx, |r, cx| {
@@ -512,6 +582,7 @@ impl OptionsView {
                             n
                         });
                         this.set_data_msg(format!("Cleared {} icon-cache file(s).", st_core::compat::thousands(n as u64)), cx);
+                        this.refresh_usage(cx);
                     }))),
             )
             .child(hint(t, "Cached station lists make relaunch instant; clearing just re-fetches them."))
@@ -587,6 +658,10 @@ impl Render for OptionsView {
             .gap_2()
             .child(TabBar::new("opt-tabs").underline().selected_index(self.tab).on_click(cx.listener(|this, ix: &usize, _w, cx| {
                 this.tab = *ix;
+                // opening the tab measures the folder once; the paint only shows the last result
+                if this.tab == DATA_TAB {
+                    this.refresh_usage(cx);
+                }
                 cx.notify();
             })).children(TABS.iter().map(|l| Tab::new().label(*l))))
             .child(
@@ -597,3 +672,6 @@ impl Render for OptionsView {
             )
     }
 }
+
+#[cfg(test)]
+include!("options.tests.rs");
