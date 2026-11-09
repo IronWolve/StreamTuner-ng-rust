@@ -20,6 +20,7 @@ use st_core::security::redact_url;
 use st_core::Row;
 use st_ui::tokens;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 
 const ROW_H: f32 = 30.0;
@@ -210,10 +211,35 @@ fn successor_key(lines: &[Line], entries: &[SongEntry], line: usize) -> Option<E
     lines.iter().skip(line + 1).find_map(key).or_else(|| lines.iter().take(line).rev().find_map(key))
 }
 
+/// The lines for a snapshot held oldest first, listed newest first: a heading starts each day, and an entry line holds
+/// the entry's index in the snapshot. Only the entries that match the filter words are listed.
+fn build_lines(entries: &[SongEntry], words: &[String], today: &str) -> Vec<Line> {
+    let mut lines: Vec<Line> = Vec::new();
+    let mut day_now = String::new();
+    let mut heading_at: Option<usize> = None;
+    for (i, e) in entries.iter().enumerate().rev() {
+        if !entry_matches(e, words) {
+            continue;
+        }
+        let (day, _) = local_parts(e.at);
+        if day != day_now || heading_at.is_none() {
+            day_now = day.clone();
+            heading_at = Some(lines.len());
+            lines.push(Line::Heading { label: day_label(&day, today), count: 0 });
+        }
+        if let Some(Line::Heading { count, .. }) = heading_at.and_then(|h| lines.get_mut(h)) {
+            *count += 1;
+        }
+        lines.push(Line::Entry(i));
+    }
+    lines
+}
+
 pub struct SongHistoryView {
     root: Entity<RootView>,
-    /// The history as it was last read from the controller, newest first.
-    entries: Vec<SongEntry>,
+    /// The history as it was last read from the controller: the controller's own list, shared, oldest first. The
+    /// lines list it newest first, and an entry line holds the entry's index in this list.
+    entries: Arc<Vec<SongEntry>>,
     rev: u64,
     filter: Entity<InputState>,
     words: Vec<String>,
@@ -232,7 +258,7 @@ pub struct SongHistoryView {
 
 impl SongHistoryView {
     /// Built while the main view is still being updated: the history comes in as an argument, the root is read later.
-    pub fn new(root: Entity<RootView>, entries: Vec<SongEntry>, rev: u64, window: &mut Window, cx: &mut Context<Self>) -> SongHistoryView {
+    pub fn new(root: Entity<RootView>, entries: Arc<Vec<SongEntry>>, rev: u64, window: &mut Window, cx: &mut Context<Self>) -> SongHistoryView {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by artist, title or station"));
         cx.subscribe(&filter, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -261,7 +287,7 @@ impl SongHistoryView {
             return;
         }
         let keep = keep.or_else(|| self.selected_entry().map(entry_key));
-        self.entries = self.root.read(cx).app.controller.song_history.clone();
+        self.entries = self.root.read(cx).app.controller.song_history.snapshot();
         self.rev = rev;
         self.rebuild_keeping(keep, cx);
     }
@@ -276,25 +302,7 @@ impl SongHistoryView {
     /// still shows it.
     fn rebuild_keeping(&mut self, keep: Option<EntryKey>, cx: &mut Context<Self>) {
         let (today, _) = local_parts(now_secs());
-        let mut lines: Vec<Line> = Vec::new();
-        let mut day_now = String::new();
-        let mut heading_at: Option<usize> = None;
-        for (i, e) in self.entries.iter().enumerate() {
-            if !entry_matches(e, &self.words) {
-                continue;
-            }
-            let (day, _) = local_parts(e.at);
-            if day != day_now || heading_at.is_none() {
-                day_now = day.clone();
-                heading_at = Some(lines.len());
-                lines.push(Line::Heading { label: day_label(&day, &today), count: 0 });
-            }
-            if let Some(Line::Heading { count, .. }) = heading_at.and_then(|h| lines.get_mut(h)) {
-                *count += 1;
-            }
-            lines.push(Line::Entry(i));
-        }
-        self.lines = lines;
+        self.lines = build_lines(&self.entries, &self.words, &today);
         self.selected = keep.and_then(|k| line_of(&self.lines, &self.entries, &k));
         cx.notify();
     }
@@ -701,7 +709,7 @@ impl Render for SongHistoryView {
 impl RootView {
     /// View, Song history...: the window above.
     pub(crate) fn song_history_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let entries = self.app.controller.song_history.clone();
+        let entries = self.app.controller.song_history.snapshot();
         let rev = self.app.controller.song_rev;
         let me = cx.entity();
         let mut spec = self.dialog_spec("song-history", "Song History", (860.0, 560.0), (560.0, 320.0));
