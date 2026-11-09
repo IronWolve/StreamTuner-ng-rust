@@ -22,13 +22,25 @@ use st_store::lists::{Bookmarks, LocalStations};
 use st_store::secrets::Secrets;
 use st_store::settings::Settings;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const LISTENERS_CATEGORY: &str = "\u{2605} With Listeners";
 const DISPLAY_CAP: usize = 100_000;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
+/// The most rows one result message carries. A provider that does not page answers with its whole directory in one
+/// call; the worker cuts that into messages this size so the window applies it in steps (see `pump`).
+const SLICE: usize = 2_000;
+/// One `pump` applies about this many rows (a message that is not a list counts as one) and then stops, so a long
+/// queue of results reaches the window over several ticks instead of in one. A message is never split.
+const ROW_BUDGET: usize = 10_000;
+/// ... or stops once this much time has passed, whichever comes first. The rest stays in the channel, in order.
+const PUMP_BUDGET: Duration = Duration::from_millis(8);
+/// Results waiting for `pump`: a worker that finishes while this many are queued waits for room on its own thread
+/// (holding its pool slot), so a window that is busy slows the workers down instead of piling results up (plan 9.3).
+/// Only worker threads ever send; the window's thread only receives, so a full queue can never block it.
+const RESULT_QUEUE: usize = 128;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long each start-up message about a preserved data file stays up before the next one.
 const STARTUP_NOTE_HOLD: Duration = Duration::from_secs(8);
@@ -221,7 +233,7 @@ pub struct Deps {
 
 pub struct Controller {
     d: Deps,
-    tx: Sender<Event>,
+    tx: SyncSender<Event>,
     rx: Receiver<Event>,
     work: Pool,
     playback: Pool,
@@ -237,6 +249,11 @@ pub struct Controller {
     retain_buf: Vec<Row>,
     /// Rows of a live load not yet published in full (published geometrically, see `on_page`).
     live_buf: Vec<Row>,
+    /// `view.rows_rev` when the running `pump` began: a list made after that has not been seen by the window yet.
+    pump_rows_rev: u64,
+    /// Rows the last `pump` applied, and the page messages applied so far (test hooks).
+    last_pump_rows: usize,
+    pages_applied: u64,
     /// Where the user has been: (service, category), with the mouse's back and forward buttons moving along it.
     nav: Vec<(String, String)>,
     nav_pos: usize,
@@ -340,7 +357,7 @@ fn no_engine_text(why: &str) -> String {
 
 impl Controller {
     pub fn new(d: Deps) -> Controller {
-        let (tx, rx) = channel();
+        let (tx, rx) = sync_channel(RESULT_QUEUE);
         let io_threads = d.settings.get_int("io_threads", 4).clamp(1, 32) as usize;
         let volume = d.settings.get_int("volume", 70).clamp(0, 100) as u8;
         let normalize = d.settings.get_bool("normalize", false);
@@ -403,6 +420,9 @@ impl Controller {
             load: None,
             retain_buf: Vec::new(),
             live_buf: Vec::new(),
+            pump_rows_rev: 0,
+            last_pump_rows: 0,
+            pages_applied: 0,
             nav: Vec::new(),
             nav_pos: 0,
             nav_suppress: false,
@@ -894,7 +914,22 @@ impl Controller {
                 }
                 sent_any = true;
                 let more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
-                let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows, status: r.status, message: r.message.clone(), errors: r.errors.clone(), complete: r.complete, last: !more, retrying: false });
+                // a long answer goes out in slices that read like pages the provider itself cut: `complete` is the call's
+                // on every slice, the errors ride on the first (`on_page` collects them once), and only the final slice
+                // of the final call says `last`
+                let mut rest = rows.into_iter();
+                let mut errors = r.errors.clone();
+                loop {
+                    let slice: Vec<Row> = rest.by_ref().take(SLICE).collect();
+                    let end = rest.len() == 0;
+                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: slice, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete, last: end && !more, retrying: false });
+                    if end {
+                        break;
+                    }
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                }
                 if !more {
                     return;
                 }
@@ -1701,7 +1736,8 @@ impl Controller {
 
     // ------------------------------------------------------------------ event handling
 
-    /// Drain finished background work; true when anything on screen changed.
+    /// Apply finished background work, at most `ROW_BUDGET` rows or `PUMP_BUDGET` of time per call (the rest waits in
+    /// order for the next one); true when anything on screen changed.
     pub fn pump(&mut self) -> bool {
         let mut changed = self.sync_engine();
         if let Some(t) = self.status_expires {
@@ -1711,10 +1747,18 @@ impl Controller {
                 changed = true;
             }
         }
+        // a long queue (a big directory arrives as many slices) is applied in steps: what is left waits for the next tick
+        self.pump_rows_rev = self.view.rows_rev;
+        let (started, mut rows_done) = (Instant::now(), 0usize);
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
+            rows_done += self.weight(&ev);
             self.handle(ev);
+            if rows_done >= ROW_BUDGET || started.elapsed() >= PUMP_BUDGET {
+                break;
+            }
         }
+        self.last_pump_rows = rows_done;
         if self.all.as_ref().is_some_and(|a| a.rows.len() != self.view.rows.len() && a.last_publish.elapsed() >= ALL_PUBLISH_STALE) {
             self.publish_all_rows();
             changed = true;
@@ -1752,6 +1796,17 @@ impl Controller {
             }
         }
         changed
+    }
+
+    /// What applying a message costs the window, in rows; a page of a load that is no longer the open one is dropped
+    /// at once and counts as one, as does everything that is not a list.
+    fn weight(&self, ev: &Event) -> usize {
+        match ev {
+            Event::Page { token, rows, .. } if self.load.as_ref().is_some_and(|l| l.token.job == token.job) => rows.len().max(1),
+            Event::RowsDisk { hit: Some((rows, _)), .. } => rows.len().max(1),
+            Event::AllPage { rows, .. } | Event::BgDone { rows, .. } => rows.len().max(1),
+            _ => 1,
+        }
     }
 
     fn handle(&mut self, ev: Event) {
@@ -1835,6 +1890,7 @@ impl Controller {
                 }
             }
             Event::Page { token, cid, rows, status, message, errors, complete, last, retrying } => {
+                self.pages_applied += 1;
                 self.on_page(token, cid, rows, status, message, errors, complete, last, retrying);
                 if self.ra.is_some() && last {
                     // the open list is loaded: its feed's other lists may go now, and a run that has nothing left
@@ -1923,8 +1979,13 @@ impl Controller {
                 let published = self.view.rows.len();
                 let grown = self.live_buf.len().saturating_sub(published);
                 if published == 0 || grown >= (published / 8).max(1000) || last {
+                    // lists made in one pump reach the window as one change: it extends its table from where it stood
+                    // before the first of them, not from the one before the last (which it never saw)
+                    let chained = self.view.rows_append_rev == self.view.rows_rev && self.view.rows_rev > self.pump_rows_rev;
                     self.view.rows = Arc::new(self.live_buf.clone());
-                    self.view.rows_append_base = published;
+                    if !chained {
+                        self.view.rows_append_base = published;
+                    }
                     self.view.rows_rev += 1;
                     self.view.rows_append_rev = self.view.rows_rev;
                     self.view.notice.clear();
@@ -2494,6 +2555,8 @@ impl Controller {
             d.close();
         }
         self.cancel_load();
+        // nothing reads the results from here on: dropping the receiver lets a worker waiting for room go on its way
+        self.rx = sync_channel(1).1;
         self.d.player.stop();
         self.d.player.shutdown();
         if self.song_rev > 0 {
@@ -2507,6 +2570,18 @@ impl Controller {
         self.playback.shutdown();
         self.cache.shutdown();
         self.io.shutdown();
+    }
+
+    /// Test hook: the rows the last `pump` applied (it stops at `ROW_BUDGET`, or earlier on time).
+    #[doc(hidden)]
+    pub fn last_pump_rows(&self) -> usize {
+        self.last_pump_rows
+    }
+
+    /// Test hook: the page messages of live loads handled so far, stale ones included.
+    #[doc(hidden)]
+    pub fn pages_applied(&self) -> u64 {
+        self.pages_applied
     }
 
     #[doc(hidden)]
