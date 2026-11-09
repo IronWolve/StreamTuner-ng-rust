@@ -213,12 +213,14 @@ impl DiskCache {
     }
 }
 
-/// `(cid, cat)` of a cache file, skipping its stations without building them.
+/// `(cid, cat)` of a cache file, skipping its stations without building them. Reading stops as soon as both are found:
+/// `save` writes them before `rows`, so a list of 100,000 stations is not read through (a file with another order is
+/// still read to the end, as before).
 fn read_head<R: std::io::Read>(reader: R) -> Option<(String, String)> {
     use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
-    struct Head;
-    impl<'de> Visitor<'de> for Head {
-        type Value = (String, String);
+    struct Head<'a>(&'a mut Option<(String, String)>);
+    impl<'de> Visitor<'de> for Head<'_> {
+        type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a cache file")
         }
@@ -232,12 +234,19 @@ fn read_head<R: std::io::Read>(reader: R) -> Option<(String, String)> {
                         map.next_value::<IgnoredAny>()?;
                     }
                 }
+                if let (Some(a), Some(b)) = (&cid, &cat) {
+                    // the parser would go on to the closing brace; an error ends it here, the answer is already kept
+                    *self.0 = Some((a.clone(), b.clone()));
+                    return Err(serde::de::Error::custom("head read"));
+                }
             }
-            match (cid, cat) {
-                (Some(a), Some(b)) => Ok((a, b)),
-                _ => Err(serde::de::Error::custom("not a cache file")),
-            }
+            Err(serde::de::Error::custom("not a cache file"))
         }
     }
-    serde_json::Deserializer::from_reader(reader).deserialize_map(Head).ok()
+    let mut found = None;
+    let _ = serde_json::Deserializer::from_reader(reader).deserialize_map(Head(&mut found));
+    found
 }
+
+#[cfg(test)]
+include!("cache.tests.rs");
