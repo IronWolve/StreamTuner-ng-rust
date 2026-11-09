@@ -114,6 +114,27 @@ impl OptionsView {
             }
         })
         .detach();
+        // an import or export runs in the background and finishes after the click: redraw this window when the busy
+        // state or the result line changes, so it never keeps showing "Reading..." with greyed buttons
+        cx.spawn(async move |this, cx| {
+            let mut seen = (false, String::new());
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
+                let Ok(now) = this.update(cx, |t, cx| {
+                    let r = t.root.read(cx);
+                    (r.app.controller.data_busy, r.app.controller.data_msg.clone())
+                }) else {
+                    break;
+                };
+                if now != seen {
+                    seen = now;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
         // the listen key is saved when the window goes, however it is closed
         cx.on_release(|this, cx| this.flush_key(cx)).detach();
         OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, buffer, scroll: ScrollHandle::new() }
@@ -517,7 +538,7 @@ impl OptionsView {
                         });
                     }))),
             )
-            .child(hint(t, "Export saves your settings, favorites, history and local stations to one JSON file (listen keys excluded). Import merges a backup back in: your lists are kept and only new stations are added; the saved appearance, volume and column settings in the backup replace the current ones. A backup file made by the original app can be imported too."))
+            .child(hint(t, "Export saves your settings, favorites, history and local stations to one JSON file (listen keys excluded). Import merges a backup back in: your lists are kept and only new stations are added; the saved appearance, volume and column settings in the backup replace the current ones. A backup file made by the original app can be imported too, and a station list (CSV) is added to Favorites."))
             .child(div().text_color(t.dim).child(msg))
     }
 

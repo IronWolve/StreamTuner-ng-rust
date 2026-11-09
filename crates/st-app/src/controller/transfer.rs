@@ -94,9 +94,16 @@ impl Controller {
     /// Import a Favorites CSV (needs a URL column; invalid rows are skipped and counted).
     pub fn import_favorites_csv(&mut self, path: PathBuf) {
         self.set_status("Reading station file\u{2026}", false, None);
+        let job = self.csv_import_job(path, false);
+        self.submit_io(job);
+    }
+
+    /// The work of a Favorites CSV import; the result goes to the status bar, or to the Options message line when
+    /// `to_options` (a CSV given to Options: Import).
+    fn csv_import_job(&self, path: PathBuf, to_options: bool) -> impl FnOnce() -> TransferDone + Send + 'static {
         let (bookmarks, secrets) = (self.d.bookmarks.clone(), self.d.settings.secret_values());
-        self.submit_io(move || {
-            let done = |text: String, error: bool, lists: bool| TransferDone { text, error, imported: false, to_options: false, lists, local_added: false };
+        move || {
+            let done = |text: String, error: bool, lists: bool| TransferDone { text, error, imported: false, to_options, lists, local_added: false };
             let bytes = match read_limited(&path, st_core::security::MAX_IMPORT_BYTES) {
                 Ok(b) => b,
                 Err(e) => return done(format!("\u{26a0} Import failed: {}", redact_text(&e, &secrets)), true, false),
@@ -105,11 +112,14 @@ impl Controller {
                 Ok(p) => p,
                 Err(e) => return done(format!("\u{26a0} {e}"), true, false),
             };
+            let total = parsed.rows.len();
             match bookmarks.add_many(parsed.rows) {
+                // every station in the file was already saved: say so instead of a bare "0"
+                Ok(0) if total > 0 => done(format!("Nothing new: all {} stations are already in Favorites; {} invalid rows skipped", n(total), n(parsed.invalid)), false, false),
                 Ok(added) => done(format!("Imported {} favorites; {} invalid rows skipped", n(added), n(parsed.invalid)), false, true),
                 Err(e) => done(format!("\u{26a0} {}", redact_text(&e.to_string(), &secrets)), true, false),
             }
-        });
+        }
     }
 
     /// Options: Export\u{2026} (JSON). The file name is used as given.
@@ -138,6 +148,13 @@ impl Controller {
             return;
         }
         self.data_busy = true;
+        // a station list (CSV), not a backup: it is added to Favorites exactly like the Favorites menu's import
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+            self.data_msg = "Reading station file\u{2026}".into();
+            let job = self.csv_import_job(path, true);
+            self.submit_io(job);
+            return;
+        }
         self.data_msg = "Reading and validating backup\u{2026}".into();
         let (settings, bookmarks, local) = (self.d.settings.clone(), self.d.bookmarks.clone(), self.d.local.clone());
         let (files, secrets) = (self.d.files.clone(), self.d.settings.secret_values());
@@ -265,6 +282,11 @@ impl Controller {
                     self.select_category(&c);
                 }
             }
+        }
+        if d.lists && !d.imported && !d.error {
+            // the reload of the open list writes its own status within milliseconds: the result of a station-list
+            // import stays in view for a few seconds
+            self.hold_notice(&d.text);
         }
     }
 
