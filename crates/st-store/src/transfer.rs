@@ -180,46 +180,97 @@ pub fn export_csv(rows: &[Row], secrets: &[String], labels: &dyn Fn(&str) -> Opt
     out
 }
 
-/// Parse CSV text into records (RFC 4180: quotes, doubled quotes, embedded newlines).
-pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
-    let mut rows = Vec::new();
-    let mut row: Vec<String> = Vec::new();
-    let mut cell = String::new();
-    let mut in_q = false;
-    let mut any = false;
-    let mut it = text.chars().peekable();
-    while let Some(c) = it.next() {
-        any = true;
-        if in_q {
-            if c == '"' {
-                if it.peek() == Some(&'"') {
-                    cell.push('"');
-                    it.next();
+/// What one CSV record may hold. A file inside the byte limit can still be millions of commas or empty lines, and each
+/// would become an allocated cell or record if it were read in full.
+const MAX_CSV_FIELDS: usize = 256;
+const MAX_CSV_CELL: usize = 64 * 1024;
+
+struct CsvBounds {
+    fields: usize,
+    cell: usize,
+}
+
+enum CsvStop {
+    TooManyFields,
+    CellTooLong,
+}
+
+/// Reads CSV one record at a time (RFC 4180: quotes, doubled quotes, embedded newlines).
+struct CsvReader<'a> {
+    it: std::iter::Peekable<std::str::Chars<'a>>,
+}
+
+impl<'a> CsvReader<'a> {
+    fn new(text: &'a str) -> CsvReader<'a> {
+        CsvReader { it: text.chars().peekable() }
+    }
+
+    /// The next record, or `None` at the end. Only the first `keep` cells are stored; the others are read past and
+    /// dropped. A record with more than `bounds.fields` cells, or a stored cell longer than `bounds.cell` bytes, stops
+    /// the read before it is allocated.
+    fn next_record(&mut self, keep: usize, bounds: &CsvBounds) -> std::result::Result<Option<Vec<String>>, CsvStop> {
+        let mut row: Vec<String> = Vec::new();
+        let mut cell = String::new();
+        let (mut done, mut in_q, mut any) = (0usize, false, false);
+        while let Some(c) = self.it.next() {
+            any = true;
+            let mut text = None;
+            if in_q {
+                if c != '"' {
+                    text = Some(c);
+                } else if self.it.peek() == Some(&'"') {
+                    self.it.next();
+                    text = Some('"');
                 } else {
                     in_q = false;
                 }
             } else {
-                cell.push(c);
-            }
-        } else {
-            match c {
-                '"' => in_q = true,
-                ',' => row.push(std::mem::take(&mut cell)),
-                '\r' | '\n' => {
-                    if c == '\r' && it.peek() == Some(&'\n') {
-                        it.next();
+                match c {
+                    '"' => in_q = true,
+                    ',' => {
+                        if done < keep {
+                            row.push(std::mem::take(&mut cell));
+                        }
+                        done += 1;
+                        if done >= bounds.fields {
+                            return Err(CsvStop::TooManyFields);
+                        }
                     }
-                    row.push(std::mem::take(&mut cell));
-                    rows.push(std::mem::take(&mut row));
-                    any = false;
+                    '\r' | '\n' => {
+                        if c == '\r' && self.it.peek() == Some(&'\n') {
+                            self.it.next();
+                        }
+                        if done < keep {
+                            row.push(cell);
+                        }
+                        return Ok(Some(row));
+                    }
+                    _ => text = Some(c),
                 }
-                _ => cell.push(c),
+            }
+            if let (Some(ch), true) = (text, done < keep) {
+                if cell.len() + ch.len_utf8() > bounds.cell {
+                    return Err(CsvStop::CellTooLong);
+                }
+                cell.push(ch);
             }
         }
+        if any {
+            if done < keep {
+                row.push(cell);
+            }
+            return Ok(Some(row));
+        }
+        Ok(None)
     }
-    if any {
-        row.push(cell);
-        rows.push(row);
+}
+
+/// Parse CSV text into records, without a bound on their number or size.
+pub fn parse_csv(text: &str) -> Vec<Vec<String>> {
+    let (mut reader, mut rows) = (CsvReader::new(text), Vec::new());
+    let free = CsvBounds { fields: usize::MAX, cell: usize::MAX };
+    while let Ok(Some(rec)) = reader.next_record(usize::MAX, &free) {
+        rows.push(rec);
     }
     rows
 }
@@ -230,23 +281,37 @@ pub struct CsvImport {
     pub invalid: usize,
 }
 
-/// Parse a Favorites CSV (plan 6.6): needs a `url` column, at most 100,000 data rows.
+/// Parse a Favorites CSV (plan 6.6): needs a `url` column, at most 100,000 data rows (blank lines count), 256 columns
+/// and 64 KiB in a kept cell.
 pub fn import_csv(bytes: &[u8]) -> std::result::Result<CsvImport, String> {
     if bytes.len() as u64 > MAX_IMPORT_BYTES {
         return Err("CSV exceeds the import size limit".into());
     }
     let text = String::from_utf8_lossy(bytes);
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let recs = parse_csv(text);
-    let Some(head) = recs.first() else { return Err("The CSV needs a URL column".into()) };
+    let bounds = CsvBounds { fields: MAX_CSV_FIELDS, cell: MAX_CSV_CELL };
+    let stop = |s: CsvStop| {
+        match s {
+            CsvStop::TooManyFields => "CSV has too many columns",
+            CsvStop::CellTooLong => "CSV has a cell that is too long",
+        }
+        .to_string()
+    };
+    let mut reader = CsvReader::new(text);
+    let Some(head) = reader.next_record(MAX_CSV_FIELDS, &bounds).map_err(stop)? else { return Err("The CSV needs a URL column".into()) };
     let names: Vec<String> = head.iter().map(|h| strip(h).to_lowercase()).collect();
     let Some(url_col) = names.iter().position(|n| n == "url") else { return Err("The CSV needs a URL column".into()) };
-    if recs.len() - 1 > MAX_ROWS {
-        return Err("CSV has too many rows".into());
-    }
     let col = |name: &str| names.iter().position(|n| n == name);
+    // records are read one at a time and only the columns used below are kept, so rows and cells the importer would
+    // drop anyway are never allocated; the row limit stops the read itself
+    let keep = ["title", "genre", "country", "homepage", "format", "bitrate"].iter().filter_map(|n| col(n)).fold(url_col, usize::max) + 1;
     let mut out = CsvImport::default();
-    for rec in &recs[1..] {
+    let mut seen = 0usize;
+    while let Some(rec) = reader.next_record(keep, &bounds).map_err(stop)? {
+        seen += 1;
+        if seen > MAX_ROWS {
+            return Err("CSV has too many rows".into());
+        }
         let get = |i: Option<usize>| i.and_then(|i| rec.get(i)).map(|s| strip(s).to_string()).unwrap_or_default();
         let url = tokenized_url(&get(Some(url_col)));
         if !valid_url(&url, true, false, false) {
