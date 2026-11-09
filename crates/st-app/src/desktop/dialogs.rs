@@ -8,6 +8,7 @@ use super::RootView;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::Sizable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_core::identity;
@@ -302,8 +303,8 @@ impl RootView {
                         .flex_row()
                         .items_start()
                         .gap_4()
-                        .child(div().w(px(130.0)).flex_none().pt(px(6.0)).font_weight(FontWeight::BOLD).child(k.clone()))
-                        .child(div().flex_1().min_w(px(0.0)).text_size(px(font_px)).child(Textarea::new(state).readonly(true).appearance(false).bordered(false)))
+                        .child(div().w(px(130.0)).flex_none().font_weight(FontWeight::BOLD).child(k.clone()))
+                        .child(div().flex_1().min_w(px(0.0)).child(Textarea::new(state).readonly(true).appearance(false).bordered(false).with_size(gpui_kit::component::Size::Size(px(font_px / 0.875)))))
                 }));
                 Parts {
                     body: grid.into_any_element(),
