@@ -10,6 +10,7 @@ use std::rc::Rc;
 use st_core::compat::thousands;
 use st_core::{ExtraColumn, ExtraValue, Row};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -251,10 +252,74 @@ pub fn passes(r: &Row, col: &Col, f: &FieldFilter) -> bool {
     }
 }
 
+/// Which columns have a value in at least one loaded row. Worked out when the rows change, so painting reads a flag
+/// instead of scanning every row (a list can hold 100,000 and the table is painted every 40 ms while a station plays).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Populated {
+    /// Any row at all: Station and URL have a value in every row.
+    any_row: bool,
+    genre: bool,
+    bitrate: bool,
+    format: bool,
+    listeners: bool,
+    votes: bool,
+    country: bool,
+    description: bool,
+    playing: bool,
+    /// The keys of the provider's own fields that some row has a value for.
+    extra: HashSet<String>,
+}
+
+impl Populated {
+    fn of(rows: &[Row]) -> Populated {
+        let mut p = Populated::default();
+        p.add(rows);
+        p
+    }
+
+    /// Take more rows in. A flag only turns on here, so rows that were appended need no look at the old ones.
+    fn add(&mut self, rows: &[Row]) {
+        self.any_row |= !rows.is_empty();
+        for r in rows {
+            self.genre |= !r.genre.is_empty();
+            self.bitrate |= r.bitrate > 0;
+            self.format |= !r.format.is_empty();
+            self.listeners |= r.listeners > 0;
+            self.votes |= r.votes > 0;
+            self.country |= !r.country.is_empty();
+            self.description |= !r.description.is_empty();
+            self.playing |= !r.playing.is_empty();
+            for (k, v) in &r.extra {
+                if !matches!(v, ExtraValue::Text(t) if t.is_empty()) && !self.extra.contains(k) {
+                    self.extra.insert(k.clone());
+                }
+            }
+        }
+    }
+
+    /// Does any loaded row have something in this column?
+    fn has(&self, c: &Col) -> bool {
+        match c {
+            Col::Title | Col::Url => self.any_row,
+            Col::Genre => self.genre,
+            Col::Bitrate => self.bitrate,
+            Col::Format => self.format,
+            Col::Listeners => self.listeners,
+            Col::Votes => self.votes,
+            Col::Country => self.country,
+            Col::Description => self.description,
+            Col::Playing => self.playing,
+            Col::Extra(k) => self.extra.contains(k),
+        }
+    }
+}
+
 pub struct StationTable {
     rows: Arc<Vec<Row>>,
     haystack: Vec<String>,
     order: Vec<u32>,
+    /// Which columns the rows have values in (the automatic column set shows only those).
+    populated: Populated,
     columns: Vec<ColumnDef>,
     extra: Vec<ExtraColumn>,
     sort: Option<(Col, bool)>,
@@ -295,6 +360,130 @@ pub struct StationTable {
 
 impl EventEmitter<TableEvent> for StationTable {}
 
+/// The columns shown now. `feed_cols` is the feed's own choice (Station always stays); without one the automatic set
+/// applies: the settings' `visible_cols` (empty: every populated column except the URL), the feed's `offered` fields,
+/// and the feed's own columns that have values and are not hidden. `populated` says whether any row has a value.
+fn visible_columns(columns: &[ColumnDef], feed_cols: Option<&[String]>, visible_cols: &[String], hidden_extra: &[String], extra: &[ExtraColumn], offered: Option<&[String]>, populated: &dyn Fn(&Col) -> bool) -> Vec<ColumnDef> {
+    if let Some(list) = feed_cols {
+        return columns.iter().filter(|c| c.col == Col::Title || list.contains(&col_key(&c.col))).cloned().collect();
+    }
+    let names = ["title", "genre", "bitrate", "format", "listeners", "votes", "country", "description", "playing", "url"];
+    columns
+        .iter()
+        .filter(|c| match &c.col {
+            Col::Title => true,
+            Col::Extra(k) => populated(&c.col) && !hidden_extra.contains(k) && extra.iter().find(|e| &e.key == k).is_none_or(|e| e.shown),
+            col => {
+                let idx = [Col::Title, Col::Genre, Col::Bitrate, Col::Format, Col::Listeners, Col::Votes, Col::Country, Col::Description, Col::Playing, Col::Url].iter().position(|x| x == col).unwrap_or(0);
+                let carried = offered.is_none_or(|o| o.iter().any(|k| k == names[idx]));
+                carried && if visible_cols.is_empty() { *col != Col::Url && populated(col) } else { visible_cols.iter().any(|n| n == names[idx]) }
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// How the loaded rows are narrowed and ordered: the search box, the Fields box and the sort `(column, descending,
+/// numeric)`.
+struct Query<'a> {
+    filter: &'a str,
+    fields: &'a [(Col, FieldFilter)],
+    sort: Option<(&'a Col, bool, bool)>,
+}
+
+/// Does a row (with its search text) pass the search box and the Fields box?
+fn row_shown(r: &Row, haystack: &str, q: &Query) -> bool {
+    (q.filter.is_empty() || haystack.contains(q.filter)) && q.fields.iter().all(|(c, f)| passes(r, c, f))
+}
+
+/// The displayed rows: indices into `rows`, filtered and sorted (ties keep the order of the list).
+fn build_order(rows: &[Row], haystack: &[String], q: &Query) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..rows.len() as u32).filter(|i| row_shown(&rows[*i as usize], &haystack[*i as usize], q)).collect();
+    if let Some((col, desc, numeric)) = q.sort {
+        if numeric {
+            let keys: Vec<f64> = rows.iter().map(|r| StationTable::key_num(r, col)).collect();
+            order.sort_by(|a, b| keys[*a as usize].partial_cmp(&keys[*b as usize]).unwrap_or(Ordering::Equal));
+        } else {
+            let keys: Vec<String> = rows.iter().map(|r| StationTable::key_text(r, col)).collect();
+            order.sort_by(|a, b| keys[*a as usize].cmp(&keys[*b as usize]));
+        }
+        if desc {
+            // stable descending: reverse the comparison, not the result
+            let numeric_keys = numeric;
+            if numeric_keys {
+                let keys: Vec<f64> = rows.iter().map(|r| StationTable::key_num(r, col)).collect();
+                order.sort_by(|a, b| keys[*b as usize].partial_cmp(&keys[*a as usize]).unwrap_or(Ordering::Equal));
+            } else {
+                let keys: Vec<String> = rows.iter().map(|r| StationTable::key_text(r, col)).collect();
+                order.sort_by(|a, b| keys[*b as usize].cmp(&keys[*a as usize]));
+            }
+        }
+    }
+    order
+}
+
+/// What a Now Playing patch left to do.
+#[derive(Debug, PartialEq, Eq)]
+enum Patched {
+    /// No row carried another text: nothing changed.
+    Nothing,
+    /// Cells changed and the displayed order is already right.
+    Cells,
+    /// A changed row now passes or fails the search or the Fields box: the displayed order has to be built again.
+    Order,
+}
+
+/// Put new Now Playing texts into the rows with those addresses (see `StationTable::set_rows_playing`). The rows are
+/// copied only if someone else still holds the same list (once, then it is the table's own), and only when a text
+/// differs.
+fn patch_playing(rows: &mut Arc<Vec<Row>>, haystack: &mut [String], order: &mut Vec<u32>, populated: &mut Populated, q: &Query, patches: &[(String, String)]) -> Patched {
+    let hits: Vec<(usize, &str)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| {
+            let (_, text) = patches.iter().rev().find(|(url, _)| *url == r.url)?;
+            (r.playing != *text).then_some((i, text.as_str()))
+        })
+        .collect();
+    if hits.is_empty() {
+        return Patched::Nothing;
+    }
+    let list = Arc::make_mut(rows);
+    let sorted_by_playing = q.sort.is_some_and(|(c, _, _)| *c == Col::Playing);
+    let mut rebuild = false;
+    for &(i, text) in &hits {
+        let was_shown = row_shown(&list[i], &haystack[i], q);
+        list[i].playing = text.to_string();
+        haystack[i] = StationTable::search_text(&list[i]);
+        let now_shown = row_shown(&list[i], &haystack[i], q);
+        if was_shown != now_shown {
+            rebuild = true;
+        } else if now_shown && sorted_by_playing && !rebuild {
+            move_by_playing(order, list, i as u32, q.sort.is_some_and(|(_, desc, _)| desc));
+        }
+    }
+    // a column turns on with the first text; it turns off only when the last one went
+    if hits.iter().any(|(_, t)| !t.is_empty()) {
+        populated.playing = true;
+    } else if populated.playing {
+        populated.playing = list.iter().any(|r| !r.playing.is_empty());
+    }
+    if rebuild { Patched::Order } else { Patched::Cells }
+}
+
+/// Move one displayed row to where the sort by Now Playing puts it after its text changed. The order is by the text
+/// (lower case), ties by position in the list, reversed for descending, the same as `build_order` makes it.
+fn move_by_playing(order: &mut Vec<u32>, rows: &[Row], i: u32, desc: bool) {
+    let Some(from) = order.iter().position(|x| *x == i) else { return };
+    order.remove(from);
+    let key = StationTable::key_text(&rows[i as usize], &Col::Playing);
+    let at = order.partition_point(|&j| {
+        let other = StationTable::key_text(&rows[j as usize], &Col::Playing);
+        (if desc { key.cmp(&other) } else { other.cmp(&key) }).then(j.cmp(&i)) == Ordering::Less
+    });
+    order.insert(at, i);
+}
+
 fn extra_text(r: &Row, key: &str, numeric_int: bool) -> String {
     match r.extra.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
         Some(ExtraValue::Text(s)) => s.clone(),
@@ -310,6 +499,7 @@ impl StationTable {
             rows: Arc::new(Vec::new()),
             haystack: Vec::new(),
             order: Vec::new(),
+            populated: Populated::default(),
             columns: builtin_columns(),
             extra: Vec::new(),
             sort: None,
@@ -586,6 +776,7 @@ impl StationTable {
 
     pub fn set_rows(&mut self, rows: Arc<Vec<Row>>, cx: &mut Context<Self>) {
         self.haystack = rows.iter().map(Self::search_text).collect();
+        self.populated = Populated::of(&rows);
         self.rows = rows;
         self.rebuild(cx);
     }
@@ -596,6 +787,7 @@ impl StationTable {
             return self.set_rows(rows, cx);
         }
         self.haystack.extend(rows[base..].iter().map(Self::search_text));
+        self.populated.add(&rows[base..]);
         self.rows = rows;
         self.rebuild(cx);
     }
@@ -688,32 +880,22 @@ impl StationTable {
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let mut order: Vec<u32> = (0..self.rows.len() as u32)
-            .filter(|i| (self.filter.is_empty() || self.haystack[*i as usize].contains(&self.filter)) && self.field_filters.iter().all(|(c, f)| passes(&self.rows[*i as usize], c, f)))
-            .collect();
-        if let Some((col, desc)) = &self.sort {
-            let numeric = self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric);
-            if numeric {
-                let keys: Vec<f64> = self.rows.iter().map(|r| Self::key_num(r, col)).collect();
-                order.sort_by(|a, b| keys[*a as usize].partial_cmp(&keys[*b as usize]).unwrap_or(Ordering::Equal));
-            } else {
-                let keys: Vec<String> = self.rows.iter().map(|r| Self::key_text(r, col)).collect();
-                order.sort_by(|a, b| keys[*a as usize].cmp(&keys[*b as usize]));
-            }
-            if *desc {
-                // stable descending: reverse the comparison, not the result
-                let numeric_keys = numeric;
-                if numeric_keys {
-                    let keys: Vec<f64> = self.rows.iter().map(|r| Self::key_num(r, col)).collect();
-                    order.sort_by(|a, b| keys[*b as usize].partial_cmp(&keys[*a as usize]).unwrap_or(Ordering::Equal));
-                } else {
-                    let keys: Vec<String> = self.rows.iter().map(|r| Self::key_text(r, col)).collect();
-                    order.sort_by(|a, b| keys[*b as usize].cmp(&keys[*a as usize]));
-                }
-            }
-        }
-        self.order = order;
+        let sort = self.sort.as_ref().map(|(col, desc)| (col, *desc, self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric)));
+        self.order = build_order(&self.rows, &self.haystack, &Query { filter: &self.filter, fields: &self.field_filters, sort });
         cx.notify();
+    }
+
+    /// New Now Playing texts for rows, by address: `(url, text)`, the last text for an address wins. Only the rows that
+    /// carry another text are touched: their search text is made again and, when the list is sorted by Now Playing,
+    /// each is moved to its new place. Nothing else is rebuilt, so a song change on a long list costs next to nothing.
+    pub fn set_rows_playing(&mut self, patches: &[(String, String)], cx: &mut Context<Self>) {
+        let sort = self.sort.as_ref().map(|(col, desc)| (col, *desc, self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric)));
+        let query = Query { filter: &self.filter, fields: &self.field_filters, sort };
+        match patch_playing(&mut self.rows, &mut self.haystack, &mut self.order, &mut self.populated, &query, patches) {
+            Patched::Nothing => {}
+            Patched::Cells => cx.notify(),
+            Patched::Order => self.rebuild(cx),
+        }
     }
 
     /// `(displayed rows, all rows)`.
@@ -740,42 +922,8 @@ impl StationTable {
         cx.notify();
     }
 
-    /// Does any loaded row have something in this column?
-    fn has_data(&self, c: &Col) -> bool {
-        self.rows.iter().any(|r| match c {
-                Col::Genre => !r.genre.is_empty(),
-                Col::Bitrate => r.bitrate > 0,
-                Col::Format => !r.format.is_empty(),
-                Col::Listeners => r.listeners > 0,
-                Col::Votes => r.votes > 0,
-                Col::Country => !r.country.is_empty(),
-                Col::Description => !r.description.is_empty(),
-                Col::Playing => !r.playing.is_empty(),
-                Col::Url => true,
-                Col::Extra(k) => r.extra.iter().any(|(x, v)| x == k && !matches!(v, ExtraValue::Text(t) if t.is_empty())),
-                Col::Title => true,
-            })
-    }
-
     fn visible(&self) -> Vec<ColumnDef> {
-        let populated = |c: &Col| -> bool { self.has_data(c) };
-        if let Some(list) = &self.feed_cols {
-            return self.columns.iter().filter(|c| c.col == Col::Title || list.contains(&col_key(&c.col))).cloned().collect();
-        }
-        let names = ["title", "genre", "bitrate", "format", "listeners", "votes", "country", "description", "playing", "url"];
-        self.columns
-            .iter()
-            .filter(|c| match &c.col {
-                Col::Title => true,
-                Col::Extra(k) => populated(&c.col) && !self.hidden_extra.contains(k) && self.extra.iter().find(|e| &e.key == k).is_none_or(|e| e.shown),
-                col => {
-                    let idx = [Col::Title, Col::Genre, Col::Bitrate, Col::Format, Col::Listeners, Col::Votes, Col::Country, Col::Description, Col::Playing, Col::Url].iter().position(|x| x == col).unwrap_or(0);
-                    let carried = self.offered.as_ref().is_none_or(|o| o.iter().any(|k| k == names[idx]));
-                    carried && if self.visible_cols.is_empty() { *col != Col::Url && populated(col) } else { self.visible_cols.iter().any(|n| n == names[idx]) }
-                }
-            })
-            .cloned()
-            .collect()
+        visible_columns(&self.columns, self.feed_cols.as_deref(), &self.visible_cols, &self.hidden_extra, &self.extra, self.offered.as_deref(), &|c| self.populated.has(c))
     }
 
     fn cell(&self, r: &Row, c: &Col) -> String {
