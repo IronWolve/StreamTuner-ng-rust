@@ -189,6 +189,27 @@ enum Line {
     Entry(usize),
 }
 
+/// What tells one history entry from another: when it was heard, the song and the station.
+type EntryKey = (i64, String, String);
+
+fn entry_key(e: &SongEntry) -> EntryKey {
+    (e.at, e.song.clone(), e.station.clone())
+}
+
+/// The line that shows the entry with this key, if the list shows it. `entries` is the snapshot the lines index into.
+fn line_of(lines: &[Line], entries: &[SongEntry], key: &EntryKey) -> Option<usize> {
+    lines.iter().position(|l| matches!(l, Line::Entry(i) if entries.get(*i).is_some_and(|e| e.at == key.0 && e.song == key.1 && e.station == key.2)))
+}
+
+/// The entry that takes the selection when the one on `line` goes: the next one down, else the one above.
+fn successor_key(lines: &[Line], entries: &[SongEntry], line: usize) -> Option<EntryKey> {
+    let key = |l: &Line| match l {
+        Line::Entry(i) => entries.get(*i).map(entry_key),
+        Line::Heading { .. } => None,
+    };
+    lines.iter().skip(line + 1).find_map(key).or_else(|| lines.iter().take(line).rev().find_map(key))
+}
+
 pub struct SongHistoryView {
     root: Entity<RootView>,
     /// The history as it was last read from the controller, newest first.
@@ -221,15 +242,7 @@ impl SongHistoryView {
         })
         .detach();
         // the main view redraws when a song is announced; the list follows when the history has changed
-        cx.observe(&root, |this, root, cx| {
-            let rev = root.read(cx).app.controller.song_rev;
-            if rev != this.rev {
-                this.entries = root.read(cx).app.controller.song_history.clone();
-                this.rev = rev;
-                this.rebuild(cx);
-            }
-        })
-        .detach();
+        cx.observe(&root, |this, _root, cx| this.follow_history(None, cx)).detach();
         let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), selected: None, scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
         v.rebuild(cx);
         v
@@ -239,9 +252,29 @@ impl SongHistoryView {
         &self.focus
     }
 
-    /// The lines from the snapshot and the filter: a heading starts each day. The selection stays on the same entry.
+    /// Take the controller's history when it has changed. `keep` is the entry to select afterwards, else the selected one
+    /// stays selected. Either way it is named before the snapshot is replaced: the lines index into the old snapshot,
+    /// and the same index means another entry in the new one.
+    fn follow_history(&mut self, keep: Option<EntryKey>, cx: &mut Context<Self>) {
+        let rev = self.root.read(cx).app.controller.song_rev;
+        if rev == self.rev {
+            return;
+        }
+        let keep = keep.or_else(|| self.selected_entry().map(entry_key));
+        self.entries = self.root.read(cx).app.controller.song_history.clone();
+        self.rev = rev;
+        self.rebuild_keeping(keep, cx);
+    }
+
+    /// The lines from the snapshot and the filter, the selection staying on the same entry.
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let keep = self.selected_entry().map(|e| (e.at, e.song.clone(), e.station.clone()));
+        let keep = self.selected_entry().map(entry_key);
+        self.rebuild_keeping(keep, cx);
+    }
+
+    /// The lines from the snapshot and the filter: a heading starts each day. `keep` is the entry to select, if the list
+    /// still shows it.
+    fn rebuild_keeping(&mut self, keep: Option<EntryKey>, cx: &mut Context<Self>) {
         let (today, _) = local_parts(now_secs());
         let mut lines: Vec<Line> = Vec::new();
         let mut day_now = String::new();
@@ -262,9 +295,7 @@ impl SongHistoryView {
             lines.push(Line::Entry(i));
         }
         self.lines = lines;
-        self.selected = keep.and_then(|(at, song, station)| {
-            self.lines.iter().position(|l| matches!(l, Line::Entry(i) if self.entries[*i].at == at && self.entries[*i].song == song && self.entries[*i].station == station))
-        });
+        self.selected = keep.and_then(|k| line_of(&self.lines, &self.entries, &k));
         cx.notify();
     }
 
@@ -331,18 +362,19 @@ impl SongHistoryView {
     }
 
     fn remove(&mut self, e: &SongEntry, cx: &mut Context<Self>) {
-        // keep the place: the next entry down takes the selection
-        let was = self.selected;
+        // keep the place: the selection stays on its entry, and when that is the one going the next entry down takes it
+        let keep = match (self.selected, self.selected_entry()) {
+            (Some(line), Some(sel)) if entry_key(sel) == entry_key(e) => successor_key(&self.lines, &self.entries, line),
+            (_, Some(sel)) => Some(entry_key(sel)),
+            _ => None,
+        };
         let (at, song, station) = (e.at, e.song.clone(), e.station.clone());
         self.root.update(cx, |r, cx| {
             r.app.controller.remove_song(at, &song, &station);
             cx.notify();
         });
-        // the observer has rebuilt the lines by now; the entry that moved into this line is selected
-        if let Some(l) = was {
-            let line = if matches!(self.lines.get(l), Some(Line::Entry(_))) { Some(l) } else { self.lines.iter().enumerate().skip(l).find(|(_, x)| matches!(x, Line::Entry(_))).or_else(|| self.lines.iter().enumerate().take(l).filter(|(_, x)| matches!(x, Line::Entry(_))).last()).map(|(i, _)| i) };
-            self.select(line, cx);
-        }
+        // the observer only runs once this update is over, so take the new history now
+        self.follow_history(keep, cx);
     }
 
     fn remove_selected(&mut self, cx: &mut Context<Self>) {
