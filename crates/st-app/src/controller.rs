@@ -98,6 +98,9 @@ pub struct View {
     pub sort_epoch: u64,
     pub default_sort: Option<(String, bool)>,
     pub rows_append_rev: u64,
+    /// New Now Playing texts, `(url, text)`, already written into `rows`: the window changes just those rows of the
+    /// table and empties this list. A full list taken in its place (`rows_rev` moved) makes them stale; they are dropped.
+    pub row_patch: Vec<(String, String)>,
     /// A search view is on screen (the Back to category button shows).
     pub in_search: bool,
 }
@@ -365,6 +368,7 @@ impl Controller {
             sort_epoch: 0,
             default_sort: None,
             rows_append_rev: u64::MAX,
+            row_patch: Vec::new(),
             in_search: false,
         };
         let song_history = crate::songlog::load(d.files.root());
@@ -1347,12 +1351,16 @@ impl Controller {
         }
         let finished = self.hunt.answered >= self.hunt.total;
         if self.view.current_service.as_deref() == Some(FAVORITES) && (finished || self.hunt.answered % 10 == 0) && !self.fav_songs.is_empty() {
-            let mut rows = (*self.view.rows).clone();
-            self.overlay_songs(&mut rows);
-            if rows != *self.view.rows {
-                self.view.rows = Arc::new(rows);
-                self.view.rows_rev += 1;
+            // the songs found so far go into the rows that show something else; those rows alone change
+            let mut stale: Vec<(String, String)> = Vec::new();
+            for r in self.view.rows.iter() {
+                if let Some(song) = self.fav_songs.get(&r.url).filter(|s| **s != r.playing) {
+                    if !stale.iter().any(|(u, _)| *u == r.url) {
+                        stale.push((r.url.clone(), song.clone()));
+                    }
+                }
             }
+            self.patch_rows_playing(&stale);
         }
         if finished || self.hunt.answered % 5 == 0 {
             self.hunt_status();
@@ -2312,10 +2320,29 @@ impl Controller {
         }
         // the playing row's Now Playing cell
         if let Some(url) = self.view.playing.as_ref().map(|p| p.row.url.clone()) {
-            if self.view.rows.iter().any(|r| r.url == url) {
-                let rows: Vec<Row> = self.view.rows.iter().map(|r| if r.url == url { Row { playing: t.clone(), ..r.clone() } } else { r.clone() }).collect();
-                self.view.rows = Arc::new(rows);
-                self.view.rows_rev += 1;
+            self.patch_rows_playing(&[(url, t)]);
+        }
+    }
+
+    /// New Now Playing texts, `(url, text)`, for the loaded rows with those addresses. They are written into `view.rows`
+    /// in place and noted in `view.row_patch`, so the window changes those rows of the table and does not take the whole
+    /// list again (a list can hold 100,000 stations; the table would make every row's search text and sort them all).
+    /// `view.rows` stays complete, so a full list taken later agrees. If the list is shared (the table holds it) it is
+    /// copied once, then it is the controller's own again.
+    fn patch_rows_playing(&mut self, patches: &[(String, String)]) {
+        let todo: Vec<&(String, String)> = patches.iter().filter(|(url, text)| self.view.rows.iter().any(|r| r.url == *url && r.playing != *text)).collect();
+        if todo.is_empty() {
+            return;
+        }
+        for r in Arc::make_mut(&mut self.view.rows).iter_mut() {
+            if let Some((_, text)) = todo.iter().rev().find(|(url, _)| *url == r.url) {
+                r.playing = text.clone();
+            }
+        }
+        for (url, text) in todo {
+            match self.view.row_patch.iter_mut().find(|(u, _)| u == url) {
+                Some(entry) => entry.1 = text.clone(),
+                None => self.view.row_patch.push((url.clone(), text.clone())),
             }
         }
     }

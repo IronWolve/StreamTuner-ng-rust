@@ -405,6 +405,13 @@ impl RootView {
                     None => t.set_rows(rows, cx),
                 }
             });
+            // the list taken holds every Now Playing text noted so far
+            self.app.controller.view.row_patch.clear();
+            changed = true;
+        } else if !self.app.controller.view.row_patch.is_empty() {
+            // a song changed: only those rows of the table change, nothing is rebuilt
+            let patches = std::mem::take(&mut self.app.controller.view.row_patch);
+            self.table.update(cx, |t, cx| t.set_rows_playing(&patches, cx));
             changed = true;
         }
         if changed {
