@@ -46,11 +46,22 @@ impl Settings {
                 .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
                 .collect()
         };
-        if !moved.is_empty() {
-            for (k, v) in &moved {
-                let _ = s.secrets.set(k, v);
-                s.map.lock().unwrap().shift_remove(k);
+        // A value leaves settings.json only once the secret store has accepted it; until then that copy is the only
+        // one on disk. A failed move leaves the key in the settings map too (it is still read from the secret store's
+        // memory this session), so no later settings save can drop it.
+        let mut stored = false;
+        for (k, v) in &moved {
+            match s.secrets.set(k, v) {
+                Ok(()) => {
+                    s.map.lock().unwrap().shift_remove(k);
+                    stored = true;
+                }
+                Err(e) => errors.push(format!(
+                    "The saved credential \"{k}\" could not be moved out of settings.json ({e}); it was left there unchanged and works until the app closes."
+                )),
             }
+        }
+        if stored {
             let _ = s.save();
         }
         s
@@ -98,7 +109,14 @@ impl Settings {
     pub fn set(&self, key: &str, value: Value) -> Result<()> {
         if self.secrets.is_secret(key) {
             return match value {
-                Value::String(s) => self.secrets.set(key, &s),
+                Value::String(s) => {
+                    self.secrets.set(key, &s)?;
+                    // a copy kept in settings.json after a failed move would come back over this value at the next start
+                    if self.map.lock().unwrap().shift_remove(key).is_some() {
+                        self.save()?;
+                    }
+                    Ok(())
+                }
                 _ => Err(crate::error::StoreError::msg("Invalid credential name or value")),
             };
         }
