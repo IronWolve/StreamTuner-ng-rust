@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The schema this build writes and understands.
@@ -46,9 +46,32 @@ pub enum Layout {
     Spaced,
 }
 
+/// A value that is built on first use, once: the writer thread builds it, so the caller that queued it
+/// does not pay for a big document it may never need to see (a newer snapshot replaces it while queued).
+struct Deferred {
+    make: Box<dyn Fn() -> Value + Send + Sync>,
+    cell: OnceLock<Arc<Value>>,
+}
+
+#[derive(Clone)]
+enum Body {
+    Ready(Arc<Value>),
+    Deferred(Arc<Deferred>),
+}
+
+impl Body {
+    /// The finished value; a deferred body is built here and then remembered.
+    fn value(&self) -> Arc<Value> {
+        match self {
+            Body::Ready(v) => v.clone(),
+            Body::Deferred(d) => d.cell.get_or_init(|| Arc::new((d.make)())).clone(),
+        }
+    }
+}
+
 struct Snapshot {
     seq: u64,
-    value: Arc<Value>,
+    body: Body,
     layout: Layout,
     limit: u64,
 }
@@ -56,7 +79,7 @@ struct Snapshot {
 #[derive(Default)]
 struct Inner {
     pending: IndexMap<String, Snapshot>,
-    inflight: HashMap<String, (u64, Arc<Value>)>,
+    inflight: HashMap<String, (u64, Body)>,
     failed: HashMap<String, Snapshot>,
     errors: Vec<String>,
     protected: HashSet<String>,
@@ -183,20 +206,20 @@ impl Files {
 
     /// Load per plan 6.10. Returns the root object, or `None` (and the reason in `errors`).
     pub fn load(&self, name: &str, kind: Kind, errors: &mut Vec<String>) -> Option<Map<String, Value>> {
-        {
+        let queued = {
             let g = self.shared.inner.lock().unwrap();
             if g.protected.contains(name) {
                 return None;
             }
-            if let Some(s) = g.pending.get(name) {
-                return s.value.as_object().cloned();
-            }
-            if let Some((_, v)) = g.inflight.get(name) {
-                return v.as_object().cloned();
-            }
-            if let Some(s) = g.failed.get(name) {
-                return s.value.as_object().cloned();
-            }
+            g.pending
+                .get(name)
+                .map(|s| s.body.clone())
+                .or_else(|| g.inflight.get(name).map(|(_, b)| b.clone()))
+                .or_else(|| g.failed.get(name).map(|s| s.body.clone()))
+        };
+        if let Some(body) = queued {
+            // built outside the lock: a deferred snapshot may still have to be turned into a value (once)
+            return body.value().as_object().cloned();
         }
         let path = self.path(name);
         let meta = fs::symlink_metadata(&path).ok()?;
@@ -270,10 +293,20 @@ impl Files {
 
     /// Queue (async mode) or write (sync mode) a value. Always errors on a bad name.
     pub fn save(&self, name: &str, value: Value, layout: Layout, limit: u64) -> Result<()> {
+        self.save_body(name, Body::Ready(Arc::new(value)), layout, limit)
+    }
+
+    /// Like `save`, but the value is built by `make` where it is written (the writer thread in async mode,
+    /// here in sync mode), not by the caller. `make` must be a pure function of data it owns.
+    pub fn save_deferred(&self, name: &str, make: impl Fn() -> Value + Send + Sync + 'static, layout: Layout, limit: u64) -> Result<()> {
+        let body = Body::Deferred(Arc::new(Deferred { make: Box::new(make), cell: OnceLock::new() }));
+        self.save_body(name, body, layout, limit)
+    }
+
+    fn save_body(&self, name: &str, body: Body, layout: Layout, limit: u64) -> Result<()> {
         if !valid_id(name) {
             return Err(StoreError::msg("Invalid data file name"));
         }
-        let value = Arc::new(value);
         let mut g = self.shared.inner.lock().unwrap();
         if g.async_on && g.protected.contains(name) {
             // never queued: a preserved file can never be written, so a retry would hold up Quit for ever
@@ -282,7 +315,7 @@ impl Files {
             return Err(e);
         }
         g.seq += 1;
-        let snap = Snapshot { seq: g.seq, value: value.clone(), layout, limit };
+        let snap = Snapshot { seq: g.seq, body, layout, limit };
         if g.async_on {
             g.pending.shift_remove(name);
             g.pending.insert(name.to_string(), snap);
@@ -309,7 +342,7 @@ impl Files {
     }
 
     fn write_one(&self, name: &str, snap: &Snapshot) -> Result<()> {
-        let text = encode(&snap.value, snap.layout);
+        let text = encode(&snap.body.value(), snap.layout);
         if text.len() as u64 > snap.limit {
             return Err(StoreError::msg(format!("JSON file exceeds the supported {}-byte limit", snap.limit)));
         }
@@ -353,7 +386,7 @@ impl Files {
                 }
                 let (name, snap) = g.pending.shift_remove_index(0).unwrap();
                 g.active = true;
-                g.inflight.insert(name.clone(), (snap.seq, snap.value.clone()));
+                g.inflight.insert(name.clone(), (snap.seq, snap.body.clone()));
                 (name, snap)
             };
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.write_one(&name, &snap)))
