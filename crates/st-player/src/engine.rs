@@ -24,6 +24,27 @@ pub struct EngineConfig {
     pub ca_file: Option<PathBuf>,
     /// The `User-Agent` of the engine's own stream requests (the app passes its one agent).
     pub user_agent: Option<String>,
+    /// Seconds of a stream to collect before it starts and again after a dropout; 0 means `DEFAULT_BUFFER_SECS`.
+    pub buffer_secs: u32,
+}
+
+pub const DEFAULT_BUFFER_SECS: u32 = 5;
+pub const MAX_BUFFER_SECS: u32 = 30;
+
+/// The engine settings that make up the stream buffer for `secs` seconds (0 = the default): playback waits until that
+/// much is collected, at the start and after a dropout, instead of stuttering through a thin buffer; the engine keeps
+/// 10 seconds more than that ahead when the server sends faster than real time; the sound output holds half a second,
+/// which carries it over a moment when the computer is busy.
+pub fn buffer_options(secs: u32) -> Vec<(&'static str, String)> {
+    let secs = if secs == 0 { DEFAULT_BUFFER_SECS } else { secs.clamp(1, MAX_BUFFER_SECS) };
+    vec![
+        ("cache-pause-initial", "yes".into()),
+        ("cache-pause-wait", secs.to_string()),
+        ("demuxer-readahead-secs", (secs + 10).to_string()),
+        ("cache-secs", (secs + 10).to_string()),
+        ("demuxer-max-bytes", "16MiB".into()),
+        ("audio-buffer", "0.5".into()),
+    ]
 }
 
 enum Cmd {
@@ -32,6 +53,7 @@ enum Cmd {
     Volume(i64),
     Normalize(bool),
     Meter(bool),
+    Buffer(u32),
     Shutdown(Sender<()>),
 }
 
@@ -166,6 +188,10 @@ impl Player for EnginePlayer {
         self.send(Cmd::Meter(on));
     }
 
+    fn set_buffer_secs(&self, secs: u32) {
+        self.send(Cmd::Buffer(secs));
+    }
+
     fn snapshot(&self) -> Snapshot {
         self.shared.lock().unwrap().snap.clone()
     }
@@ -202,10 +228,12 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
             ("config", "no"),
             ("load-unsafe-playlists", "no"),
             ("tls-verify", "yes"),
-            ("demuxer-max-bytes", "8MiB"),
             ("network-timeout", "15"),
         ] {
             mpv.set_option(k, v)?;
+        }
+        for (k, v) in buffer_options(cfg.buffer_secs) {
+            let _ = mpv.set_option(k, &v);
         }
         // scripts and ytdl are disabled when the build knows the options (a minimal build does not)
         let _ = mpv.set_option("load-scripts", "no");
@@ -272,6 +300,11 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
                 Ok(Cmd::Normalize(on)) => {
                     normalize = on;
                     apply_filters(&mpv, normalize, meter);
+                }
+                Ok(Cmd::Buffer(secs)) => {
+                    for (k, v) in buffer_options(secs) {
+                        let _ = mpv.set_property(k, &v);
+                    }
                 }
                 Ok(Cmd::Meter(on)) => {
                     meter = on;

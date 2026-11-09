@@ -6,7 +6,7 @@ use st_core::security::{redact_url, valid_url};
 use st_core::urlparse::{quote_plus, urlsplit};
 use std::collections::VecDeque;
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::unversioned::transport::DefaultConnector;
@@ -157,6 +157,26 @@ struct Sessions {
 pub struct HttpService {
     allow_all: bool,
     sessions: Mutex<Sessions>,
+    /// Requests under way now, and the most at once since `reset_peak`.
+    active: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+/// Counts one request while it is under way.
+struct Busy<'a>(&'a HttpService);
+
+impl<'a> Busy<'a> {
+    fn enter(svc: &'a HttpService) -> Busy<'a> {
+        let now = svc.active.fetch_add(1, Ordering::SeqCst) + 1;
+        svc.peak.fetch_max(now, Ordering::SeqCst);
+        Busy(svc)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn build_agent(allow_all: bool) -> ureq::Agent {
@@ -185,7 +205,18 @@ fn kind_of(e: &ureq::Error) -> (&'static str, Option<NetError>) {
 
 impl HttpService {
     pub fn new() -> HttpService {
-        HttpService { allow_all: false, sessions: Mutex::new(Sessions { order: VecDeque::new(), agents: Vec::new() }) }
+        HttpService { allow_all: false, sessions: Mutex::new(Sessions { order: VecDeque::new(), agents: Vec::new() }), active: AtomicUsize::new(0), peak: AtomicUsize::new(0) }
+    }
+
+    /// `(requests under way now, the most at once since the last `reset_peak`)`. The player's own stream is not counted:
+    /// the audio engine opens it.
+    pub fn connections(&self) -> (usize, usize) {
+        (self.active.load(Ordering::SeqCst), self.peak.load(Ordering::SeqCst))
+    }
+
+    /// Start counting the peak again from what is under way now.
+    pub fn reset_peak(&self) {
+        self.peak.store(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     /// Test hook: disable the public-address gate so a loopback test server is reachable.
@@ -221,6 +252,7 @@ impl HttpService {
     }
 
     pub fn request(&self, url: &str, opts: &RequestOptions) -> Result<Response, NetError> {
+        let _busy = Busy::enter(self);
         let agent = self.agent(opts.provider.as_deref().unwrap_or("-"));
         let started = Instant::now();
         let mut url = url.to_string();

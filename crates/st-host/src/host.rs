@@ -52,6 +52,9 @@ pub struct Call {
     pub timeout: Duration,
     pub cancel: Option<CancelToken>,
     pub playback: bool,
+    /// Work the user is not waiting for (refreshing saved lists): it runs at a lower thread priority and fetches
+    /// fewer things at once, so it never competes with the music that is playing.
+    pub background: bool,
 }
 
 impl Call {
@@ -67,6 +70,7 @@ impl Call {
             timeout: DEFAULT_TIMEOUT,
             cancel: None,
             playback: method == Method::ResolveUrl,
+            background: false,
         }
     }
 }
@@ -379,12 +383,17 @@ impl PluginHost {
             deadline,
             provider_id: cid.to_string(),
             options: self.options.clone(),
+            background: req.background,
         };
         let (tx, rx) = channel::<Result<Raw, ProviderError>>();
         let job = req.clone();
         let origin = format!("{}::{:?}", cid, job.method);
+        let background = req.background;
         let spawn = std::thread::Builder::new().name(format!("lane-{cid}")).spawn(move || {
             let _hold = reservation; // released when this thread really exits
+            if background {
+                st_net::prio::lower_current_thread();
+            }
             let out = catch_unwind(AssertUnwindSafe(|| run_method(provider.as_ref(), &ctx, &job)));
             let _ = tx.send(match out {
                 Ok(r) => r,

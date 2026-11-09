@@ -2,6 +2,7 @@
 //! gate on every resolved answer, size caps, per-provider sessions and cancellation.
 
 mod gate;
+pub mod prio;
 mod service;
 
 pub use gate::is_public_ip;

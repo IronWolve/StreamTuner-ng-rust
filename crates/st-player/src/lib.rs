@@ -6,7 +6,7 @@ pub mod fake;
 pub mod icy;
 mod mpv;
 
-pub use engine::{levels_from, EngineConfig, EnginePlayer};
+pub use engine::{buffer_options, levels_from, EngineConfig, EnginePlayer, DEFAULT_BUFFER_SECS, MAX_BUFFER_SECS};
 pub use fake::FakePlayer;
 pub use icy::clean_icy_title;
 
@@ -43,6 +43,8 @@ pub trait Player: Send + Sync {
     fn volume(&self) -> u8;
     fn set_normalize(&self, on: bool);
     fn set_meter(&self, on: bool);
+    /// Seconds of a stream to collect before it starts and again after a dropout (1 to 30).
+    fn set_buffer_secs(&self, _secs: u32) {}
     fn snapshot(&self) -> Snapshot;
     fn shutdown(&self);
 }

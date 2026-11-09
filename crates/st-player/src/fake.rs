@@ -73,6 +73,9 @@ impl Player for FakePlayer {
     fn set_meter(&self, on: bool) {
         self.calls.lock().unwrap().push(format!("meter {on}"));
     }
+    fn set_buffer_secs(&self, secs: u32) {
+        self.calls.lock().unwrap().push(format!("buffer {secs}"));
+    }
     fn snapshot(&self) -> Snapshot {
         self.state.lock().unwrap().clone()
     }

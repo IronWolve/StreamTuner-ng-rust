@@ -141,6 +141,8 @@ pub struct CallContext {
     pub deadline: Instant,
     pub provider_id: String,
     pub options: Arc<dyn OptionSource>,
+    /// A background call (see `Call::background`): its parallel fetches are few and its threads run at a low priority.
+    pub background: bool,
 }
 
 impl CallContext {

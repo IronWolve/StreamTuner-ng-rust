@@ -46,7 +46,7 @@ pub fn open(root: &Path, data: Option<DataDir>, player: Option<Arc<dyn Player>>)
     let http = Arc::new(HttpService::new());
     let host = Arc::new(Controller::make_host(&settings, &secrets, http.clone()));
     let _ = Controller::register_builtin(&host, &bookmarks, &local);
-    let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig { audio_driver: NULL_AUDIO.load(Ordering::SeqCst).then(|| "null".to_string()), user_agent: Some(st_net::STREAM_UA.to_string()), ..EngineConfig::default() })));
+    let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig { audio_driver: NULL_AUDIO.load(Ordering::SeqCst).then(|| "null".to_string()), user_agent: Some(st_net::STREAM_UA.to_string()), buffer_secs: settings.get_int("stream_buffer_secs", st_player::DEFAULT_BUFFER_SECS as i64).clamp(1, st_player::MAX_BUFFER_SECS as i64) as u32, ..EngineConfig::default() })));
     let disk = DiskCache::new(root);
     let mut controller = Controller::new(Deps { host, player, settings, bookmarks, local, disk, files });
     controller.set_http(http.clone());

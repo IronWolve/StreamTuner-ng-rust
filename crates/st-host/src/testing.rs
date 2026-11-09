@@ -173,5 +173,6 @@ pub fn test_context_with(provider_id: &str, options: MapOptions) -> CallContext 
         deadline: Instant::now() + Duration::from_secs(30),
         provider_id: provider_id.into(),
         options: Arc::new(options),
+        background: false,
     }
 }

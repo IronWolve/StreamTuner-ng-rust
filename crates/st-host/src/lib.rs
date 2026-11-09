@@ -11,4 +11,4 @@ mod util;
 pub use host::{Call, CallData, Health, Method, PluginHost, PluginState, AUTO_DISABLE_THRESHOLD, DEFAULT_TIMEOUT, LOG_KEEP};
 pub use provider::*;
 pub use snapshot::Snapshots;
-pub use util::fan_out;
+pub use util::{fan_out, BACKGROUND_WIDTH};

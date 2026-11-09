@@ -32,6 +32,7 @@ pub struct OptionsView {
     fonts: Vec<String>,
     dim: Entity<SliderState>,
     threads: Entity<SliderState>,
+    buffer: Entity<SliderState>,
     scroll: ScrollHandle,
 }
 
@@ -103,9 +104,19 @@ impl OptionsView {
             }
         })
         .detach();
+        let buf_v = settings.get_int("stream_buffer_secs", st_player::DEFAULT_BUFFER_SECS as i64).clamp(1, st_player::MAX_BUFFER_SECS as i64) as f32;
+        let buffer = cx.new(|_| SliderState::new().min(1.0).max(st_player::MAX_BUFFER_SECS as f32).step(1.0).default_value(buf_v));
+        cx.subscribe(&buffer, |this, _s, ev: &SliderEvent, cx| {
+            if let SliderEvent::Change(v) = ev {
+                let n = v.start().round() as u32;
+                this.root.update(cx, |r, _| r.app.controller.set_buffer_secs(n));
+                cx.notify();
+            }
+        })
+        .detach();
         // the listen key is saved when the window goes, however it is closed
         cx.on_release(|this, cx| this.flush_key(cx)).detach();
-        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, scroll: ScrollHandle::new() }
+        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, buffer, scroll: ScrollHandle::new() }
     }
 
     /// Save a changed listen key without a view context (the window is closing).
@@ -431,6 +442,7 @@ impl OptionsView {
         let mode = r.app.controller.deps().settings.get_str("station_icon_mode", "small");
         let mode = if ["off", "full", "small"].contains(&mode.as_str()) { mode } else { "small".to_string() };
         let threads = r.app.controller.deps().settings.get_int("io_threads", 4).clamp(4, 20);
+        let buffer_secs = r.app.controller.deps().settings.get_int("stream_buffer_secs", st_player::DEFAULT_BUFFER_SECS as i64).clamp(1, st_player::MAX_BUFFER_SECS as i64);
         let (busy, msg) = (r.app.controller.data_busy, r.app.controller.data_msg.clone());
         let root = self.root.clone();
         let (r1, r2, r3, r4, r5) = (root.clone(), root.clone(), root.clone(), root.clone(), root.clone());
@@ -459,6 +471,9 @@ impl OptionsView {
             .child(heading("Icon fetch threads"))
             .child(div().flex().flex_row().items_center().gap_3().child(div().w(px(180.0)).child(Slider::new(&self.threads))).child(format!("{threads}")))
             .child(hint(t, "How many station icons download at once (4\u{2013}20). Higher fills icons in faster but uses more network at once; lower is gentler on slow links. Default 4."))
+            .child(heading("Stream buffer"))
+            .child(div().flex().flex_row().items_center().gap_3().child(div().w(px(180.0)).child(Slider::new(&self.buffer))).child(format!("{buffer_secs} s")))
+            .child(hint(t, "How many seconds of a station are collected before it starts playing, and again after a dropout (1\u{2013}30, default 5). A bigger buffer is safer against skipping while the app is busy or the connection is slow, but a station takes about that long longer to start. It applies from the next station you play."))
             .child(heading("Maintenance"))
             .child(
                 div()

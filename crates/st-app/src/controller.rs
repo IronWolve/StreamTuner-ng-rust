@@ -143,12 +143,16 @@ struct ReloadAll {
     total: usize,
     done: usize,
     failed: usize,
+    /// While music plays the next list waits until this moment, so the lists come one by one with a pause between.
+    pause_until: Option<Instant>,
 }
 
 /// Looking up the songs of the favorites: how many streams are asked, answered and had a song.
 #[derive(Default)]
 struct SongHunt {
     round: u64,
+    /// The round the lookup threads work for; a newer round makes the older threads stop.
+    flag: Arc<std::sync::atomic::AtomicU64>,
     /// Fetch the songs when the Favorites list has loaded (set by F5).
     wanted: bool,
     total: usize,
@@ -156,8 +160,12 @@ struct SongHunt {
     found: usize,
 }
 
-/// Lists refreshed at the same time by a Reload all run.
+/// Lists refreshed at the same time by a Reload all run: two when nothing is playing, one while music plays.
 const RELOAD_ALL_PARALLEL: usize = 2;
+/// The pause between two lists of a Reload all run while music plays.
+const RELOAD_ALL_PAUSE: Duration = Duration::from_secs(1);
+/// Favorites asked for their song at the same time: three when nothing is playing, two while music plays.
+const SONG_HUNT_WORKERS: usize = 3;
 /// Favorites asked for their song at once by F5 (the first this many in the list).
 const SONG_HUNT_MAX: usize = 100;
 
@@ -1132,6 +1140,7 @@ impl Controller {
             if with_categories {
                 let mut call = Call::new(&cid, Method::RefreshCategories);
                 call.timeout = LOAD_TIMEOUT;
+                call.background = true;
                 call.cancel = Some(cancel.clone());
                 let r = host.call(&call);
                 if cancel.is_cancelled() {
@@ -1157,6 +1166,7 @@ impl Controller {
                 call.offset = offset;
                 call.limit = limit;
                 call.timeout = LOAD_TIMEOUT;
+                call.background = true;
                 call.cancel = Some(cancel.clone());
                 let r = host.call(&call);
                 if cancel.is_cancelled() {
@@ -1228,22 +1238,33 @@ impl Controller {
         }
         self.hunt.round += 1;
         let round = self.hunt.round;
+        self.hunt.flag.store(round, std::sync::atomic::Ordering::SeqCst);
         self.hunt.total = urls.len();
         self.hunt.answered = 0;
         self.hunt.found = 0;
-        let mut refused = 0;
-        for url in urls {
-            let (tx, http) = (self.tx.clone(), http.clone());
-            let u2 = url.clone();
-            let job = move || {
-                let title = crate::songs::stream_title(&http, &u2);
-                let _ = tx.send(Event::SongFound { round, url: u2, title });
-            };
-            if self.io.submit(20, job).is_err() {
-                refused += 1;
+        // a few threads of their own at a low priority take the addresses one by one: three at a time, two while music
+        // plays; a newer round (or the end of the list) makes them stop
+        let queue = Arc::new(std::sync::Mutex::new(urls.into_iter().collect::<VecDeque<String>>()));
+        let workers = (if self.view.playing.is_some() { SONG_HUNT_WORKERS - 1 } else { SONG_HUNT_WORKERS }).min(self.hunt.total);
+        let mut started = 0;
+        for _ in 0..workers {
+            let (tx, http, queue, flag) = (self.tx.clone(), http.clone(), queue.clone(), self.hunt.flag.clone());
+            let spawned = std::thread::Builder::new().name("song-hunt".into()).spawn(move || {
+                st_net::prio::lower_current_thread();
+                while flag.load(std::sync::atomic::Ordering::SeqCst) == round {
+                    let Some(url) = queue.lock().ok().and_then(|mut q| q.pop_front()) else { break };
+                    let title = crate::songs::stream_title(&http, &url);
+                    let _ = tx.send(Event::SongFound { round, url, title });
+                }
+            });
+            if spawned.is_ok() {
+                started += 1;
             }
         }
-        self.hunt.total -= refused;
+        if started == 0 {
+            self.hunt.total = 0;
+            return;
+        }
         self.hunt_status();
     }
 
@@ -1334,20 +1355,52 @@ impl Controller {
             }
             return;
         }
+        // feeds take turns, so two lists of one feed (the heaviest to ask for) are not under way together
+        let mut groups: Vec<VecDeque<(String, String, bool)>> = Vec::new();
+        for item in queue {
+            match groups.iter_mut().find(|g| g.front().is_some_and(|f| f.0 == item.0)) {
+                Some(g) => g.push_back(item),
+                None => groups.push(VecDeque::from([item])),
+            }
+        }
+        let mut queue: VecDeque<(String, String, bool)> = VecDeque::new();
+        while groups.iter().any(|g| !g.is_empty()) {
+            for g in groups.iter_mut() {
+                if let Some(item) = g.pop_front() {
+                    queue.push_back(item);
+                }
+            }
+        }
         let waiting = queue.iter().map(|(c, k, _)| (c.clone(), k.clone())).collect();
         let total = queue.len();
-        self.ra = Some(ReloadAll { queue, waiting, total, done: 0, failed: 0 });
+        if let Some(h) = &self.http {
+            h.reset_peak();
+        }
+        self.ra = Some(ReloadAll { queue, waiting, total, done: 0, failed: 0, pause_until: None });
         self.view.reload_all = true;
         self.pump_reload_all();
     }
 
-    /// Start queued lists of a Reload all run until `RELOAD_ALL_PARALLEL` are in flight.
+    /// Start queued lists of a Reload all run: two at a time, one while music plays (with a pause between lists), and
+    /// never a list of a feed that already has one under way.
     fn pump_reload_all(&mut self) {
+        let width = if self.view.playing.is_some() { 1 } else { RELOAD_ALL_PARALLEL };
         loop {
-            if self.ra.is_none() || self.bg.len() >= RELOAD_ALL_PARALLEL {
+            let Some(r) = self.ra.as_ref() else { break };
+            // the open list loading counts as one of the lists under way
+            if self.bg.len() + usize::from(self.load.is_some()) >= width || r.pause_until.is_some_and(|t| Instant::now() < t) {
                 break;
             }
-            let Some((cid, cat, with_categories)) = self.ra.as_mut().and_then(|r| r.queue.pop_front()) else { break };
+            let pick = {
+                // a feed with a list under way (in the background, or the open list loading) is left alone
+                let mut busy: HashSet<&str> = self.bg.keys().map(|(c, _)| c.as_str()).collect();
+                if let Some(l) = &self.load {
+                    busy.insert(l.cid.as_str());
+                }
+                r.queue.iter().position(|(c, _, _)| !busy.contains(c.as_str())).or_else(|| (self.bg.is_empty() && self.load.is_none() && !r.queue.is_empty()).then_some(0))
+            };
+            let Some(i) = pick else { break };
+            let Some((cid, cat, with_categories)) = self.ra.as_mut().and_then(|r| r.queue.remove(i)) else { break };
             if !self.bg_refresh_pair(&cid, &cat, with_categories) {
                 if let Some(r) = self.ra.as_mut() {
                     r.waiting.remove(&(cid, cat));
@@ -1366,24 +1419,30 @@ impl Controller {
             if failed {
                 r.failed += 1;
             }
+            if self.view.playing.is_some() {
+                r.pause_until = Some(Instant::now() + RELOAD_ALL_PAUSE);
+            }
         }
         self.pump_reload_all();
     }
 
     fn ra_status(&mut self) {
         let Some(r) = &self.ra else { return };
+        let (now, peak) = self.http.as_ref().map_or((0, 0), |h| h.connections());
+        let conns = |c: usize| format!("{c} connection{}", if c == 1 { "" } else { "s" });
         if r.waiting.is_empty() && r.queue.is_empty() && self.load.is_none() {
             let failed_any = r.failed > 0;
             let text = if r.failed == 0 {
-                format!("Reload all finished \u{2014} {} lists refreshed", n(r.total))
+                format!("Reload all finished \u{2014} {} lists refreshed (at most {} at once)", n(r.total), conns(peak))
             } else {
-                format!("Reload all finished \u{2014} {} of {} lists refreshed, {} could not be (saved copies kept)", n(r.total - r.failed), n(r.total), n(r.failed))
+                format!("Reload all finished \u{2014} {} of {} lists refreshed, {} could not be (saved copies kept); at most {} at once", n(r.total - r.failed), n(r.total), n(r.failed), conns(peak))
             };
             self.ra = None;
             self.view.reload_all = false;
-            self.set_status(&text, failed_any, Some(10));
+            self.set_status(&text, failed_any, Some(15));
         } else {
-            let text = format!("Reload all: {} of {} lists done\u{2026}", n(r.done), n(r.total));
+            let tail = if self.view.playing.is_some() { "; one list at a time while music plays" } else { "" };
+            let text = format!("Reload all: {} of {} lists done\u{2026} ({} now, at most {}{tail})", n(r.done), n(r.total), conns(now), conns(peak));
             self.set_status(&text, false, None);
         }
     }
@@ -1633,8 +1692,9 @@ impl Controller {
             Event::Page { token, cid, rows, status, message, errors, complete, last, retrying } => {
                 self.on_page(token, cid, rows, status, message, errors, complete, last, retrying);
                 if self.ra.is_some() && last {
-                    // a Reload all run ends after the open list has loaded, so its summary is the last word
-                    self.ra_status();
+                    // the open list is loaded: its feed's other lists may go now, and a run that has nothing left
+                    // ends here, so its summary is the last word
+                    self.pump_reload_all();
                 }
             }
             Event::Transfer(done) => self.on_transfer(done),
@@ -1977,6 +2037,13 @@ impl Controller {
         self.io.set_max_threads(n);
     }
 
+    /// Options, Cache & Data tab: how many seconds of a station are collected before it plays (and after a dropout).
+    pub fn set_buffer_secs(&mut self, secs: u32) {
+        let secs = secs.clamp(1, st_player::MAX_BUFFER_SECS);
+        let _ = self.d.settings.set("stream_buffer_secs", Value::Number(secs.into()));
+        self.d.player.set_buffer_secs(secs);
+    }
+
     pub fn set_volume(&mut self, v: i32) {
         let v = v.clamp(0, 100);
         self.view.volume = v as u8;
@@ -1994,6 +2061,9 @@ impl Controller {
     /// The 1 s status poll: playback text, the end-of-stream check and the writer's error list.
     pub fn tick_1s(&mut self) {
         self.bg_secs += 1;
+        if self.ra.is_some() {
+            self.pump_reload_all();
+        }
         if self.bg_secs >= BACKGROUND_REFRESH_SECS {
             self.bg_secs = 0;
             self.background_refresh();
