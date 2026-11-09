@@ -34,21 +34,76 @@ pub const MAX_BUFFER_SECS: u32 = 30;
 /// stutter on and off.
 pub const REBUFFER_SECS: u32 = 3;
 
+/// How much of a station is collected before its sound starts: the chosen pre-roll, or with none the dropout wait (which
+/// then only matters after a dropout). The engine has one option for the start and for a dropout, so the adapter sets
+/// it back to `REBUFFER_SECS` once the sound has begun.
+fn start_wait(preroll: u32) -> u32 {
+    if preroll > 0 { preroll } else { REBUFFER_SECS }
+}
+
 /// The engine settings for a pre-roll of `preroll` seconds (0 = none). With a pre-roll a station waits until that much
 /// of it is collected before the sound starts, which gives a cushion against skipping; without one it starts at once.
 /// Either way the engine keeps 10 seconds more than it waits for ahead when the server sends faster than real time, and
 /// the sound output holds half a second, which carries it over a moment when the computer is busy.
 pub fn buffer_options(preroll: u32) -> Vec<(&'static str, String)> {
     let preroll = preroll.min(MAX_BUFFER_SECS);
-    let wait = preroll.max(REBUFFER_SECS);
+    // the cache holds the pre-roll (or a dropout wait) and 10 seconds more
+    let ahead = preroll.max(REBUFFER_SECS) + 10;
     vec![
         ("cache-pause-initial", if preroll > 0 { "yes" } else { "no" }.into()),
-        ("cache-pause-wait", wait.to_string()),
-        ("demuxer-readahead-secs", (wait + 10).to_string()),
-        ("cache-secs", (wait + 10).to_string()),
+        ("cache-pause-wait", start_wait(preroll).to_string()),
+        ("demuxer-readahead-secs", ahead.to_string()),
+        ("cache-secs", ahead.to_string()),
         ("demuxer-max-bytes", "16MiB".into()),
         ("audio-buffer", "0.5".into()),
     ]
+}
+
+/// Where a station is between "play" and its first sound, so the pre-roll wait can give way to the dropout wait.
+#[derive(Debug, Default)]
+struct Start {
+    /// A pre-roll is being collected: `cache-pause-wait` still holds it.
+    waiting: bool,
+    /// The station's file has been opened (this ends the old file's claim on the core).
+    loaded: bool,
+}
+
+impl Start {
+    fn begin(&mut self, preroll: u32) {
+        *self = Start { waiting: preroll > 0, loaded: false };
+    }
+
+    fn file_loaded(&mut self) {
+        self.loaded = true;
+    }
+
+    /// Whether the poll should look at the core now.
+    fn watching(&self) -> bool {
+        self.waiting && self.loaded
+    }
+
+    /// True once, when the sound has begun: the core is playing, not paused for the cache or still starting. `core_idle`
+    /// is the engine's own answer to that (`None` when it gave none).
+    fn sound_began(&mut self, core_idle: Option<bool>) -> bool {
+        let began = self.watching() && core_idle == Some(false);
+        if began {
+            self.waiting = false;
+        }
+        began
+    }
+}
+
+/// What an engine event does to the snapshot the UI reads. Only the playback generation that is playing counts.
+fn apply_event(snap: &mut Snapshot, generation: u64, ev: &Ev) {
+    if snap.generation != generation {
+        return;
+    }
+    match ev {
+        Ev::EndError { message, .. } => snap.error = redact_text(message, &[]),
+        // a later playlist entry plays: an earlier entry's failure no longer says anything about this station
+        Ev::FileLoaded => snap.error.clear(),
+        _ => {}
+    }
 }
 
 enum Cmd {
@@ -270,6 +325,8 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
 
     let (mut normalize, mut meter) = (false, false);
     let mut generation: u64 = 0;
+    let mut preroll = cfg.buffer_secs.min(MAX_BUFFER_SECS);
+    let mut start = Start::default();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
     let apply_filters = |mpv: &Mpv, normalize: bool, meter: bool| {
         let mut parts: Vec<&str> = Vec::new();
@@ -287,6 +344,9 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
             match rx.try_recv() {
                 Ok(Cmd::Play { url, generation: g }) => {
                     generation = g;
+                    // this start waits for the pre-roll; once the sound begins the poll sets the dropout wait again
+                    start.begin(preroll);
+                    let _ = mpv.set_property("cache-pause-wait", &start_wait(preroll).to_string());
                     if let Err(e) = mpv.command(&["loadfile", &url, "replace"]) {
                         let mut sh = shared.lock().unwrap();
                         if sh.snap.generation == g {
@@ -306,7 +366,12 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
                     apply_filters(&mpv, normalize, meter);
                 }
                 Ok(Cmd::Buffer(secs)) => {
+                    preroll = secs.min(MAX_BUFFER_SECS);
                     for (k, v) in buffer_options(secs) {
+                        // a station that is playing keeps its dropout wait; the new pre-roll is the wait of the next start
+                        if k == "cache-pause-wait" && !start.waiting {
+                            continue;
+                        }
                         let _ = mpv.set_property(k, &v);
                     }
                 }
@@ -330,18 +395,23 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
             }
         }
         // one event wait (short: the metering cadence is 33 ms)
-        match mpv.wait(if meter { 0.02 } else { 0.05 }) {
-            Ev::EndError { message, .. } => {
-                let mut sh = shared.lock().unwrap();
-                if sh.snap.generation == generation {
-                    sh.snap.error = redact_text(&message, &[]);
-                }
-            }
+        let ev = mpv.wait(if meter { 0.02 } else { 0.05 });
+        match ev {
             Ev::Shutdown => {
                 mpv.destroy();
                 return;
             }
+            Ev::FileLoaded => start.file_loaded(),
             _ => {}
+        }
+        if matches!(ev, Ev::EndError { .. } | Ev::FileLoaded) {
+            apply_event(&mut shared.lock().unwrap().snap, generation, &ev);
+        }
+        if start.watching() {
+            let core_idle = mpv.get_string("core-idle").map(|s| s == "yes");
+            if start.sound_began(core_idle) {
+                let _ = mpv.set_property("cache-pause-wait", &REBUFFER_SECS.to_string());
+            }
         }
         // poll the properties the UI reads, at 5 Hz (30 Hz while metering)
         let due = if meter { Duration::from_millis(30) } else { Duration::from_millis(200) };

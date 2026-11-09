@@ -12,6 +12,7 @@ pub const FORMAT_NODE: c_int = 6;
 pub const EV_NONE: c_int = 0;
 pub const EV_SHUTDOWN: c_int = 1;
 pub const EV_END_FILE: c_int = 7;
+pub const EV_FILE_LOADED: c_int = 8;
 pub const END_ERROR: c_int = 4;
 
 #[repr(C)]
@@ -290,6 +291,7 @@ impl Mpv {
                         Ev::EndOther
                     }
                 }
+                EV_FILE_LOADED => Ev::FileLoaded,
                 _ => Ev::Other,
             }
         }
@@ -315,5 +317,7 @@ pub enum Ev {
     Shutdown,
     EndError { code: i32, message: String, entry: i64 },
     EndOther,
+    /// A file, or a playlist entry, has been opened and is about to play.
+    FileLoaded,
     Other,
 }
