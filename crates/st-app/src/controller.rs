@@ -226,6 +226,9 @@ pub struct Controller {
     want_category: Option<String>,
     play_started: Option<Instant>,
     pending_play: bool,
+    /// The station the engine is still playing (with its player line) while another one is looked up or started:
+    /// it comes back if the new one does not start (plan 5.5, the earlier stream keeps playing until the new one is accepted).
+    switch_from: Option<(Playing, String)>,
     last_np: String,
     /// Songs heard, newest first, saved in the data folder; `song_rev` changes whenever the list does.
     pub song_history: Vec<crate::songlog::SongEntry>,
@@ -371,6 +374,7 @@ impl Controller {
             want_category: None,
             play_started: None,
             pending_play: false,
+            switch_from: None,
             last_np: String::new(),
             song_history,
             song_rev: 0,
@@ -1735,9 +1739,10 @@ impl Controller {
                         let msg = if result.status == Status::Error && result.message.is_empty() { "Unable to resolve station".to_string() } else { result.message.clone() };
                         let msg = if msg.is_empty() { "Unable to resolve station".to_string() } else { msg };
                         let m = self.redact(&msg);
-                        self.view.player_text = "Connection failed".into();
                         self.set_status(&format!("\u{26a0} {m}"), true, None);
-                        self.view.playing = None;
+                        if !self.fall_back() {
+                            self.view.player_text = "Connection failed".into();
+                        }
                     }
                 }
             }
@@ -1962,6 +1967,7 @@ impl Controller {
             self.set_status("\u{26a0} Unsupported station URL", true, None);
             return;
         };
+        self.keep_playing_for_now();
         self.play_gen += 1;
         let pgen = self.play_gen;
         self.pending_play = true;
@@ -1982,28 +1988,58 @@ impl Controller {
                 let _ = tx.send(Event::Resolved { play_gen: pgen, row: r2, result });
             };
             if self.playback.submit(0, job).is_err() {
+                // nothing is looking the station up, so nothing may keep waiting for it
                 self.set_status(crate::pool::QUEUE_FULL, true, None);
+                if !self.fall_back() {
+                    self.view.player_text = "Stopped".into();
+                }
             }
         } else {
-            self.pending_play = false;
             self.start_playback(row.clone(), &row);
         }
     }
 
+    /// A new station is about to take the player line. If the engine is playing one now, remember it; a lookup that is
+    /// still running (`pending_play`) means the engine's station was remembered already.
+    fn keep_playing_for_now(&mut self) {
+        if !self.pending_play {
+            self.switch_from = self.view.playing.clone().map(|p| (p, self.view.player_text.clone()));
+        }
+    }
+
+    /// The new station did not start. The earlier one is still playing, so its row and line come back; true when there was one.
+    fn fall_back(&mut self) -> bool {
+        self.pending_play = false;
+        match self.switch_from.take() {
+            Some((p, text)) => {
+                self.view.playing = Some(p);
+                self.view.player_text = text;
+                true
+            }
+            None => {
+                self.view.playing = None;
+                false
+            }
+        }
+    }
+
     fn start_playback(&mut self, to_play: Row, original: &Row) {
+        // whatever started this supersedes any lookup still running; its late answer is ignored by the generation
+        self.pending_play = false;
         let local = self.view.playing.as_ref().and_then(|p| self.meta(&p.source)).is_some_and(|m| m.local_files);
         if !valid_url(&to_play.url, false, false, local) {
             self.set_status("\u{26a0} This station did not resolve to a supported network stream", true, None);
-            self.view.playing = None;
+            self.fall_back();
             return;
         }
         if !self.d.player.play(&to_play.url, local, self.play_gen) {
             let e = self.d.player.error();
             let msg = self.redact(if e.is_empty() { "Audio playback is unavailable" } else { &e });
             self.set_status(&format!("\u{26a0} {msg}"), true, None);
-            self.view.playing = None;
+            self.fall_back();
             return;
         }
+        self.switch_from = None;
         self.play_started = Some(Instant::now());
         self.last_np.clear();
         let mut hist = original.clone();
@@ -2036,6 +2072,7 @@ impl Controller {
         }
         let mut row = Row::make(&redact_url(url), url);
         row.source = self.view.current_service.clone().filter(|s| st_core::security::valid_id(s));
+        self.keep_playing_for_now();
         self.play_gen += 1;
         self.view.playing = Some(Playing { row: row.clone(), source: self.view.current_service.clone().unwrap_or_default() });
         self.start_playback(row.clone(), &row);
@@ -2045,6 +2082,7 @@ impl Controller {
     pub fn stop(&mut self) {
         self.play_gen += 1;
         self.pending_play = false;
+        self.switch_from = None;
         self.d.player.stop();
         self.view.player_text = "Stopped".into();
         self.view.stream_info.clear();
