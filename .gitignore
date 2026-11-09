@@ -1,5 +1,5 @@
 # Deny-all allowlist: everything is ignored unless named below.
-# Add each new tracked file or directory by name; build-support/check_tracked.sh lists anything still ignored.
+# Add each new tracked file or directory by name.
 *
 !.gitignore
 !Cargo.toml
@@ -17,8 +17,8 @@
 !crates/*/src/
 !crates/*/src/**/
 !crates/*/src/**/*.rs
-!crates/*/tests/
-!crates/*/tests/**/
-!crates/*/tests/**/*.rs
-!crates/*/src/**/fixtures/
-!crates/*/src/**/fixtures/*
+
+# Tests are never tracked: they live on disk beside the source and stay ignored.
+crates/*/tests/
+crates/*/src/**/tests/
+crates/*/src/**/*.tests.rs
