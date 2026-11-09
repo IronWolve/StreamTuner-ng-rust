@@ -3,7 +3,7 @@
 
 use crate::icy::clean_icy_title;
 use crate::mpv::{Ev, Mpv, Value};
-use crate::{Player, Snapshot};
+use crate::{EngineState, Player, Snapshot};
 use st_core::compat::strip;
 use st_core::security::{redact_text, valid_url};
 use std::path::PathBuf;
@@ -160,28 +160,34 @@ pub fn levels_from(md: &Value) -> Option<[f32; 4]> {
 }
 
 impl EnginePlayer {
-    /// Never fails: a missing or broken engine leaves `available() == false` and every call a safe no-op.
+    /// Returns at once, so the window never waits for the engine: the library loads and initialises on the adapter
+    /// thread and the state is `Starting` until then. Never fails: a missing or broken engine ends in `Failed`, with
+    /// `available() == false`, the reason in `error()` and every call a safe no-op.
     pub fn new(cfg: EngineConfig) -> EnginePlayer {
-        let shared = Arc::new(Mutex::new(Shared { snap: Snapshot { volume: 70, ..Snapshot::default() } }));
+        let shared = Arc::new(Mutex::new(Shared { snap: Snapshot { volume: 70, state: EngineState::Starting, ..Snapshot::default() } }));
         let (tx, rx) = channel::<Cmd>();
-        let (ready_tx, ready_rx) = channel::<Result<(), String>>();
         let sh = shared.clone();
-        let spawned = std::thread::Builder::new().name("audio-engine".into()).spawn(move || adapter(cfg, rx, ready_tx, sh));
-        let result = match spawned {
-            Ok(_) => ready_rx.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| Err("audio engine did not start".into())),
-            Err(e) => Err(e.to_string()),
-        };
-        {
-            let mut g = shared.lock().unwrap();
-            match &result {
-                Ok(()) => g.snap.available = true,
-                Err(e) => {
-                    g.snap.available = false;
-                    g.snap.engine_error = e.clone();
-                }
-            }
+        if let Err(e) = std::thread::Builder::new().name("audio-engine".into()).spawn(move || adapter(cfg, rx, sh)) {
+            fail(&shared, e.to_string());
         }
-        EnginePlayer { tx: Mutex::new(if result.is_ok() { Some(tx) } else { None }), shared }
+        EnginePlayer { tx: Mutex::new(Some(tx)), shared }
+    }
+
+    /// Wait until the engine is up: true when it is `Ready`, false when it failed or `timeout` passed first. Only the
+    /// headless self-check and tests wait; the window reads the state from the snapshot instead.
+    pub fn wait_ready(&self, timeout: Duration) -> bool {
+        let end = Instant::now() + timeout;
+        loop {
+            match self.shared.lock().unwrap().snap.state {
+                EngineState::Ready => return true,
+                EngineState::Failed => return false,
+                EngineState::Starting => {}
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn send(&self, c: Cmd) -> bool {
@@ -191,12 +197,12 @@ impl EnginePlayer {
 
 impl Player for EnginePlayer {
     fn available(&self) -> bool {
-        self.shared.lock().unwrap().snap.available
+        self.shared.lock().unwrap().snap.state == EngineState::Ready
     }
 
     fn error(&self) -> String {
         let g = self.shared.lock().unwrap();
-        if g.snap.available { g.snap.error.clone() } else { g.snap.engine_error.clone() }
+        if g.snap.state == EngineState::Failed { g.snap.engine_error.clone() } else { g.snap.error.clone() }
     }
 
     fn play(&self, url: &str, local: bool, generation: u64) -> bool {
@@ -204,11 +210,12 @@ impl Player for EnginePlayer {
             self.shared.lock().unwrap().snap.error = "Unsupported or invalid network stream URL".into();
             return false;
         }
-        if !self.available() {
-            return false;
-        }
         {
             let mut g = self.shared.lock().unwrap();
+            // while the engine starts the station is queued (true); once it has failed there is nothing to play it
+            if g.snap.state == EngineState::Failed {
+                return false;
+            }
             g.snap.error.clear();
             g.snap.generation = generation;
             g.snap.icy_title.clear();
@@ -265,16 +272,26 @@ impl Player for EnginePlayer {
             }
         }
         let mut g = self.shared.lock().unwrap();
-        g.snap.available = false;
+        g.snap.state = EngineState::Failed;
         g.snap.playing = false;
     }
 }
 
-fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String>>, shared: Arc<Mutex<Shared>>) {
+/// The engine did not come up: publish why, and drop any station that was queued while it started.
+fn fail(shared: &Mutex<Shared>, why: String) {
+    let mut g = shared.lock().unwrap();
+    g.snap.state = EngineState::Failed;
+    g.snap.engine_error = why;
+    g.snap.playing = false;
+}
+
+/// Loads and initialises the engine first, then serves the commands in the order they were sent, so a volume or filter
+/// choice made while it was starting still applies (after the adapter's own `volume 70`).
+fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
     let mut mpv = match Mpv::load(cfg.library.clone()) {
         Ok(m) => m,
         Err(e) => {
-            let _ = ready.send(Err(e));
+            fail(&shared, e);
             return;
         }
     };
@@ -318,10 +335,10 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, ready: Sender<Result<(), String
     })();
     if let Err(e) = init {
         mpv.destroy();
-        let _ = ready.send(Err(e.lines().next().unwrap_or("engine init failed").to_string()));
+        fail(&shared, e.lines().next().unwrap_or("engine init failed").to_string());
         return;
     }
-    let _ = ready.send(Ok(()));
+    shared.lock().unwrap().snap.state = EngineState::Ready;
 
     let (mut normalize, mut meter) = (false, false);
     let mut generation: u64 = 0;

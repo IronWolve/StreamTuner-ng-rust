@@ -15,7 +15,7 @@ use st_core::security::{redact_text, redact_url, valid_url};
 use st_core::{station_row, Row, Status};
 use st_host::{Call, CallData, Method, OptionSource, PluginHost, PluginState, ProviderMeta};
 use st_net::{CancelToken, HttpService};
-use st_player::Player;
+use st_player::{EngineState, Player};
 use st_store::cache::{DiskCache, Payload, CATEGORIES_KEY};
 use st_store::files::Files;
 use st_store::lists::{Bookmarks, LocalStations};
@@ -244,6 +244,8 @@ pub struct Controller {
     want_category: Option<String>,
     play_started: Option<Instant>,
     pending_play: bool,
+    /// The audio engine was still starting when last looked at; `sync_engine` watches until it is up or has failed.
+    engine_starting: bool,
     /// The station the engine is still playing (with its player line) while another one is looked up or started:
     /// it comes back if the new one does not start (plan 5.5, the earlier stream keeps playing until the new one is accepted).
     switch_from: Option<(Playing, String)>,
@@ -328,6 +330,11 @@ fn n(x: usize) -> String {
     thousands(x as u64)
 }
 
+/// The status line when there is no audio engine.
+fn no_engine_text(why: &str) -> String {
+    format!("No audio engine \u{2014} {}", if why.is_empty() { "libmpv not found" } else { why })
+}
+
 impl Controller {
     pub fn new(d: Deps) -> Controller {
         let (tx, rx) = channel();
@@ -337,7 +344,10 @@ impl Controller {
         d.player.set_volume(volume as i32);
         d.player.set_normalize(normalize);
         let visualization = d.settings.get_str("visualization", "vu");
-        let no_engine = if d.player.available() { None } else { Some(d.player.error()) };
+        // the engine starts on its own thread: while it does there is no label and no complaint, only a failure shows
+        let engine = d.player.snapshot().state;
+        let engine_starting = engine == EngineState::Starting;
+        let no_engine = (engine == EngineState::Failed).then(|| d.player.error());
         let view = View {
             services: Vec::new(),
             current_service: None,
@@ -395,6 +405,7 @@ impl Controller {
             want_category: None,
             play_started: None,
             pending_play: false,
+            engine_starting,
             switch_from: None,
             last_np: String::new(),
             song_history,
@@ -426,9 +437,42 @@ impl Controller {
         };
         c.refresh_services();
         if let Some(e) = no_engine {
-            c.set_status(&format!("No audio engine \u{2014} {}", if e.is_empty() { "libmpv not found".to_string() } else { e }), false, None);
+            c.set_status(&no_engine_text(&e), false, None);
         }
         c
+    }
+
+    /// While the audio engine starts, watch for its answer. When it has failed: show the label and the status once, and
+    /// a station that was queued behind the start fails like any failed play (its row goes back to the earlier one if
+    /// there was one). True when something on screen changed.
+    fn sync_engine(&mut self) -> bool {
+        if !self.engine_starting {
+            return false;
+        }
+        let snap = self.d.player.snapshot();
+        match snap.state {
+            EngineState::Starting => false,
+            EngineState::Ready => {
+                self.engine_starting = false;
+                false
+            }
+            EngineState::Failed => {
+                self.engine_starting = false;
+                self.view.no_engine = Some(snap.engine_error.clone());
+                // a station still being looked up reaches `start_playback` later, which then fails on its own
+                let queued = self.view.playing.is_some() && !self.pending_play;
+                self.set_status(&no_engine_text(&snap.engine_error), queued, None);
+                if queued {
+                    if !self.fall_back() {
+                        self.view.player_text = "Connection failed".into();
+                    }
+                    self.view.stream_info.clear();
+                    self.play_started = None;
+                    self.discord_queue(DiscordAction::Clear);
+                }
+                true
+            }
+        }
     }
 
     /// The first screen: Favorites, its first category, with the loading text until the list arrives (plan 4.1).
@@ -1662,7 +1706,7 @@ impl Controller {
 
     /// Drain finished background work; true when anything on screen changed.
     pub fn pump(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.sync_engine();
         if let Some(t) = self.status_expires {
             if Instant::now() >= t {
                 self.status_expires = None;
@@ -2231,6 +2275,7 @@ impl Controller {
 
     /// The 1 s status poll: playback text, the end-of-stream check and the writer's error list.
     pub fn tick_1s(&mut self) {
+        self.sync_engine();
         self.bg_secs += 1;
         if self.ra.is_some() {
             self.pump_reload_all();
@@ -2445,6 +2490,7 @@ impl Controller {
     }
 
     pub fn shutdown(&mut self) {
+        self.engine_starting = false; // the player reports itself stopped from here on; that is not a failed start
         if let Some(d) = self.discord.take() {
             d.close();
         }

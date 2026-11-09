@@ -1,6 +1,6 @@
 //! A fake player for tests: records calls, serves a settable snapshot.
 
-use crate::{Player, Snapshot};
+use crate::{EngineState, Player, Snapshot};
 use st_core::security::valid_url;
 use std::sync::Mutex;
 
@@ -13,14 +13,18 @@ pub struct FakePlayer {
 impl FakePlayer {
     pub fn new() -> FakePlayer {
         let p = FakePlayer::default();
-        p.state.lock().unwrap().available = true;
+        p.state.lock().unwrap().state = EngineState::Ready;
         p.state.lock().unwrap().volume = 70;
         p
     }
 
     pub fn unavailable(reason: &str) -> FakePlayer {
         let p = FakePlayer::default();
-        p.state.lock().unwrap().engine_error = reason.into();
+        {
+            let mut s = p.state.lock().unwrap();
+            s.state = EngineState::Failed;
+            s.engine_error = reason.into();
+        }
         p
     }
 
@@ -35,18 +39,19 @@ impl FakePlayer {
 
 impl Player for FakePlayer {
     fn available(&self) -> bool {
-        self.state.lock().unwrap().available
+        self.state.lock().unwrap().state == EngineState::Ready
     }
     fn error(&self) -> String {
         let s = self.state.lock().unwrap();
-        if s.available { s.error.clone() } else { s.engine_error.clone() }
+        if s.state == EngineState::Failed { s.engine_error.clone() } else { s.error.clone() }
     }
     fn play(&self, url: &str, local: bool, generation: u64) -> bool {
         if !valid_url(url, false, false, local) {
             self.state.lock().unwrap().error = "Unsupported or invalid network stream URL".into();
             return false;
         }
-        if !self.available() {
+        // like the real engine: a station is queued while the engine starts, refused once it has failed
+        if self.state.lock().unwrap().state == EngineState::Failed {
             return false;
         }
         self.calls.lock().unwrap().push(format!("play {url} #{generation}"));
@@ -81,6 +86,6 @@ impl Player for FakePlayer {
     }
     fn shutdown(&self) {
         self.calls.lock().unwrap().push("shutdown".into());
-        self.state.lock().unwrap().available = false;
+        self.state.lock().unwrap().state = EngineState::Failed;
     }
 }

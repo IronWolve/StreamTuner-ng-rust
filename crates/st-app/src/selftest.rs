@@ -198,17 +198,19 @@ pub fn run(args: &[String], root: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode 
     if engine {
         check("native audio engine initializes with null output", &|| {
             let p = st_player::EnginePlayer::new(st_player::EngineConfig { audio_driver: Some("null".into()), ..Default::default() });
-            let ok = st_player::Player::available(&p);
+            // the engine starts on its own thread now; the check still allows it the same 10 seconds
+            let ok = p.wait_ready(Duration::from_secs(10)) && st_player::Player::available(&p);
             let why = st_player::Player::error(&p);
             st_player::Player::shutdown(&p);
-            if ok { Ok(()) } else { Err(format!("no engine: {why}")) }
+            if ok { Ok(()) } else { Err(format!("no engine: {}", if why.is_empty() { "audio engine did not start" } else { &why })) }
         });
         check("generated PCM decodes through null audio output", &|| {
             let path = scratch.join("tone.wav");
             std::fs::write(&path, tone_wav()).map_err(|e| e.to_string())?;
             let p = st_player::EnginePlayer::new(st_player::EngineConfig { audio_driver: Some("null".into()), ..Default::default() });
-            if !st_player::Player::available(&p) {
-                return Err(format!("no engine: {}", st_player::Player::error(&p)));
+            if !p.wait_ready(Duration::from_secs(10)) {
+                let why = st_player::Player::error(&p);
+                return Err(format!("no engine: {}", if why.is_empty() { "audio engine did not start" } else { &why }));
             }
             let abs = std::fs::canonicalize(&path).map_err(|e| e.to_string())?;
             let url = url::Url::from_file_path(&abs).map_err(|_| "no file URL for the tone".to_string())?;

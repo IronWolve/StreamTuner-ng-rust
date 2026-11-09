@@ -10,11 +10,22 @@ pub use engine::{buffer_options, levels_from, EngineConfig, EnginePlayer, DEFAUL
 pub use fake::FakePlayer;
 pub use icy::clean_icy_title;
 
+/// How far the engine's start-up has got. It loads on its own thread, so the window opens without waiting for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EngineState {
+    /// The library is loading and initialising; commands sent now are kept and applied in order once it is up.
+    #[default]
+    Starting,
+    Ready,
+    /// There is no engine (`Snapshot::engine_error` says why); every call is a safe no-op.
+    Failed,
+}
+
 /// Everything the UI reads about playback: an owned, cached copy (never a direct engine call).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Snapshot {
-    pub available: bool,
-    /// Why there is no engine (empty when there is one).
+    pub state: EngineState,
+    /// Why there is no engine (empty unless `state` is `Failed`).
     pub engine_error: String,
     /// The playback generation the values belong to.
     pub generation: u64,
@@ -33,10 +44,12 @@ pub struct Snapshot {
 }
 
 pub trait Player: Send + Sync {
+    /// True only when the engine is `Ready`; while it is still `Starting` this is false too (see `Snapshot::state`).
     fn available(&self) -> bool;
     /// The engine init failure, or the last play failure.
     fn error(&self) -> String;
-    /// Start playing; false when the URL is invalid or there is no engine.
+    /// Start playing; false when the URL is invalid or there is no engine. While the engine starts the station is
+    /// queued and this returns true; a failed start shows up later as `EngineState::Failed`.
     fn play(&self, url: &str, local: bool, generation: u64) -> bool;
     fn stop(&self);
     fn set_volume(&self, v: i32);
