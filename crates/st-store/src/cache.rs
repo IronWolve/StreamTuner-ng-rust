@@ -32,6 +32,16 @@ fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }
 
+/// How old a list stamped `ts` is at `now` (both seconds since 1970). A stamp that is not a real clock reading (not a
+/// number, before 1970, or more than a day ahead of now, as a clock set back would leave it) is a damaged file: no age,
+/// so the list counts as a miss and is fetched again.
+fn age_of(ts: f64, now: f64) -> Option<f64> {
+    if !ts.is_finite() || ts < 0.0 || ts > now + 86_400.0 {
+        return None;
+    }
+    Some((now - ts).max(0.0))
+}
+
 impl DiskCache {
     pub fn new(data_dir: &Path) -> DiskCache {
         DiskCache { dir: data_dir.join("cache"), max_bytes: MAX_CACHE_BYTES, max_disk_bytes: MAX_CACHE_DISK_BYTES, max_files: MAX_CACHE_FILES }
@@ -171,6 +181,7 @@ impl DiskCache {
             Some(Value::Number(n)) => n.as_f64()?,
             Some(_) => return None,
         };
+        let age = age_of(ts, now())?;
         let payload = if cat == CATEGORIES_KEY {
             let names: Vec<String> = match v.get("rows") {
                 Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
@@ -184,7 +195,7 @@ impl DiskCache {
         } else {
             Payload::Rows(station_rows(v.get("rows").unwrap_or(&Value::Null), false, None, None, None))
         };
-        Some((payload, (now() - ts).max(0.0)))
+        Some((payload, age))
     }
 
     pub fn clear_disk(&self) -> usize {

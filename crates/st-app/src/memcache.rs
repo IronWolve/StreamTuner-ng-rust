@@ -17,10 +17,14 @@ pub enum Stamp {
 }
 
 impl Stamp {
-    /// A stamp for data that is `age_secs` old now (a disk hit).
+    /// A stamp for data that is `age_secs` old now (a disk hit). An age that is not a number or does not fit a
+    /// `Duration` (a damaged cache stamp) counts as expired; the panicking constructor is never used.
     pub fn aged(age_secs: f64) -> Stamp {
-        let now = Instant::now();
-        match now.checked_sub(Duration::from_secs_f64(age_secs.max(0.0))) {
+        if age_secs.is_nan() {
+            return Stamp::Stale;
+        }
+        let Ok(age) = Duration::try_from_secs_f64(age_secs.max(0.0)) else { return Stamp::Stale };
+        match Instant::now().checked_sub(age) {
             Some(t) => Stamp::At(t),
             None => Stamp::Stale,
         }
