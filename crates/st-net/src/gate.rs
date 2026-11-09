@@ -32,6 +32,17 @@ fn public_v6(a: Ipv6Addr) -> bool {
     if let Some(v4) = a.to_ipv4_mapped() {
         return public_v4(v4);
     }
+    // NAT64: 64:ff9b::/96 (well known) carries an IPv4 address in the last 32 bits; a translator would deliver the
+    // request to that address. 64:ff9b:1::/48 is for an operator's own translators (the address can sit in other bit
+    // positions there), never a public destination, so all of it is refused.
+    if s[0] == 0x64 && s[1] == 0xff9b {
+        if s[2] == 1 {
+            return false;
+        }
+        if s[2] == 0 && s[3..6] == [0, 0, 0] {
+            return public_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
+        }
+    }
     // 6to4 (2002::/16) embeds an IPv4 address in bits 16..48
     if s[0] == 0x2002 {
         return public_v4(Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8));
@@ -80,7 +91,13 @@ impl Resolver for GateResolver {
         config: &ureq::config::Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let key = format!("{}:{}", uri.host().unwrap_or(""), uri.port_u16().unwrap_or(0));
+        // The stored addresses carry the port of the first lookup, so the key needs the port the request will really use.
+        let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("http") => 80,
+            Some("https") => 443,
+            _ => 0,
+        });
+        let key = format!("{}:{}", uri.host().unwrap_or(""), port);
         if let Some((at, addrs)) = self.cache.lock().unwrap().get(&key) {
             if at.elapsed() < Duration::from_secs(30) {
                 let mut out = self.inner.empty();
@@ -109,3 +126,6 @@ impl Resolver for GateResolver {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+include!("gate.tests.rs");
