@@ -62,6 +62,10 @@ impl Live365 {
             r.listformat = "url".into();
             rows.push(r);
         }
+        if rows.is_empty() {
+            // the sitemap lists thousands of stations; one that lists none is a changed or blocked reply, not an empty directory
+            return Err(ProviderError::new("ValueError", "Live365 sitemap lists no stations", "live365::all_stations"));
+        }
         rows.sort_by_key(|r| r.title.to_lowercase());
         Ok(rows)
     }
