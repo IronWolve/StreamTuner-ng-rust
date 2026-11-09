@@ -134,6 +134,20 @@ fn boundary_at(widths: &[f32], at: f32) -> usize {
     widths.len()
 }
 
+/// Where a step of `delta` rows lands among `len` visible rows, clamped, never wrapping, and whether that is a different
+/// row from `cur`. With nothing current a step forward lands on the first row and a step back on the last. None for an
+/// empty list.
+fn step_index(cur: Option<usize>, len: usize, delta: isize) -> Option<(usize, bool)> {
+    if len == 0 {
+        return None;
+    }
+    let next = match cur {
+        None => if delta >= 0 { 0 } else { len - 1 },
+        Some(i) => (i as isize + delta).clamp(0, len as isize - 1) as usize,
+    };
+    Some((next, cur != Some(next)))
+}
+
 /// What a field holds; it decides the filter control the Fields box offers for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKind {
@@ -785,10 +799,10 @@ impl StationTable {
         }
     }
 
-    /// Next or previous row of the visible, sorted and filtered list; clamped, no wrap. Returns the row now selected.
+    /// Next or previous row of the visible, sorted and filtered list; clamped, no wrap. Returns the row now selected, or
+    /// None when the selection did not move (an end of the list, or no rows), so a caller that plays it does not restart it.
     pub fn select_relative(&mut self, delta: isize, cx: &mut Context<Self>) -> Option<Row> {
-        self.move_selection(delta, cx);
-        self.selected_row()
+        if self.step_selection(delta, cx) { self.selected_row() } else { None }
     }
 
     /// What a row holds in a column, as typed: lower case, numbers as plain digits (blank for 0).
@@ -836,17 +850,19 @@ impl StationTable {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.order.is_empty() {
-            return;
-        }
+        self.step_selection(delta, cx);
+    }
+
+    /// Moves the selection by `delta` rows; false when it stayed on the row it was on.
+    fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
         let cur = self.selected.as_ref().and_then(|u| self.order.iter().position(|i| &self.rows[*i as usize].url == u));
-        let next = match cur {
-            None => if delta >= 0 { 0 } else { self.order.len() - 1 },
-            Some(i) => (i as isize + delta).clamp(0, self.order.len() as isize - 1) as usize,
+        let Some((next, moved)) = step_index(cur, self.order.len(), delta) else {
+            return false;
         };
         let url = self.rows[self.order[next] as usize].url.clone();
         self.select_url(Some(url), cx);
         self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
+        moved
     }
 }
 
