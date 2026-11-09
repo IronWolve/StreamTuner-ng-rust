@@ -1,0 +1,281 @@
+//! The media keys on Linux: this app as a media player on the session bus (the MPRIS interfaces). That is how the
+//! desktop's media keys, the shell's now-playing widget and command-line controllers reach it, on X11 and Wayland alike.
+//! Play and Pause act on the current state: Play does nothing while a station plays, Pause does nothing while stopped.
+//! No stream address is ever published: only the station name and the announced track.
+
+use super::linux::{push, Inbox};
+use super::{MediaKey, Playback, UiEvent};
+use st_core::identity::{APP_ID, APP_NAME};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use zbus::blocking::{connection::Builder, Connection};
+use zbus::interface;
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+
+const PATH: &str = "/org/mpris/MediaPlayer2";
+const NO_TRACK: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
+
+#[derive(Default)]
+struct Shared {
+    pb: Playback,
+    /// Bumped whenever the announced track changes, so each one gets its own track id.
+    serial: u64,
+}
+
+type State = Arc<Mutex<Shared>>;
+
+fn lock(s: &State) -> std::sync::MutexGuard<'_, Shared> {
+    s.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Title, artists and album as a shell shows them. A station that announces "Artist - Title" is split; any other
+/// announcement is the title with the station as the artist; with nothing announced the station is the title.
+pub(super) fn fields(pb: &Playback) -> (String, Vec<String>, String) {
+    let (station, track) = (pb.station.trim(), pb.track.trim());
+    if track.is_empty() {
+        return (station.to_string(), Vec::new(), String::new());
+    }
+    match track.split_once(" - ") {
+        Some((artist, title)) if !artist.trim().is_empty() && !title.trim().is_empty() => (title.trim().to_string(), vec![artist.trim().to_string()], station.to_string()),
+        _ => (track.to_string(), if station.is_empty() { Vec::new() } else { vec![station.to_string()] }, station.to_string()),
+    }
+}
+
+pub(super) fn status(pb: &Playback) -> &'static str {
+    if pb.playing { "Playing" } else { "Stopped" }
+}
+
+fn owned(v: Value<'_>) -> Option<OwnedValue> {
+    OwnedValue::try_from(v).ok()
+}
+
+fn metadata(s: &Shared) -> HashMap<String, OwnedValue> {
+    let mut m = HashMap::new();
+    if !s.pb.playing {
+        if let Some(v) = ObjectPath::try_from(NO_TRACK).ok().and_then(|p| owned(Value::ObjectPath(p))) {
+            m.insert("mpris:trackid".to_string(), v);
+        }
+        return m;
+    }
+    let (title, artists, album) = fields(&s.pb);
+    if let Some(v) = ObjectPath::try_from(format!("/org/mpris/MediaPlayer2/Track/{}", s.serial)).ok().and_then(|p| owned(Value::ObjectPath(p))) {
+        m.insert("mpris:trackid".to_string(), v);
+    }
+    if !title.is_empty() {
+        m.extend(owned(Value::from(title)).map(|v| ("xesam:title".to_string(), v)));
+    }
+    if !artists.is_empty() {
+        m.extend(owned(Value::from(artists)).map(|v| ("xesam:artist".to_string(), v)));
+    }
+    if !album.is_empty() {
+        m.extend(owned(Value::from(album)).map(|v| ("xesam:album".to_string(), v)));
+    }
+    m
+}
+
+struct Root {
+    inbox: Inbox,
+}
+
+#[interface(name = "org.mpris.MediaPlayer2")]
+impl Root {
+    fn raise(&self) {
+        push(&self.inbox, UiEvent::ShowWindow);
+    }
+
+    fn quit(&self) {
+        push(&self.inbox, UiEvent::Quit);
+    }
+
+    #[zbus(property)]
+    fn can_quit(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_raise(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn has_track_list(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn identity(&self) -> String {
+        APP_NAME.to_string()
+    }
+
+    #[zbus(property)]
+    fn desktop_entry(&self) -> String {
+        APP_ID.to_string()
+    }
+
+    #[zbus(property)]
+    fn supported_uri_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn supported_mime_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct Player {
+    inbox: Inbox,
+    state: State,
+}
+
+#[interface(name = "org.mpris.MediaPlayer2.Player")]
+impl Player {
+    fn next(&self) {
+        push(&self.inbox, UiEvent::Media(MediaKey::Next));
+    }
+
+    fn previous(&self) {
+        push(&self.inbox, UiEvent::Media(MediaKey::Prev));
+    }
+
+    fn pause(&self) {
+        if lock(&self.state).pb.playing {
+            push(&self.inbox, UiEvent::Stop);
+        }
+    }
+
+    fn play_pause(&self) {
+        push(&self.inbox, UiEvent::Media(MediaKey::PlayPause));
+    }
+
+    fn stop(&self) {
+        push(&self.inbox, UiEvent::Media(MediaKey::Stop));
+    }
+
+    fn play(&self) {
+        if !lock(&self.state).pb.playing {
+            push(&self.inbox, UiEvent::PlayStop);
+        }
+    }
+
+    // a live stream has no position
+    fn seek(&self, _offset: i64) {}
+
+    fn set_position(&self, _track_id: ObjectPath<'_>, _position: i64) {}
+
+    // stations are chosen in the window; a stream address handed in from outside is not played
+    fn open_uri(&self, _uri: &str) {}
+
+    #[zbus(property)]
+    fn playback_status(&self) -> String {
+        status(&lock(&self.state).pb).to_string()
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> String {
+        "None".to_string()
+    }
+
+    #[zbus(property)]
+    fn rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn metadata(&self) -> HashMap<String, OwnedValue> {
+        metadata(&lock(&self.state))
+    }
+
+    #[zbus(property)]
+    fn position(&self) -> i64 {
+        0
+    }
+
+    #[zbus(property)]
+    fn minimum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn maximum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn can_go_next(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_go_previous(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_play(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_pause(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn can_control(&self) -> bool {
+        true
+    }
+}
+
+/// The player on the session bus; it goes away with this value (or the process).
+pub(super) struct Service {
+    conn: Connection,
+    state: State,
+}
+
+impl Service {
+    /// Claim the player name. A second copy of the app (another data folder) gets a name of its own, as the
+    /// specification asks. `None` when there is no session bus: the media keys are then simply absent.
+    pub fn start(inbox: Inbox) -> Option<Service> {
+        let state = State::default();
+        for name in [format!("org.mpris.MediaPlayer2.{APP_ID}"), format!("org.mpris.MediaPlayer2.{APP_ID}.instance{}", std::process::id())] {
+            let built = Builder::session()
+                .and_then(|b| b.name(name.as_str()))
+                .and_then(|b| b.serve_at(PATH, Root { inbox: inbox.clone() }))
+                .and_then(|b| b.serve_at(PATH, Player { inbox: inbox.clone(), state: state.clone() }))
+                .and_then(|b| b.build());
+            if let Ok(conn) = built {
+                return Some(Service { conn, state });
+            }
+        }
+        None
+    }
+
+    /// Record what plays now and tell listeners that the status and the metadata changed.
+    pub fn set_playback(&self, pb: &Playback) {
+        {
+            let mut s = lock(&self.state);
+            if s.pb.track != pb.track || s.pb.station != pb.station || s.pb.playing != pb.playing {
+                s.serial += 1;
+            }
+            s.pb = pb.clone();
+        }
+        let Ok(iface) = self.conn.object_server().interface::<_, Player>(PATH) else { return };
+        let guard = iface.get();
+        let emitter = iface.signal_emitter();
+        zbus::block_on(async {
+            let _ = guard.playback_status_changed(emitter).await;
+            let _ = guard.metadata_changed(emitter).await;
+        });
+    }
+}

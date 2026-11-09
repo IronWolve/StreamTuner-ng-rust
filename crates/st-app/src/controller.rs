@@ -1927,6 +1927,11 @@ impl Controller {
         std::mem::take(&mut self.notifications)
     }
 
+    /// The track title the station announced last (empty before the first one); meaningful while something plays.
+    pub fn track_title(&self) -> &str {
+        &self.last_np
+    }
+
     // ------------------------------------------------------------------ playback
 
     fn source_of(&self, row: &Row) -> String {

@@ -1,9 +1,16 @@
-//! Desktop integration (plan 4.17): the tray icon and its menu, the Windows global media keys and OS notifications.
+//! Desktop integration (plan 4.17): the tray icon and its menu, the media keys and OS notifications.
+//! Windows: a tray icon with a menu the app draws itself, and global hotkeys. Linux: a tray over the session bus
+//! (the status-notifier protocol, so the desktop draws the menu) and the media keys as a media-player service.
 //! Everything here is best effort: when a piece is not available the window works without it.
-// the tray and the media keys exist on Windows only; elsewhere their event types are never produced
-#![cfg_attr(not(windows), allow(dead_code))]
+// on a platform without a tray or media keys their event types are never produced
+#![cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
 
 use st_core::compat::cut;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod mpris;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaKey {
@@ -13,15 +20,30 @@ pub(crate) enum MediaKey {
     Prev,
 }
 
+/// What is playing, as the media-player service and the tray menu show it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Playback {
+    /// A station is selected and playing or connecting.
+    pub playing: bool,
+    /// The station's name.
+    pub station: String,
+    /// The track title the station announced last, if any.
+    pub track: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UiEvent {
     ToggleWindow,
+    /// Bring the window up and to the front (a media-player "Raise"); unlike `ToggleWindow` it never hides it.
+    ShowWindow,
     PlayStop,
     Stop,
     Favorite(usize),
     Quit,
     Media(MediaKey),
-    /// A right-click on the tray icon, at this physical screen position: the app draws its own menu there.
+    /// A right-click on the tray icon, at this physical screen position: the app draws its own menu there (Windows;
+    /// a Linux desktop draws the tray menu itself).
+    #[cfg_attr(not(windows), allow(dead_code))]
     TrayMenu { x: i32, y: i32 },
 }
 
@@ -47,7 +69,7 @@ pub(crate) fn notify(title: &str, body: &str) {
 
 #[cfg(windows)]
 mod sys {
-    use super::{clip60, MediaKey, UiEvent};
+    use super::{clip60, MediaKey, Playback, UiEvent};
     use global_hotkey::hotkey::{Code, HotKey};
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use std::collections::HashMap;
@@ -112,6 +134,10 @@ mod sys {
             }
         }
 
+        // the menu is drawn by the app from the window's own copy of these
+        pub fn set_favorites(&self, _titles: &[String]) {}
+        pub fn set_playback(&self, _pb: &Playback) {}
+
         pub fn poll(&self) -> Vec<UiEvent> {
             let mut out = Vec::new();
             while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
@@ -133,9 +159,12 @@ mod sys {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+use linux as sys;
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod sys {
-    use super::UiEvent;
+    use super::{Playback, UiEvent};
 
     /// No tray host and no global media keys on this platform: a plain window.
     pub struct Platform;
@@ -150,6 +179,8 @@ mod sys {
         pub fn set_visible(&self, _v: bool) {}
         pub fn set_icon(&self, _key: &str) {}
         pub fn set_now_playing(&self, _text: &str) {}
+        pub fn set_favorites(&self, _titles: &[String]) {}
+        pub fn set_playback(&self, _pb: &Playback) {}
         pub fn poll(&self) -> Vec<UiEvent> {
             Vec::new()
         }
@@ -163,11 +194,20 @@ pub(crate) struct Integration {
     icon: String,
     text: String,
     favs: Vec<String>,
+    playback: Playback,
 }
 
 impl Integration {
     pub fn new(enabled: bool, icon_key: &str) -> Integration {
-        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), favs: Vec::new() }
+        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), favs: Vec::new(), playback: Playback::default() }
+    }
+
+    /// Tell the media-player service and the tray menu what is playing; cheap when nothing changed.
+    pub fn set_playback(&mut self, pb: Playback) {
+        if pb != self.playback {
+            self.p.set_playback(&pb);
+            self.playback = pb;
+        }
     }
 
     /// True when a tray icon exists and is shown (close-to-tray needs this).
@@ -191,6 +231,7 @@ impl Integration {
         }
         if favorite_titles != self.favs.as_slice() {
             self.favs = favorite_titles.to_vec();
+            self.p.set_favorites(&self.favs);
         }
     }
 

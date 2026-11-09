@@ -373,6 +373,12 @@ impl RootView {
             let favs: Vec<String> = self.app.controller.deps().bookmarks.favorites().iter().take(25).map(|r| r.title.clone()).collect();
             let np = if self.app.controller.view.playing.is_some() { self.app.controller.view.player_text.clone() } else { "Stopped".to_string() };
             self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &favs);
+            let playing = self.app.controller.view.playing.as_ref();
+            self.integration.set_playback(integration::Playback {
+                playing: playing.is_some(),
+                station: playing.map(|p| p.row.title.clone()).unwrap_or_default(),
+                track: if playing.is_some() { self.app.controller.track_title().to_string() } else { String::new() },
+            });
         }
         for ev in self.integration.poll() {
             self.on_integration(ev, window, cx);
@@ -409,6 +415,10 @@ impl RootView {
             UiEvent::ToggleWindow => {
                 self.window_hidden = !self.window_hidden;
                 integration::set_window_visible(window, !self.window_hidden);
+            }
+            UiEvent::ShowWindow => {
+                self.window_hidden = false;
+                integration::set_window_visible(window, true);
             }
             UiEvent::PlayStop | UiEvent::Media(MediaKey::PlayPause) => self.toggle_play(cx),
             UiEvent::Stop | UiEvent::Media(MediaKey::Stop) => self.app.controller.stop(),
@@ -1056,7 +1066,8 @@ pub fn run(data: DataDir) -> ExitCode {
         let t = st_theme::find(&themes, &theme_id);
         apply_theme(&t, false, None, 14.0, cx);
         let bounds = shutdown::saved_bounds(&app.controller.deps().settings, cx).unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1060.0), px(660.0)), cx)));
-        let opts = WindowOptions { window_bounds: Some(bounds), ..WindowOptions::default() };
+        // the application id is what a Linux desktop matches to the program's menu entry and icon
+        let opts = WindowOptions { window_bounds: Some(bounds), app_id: Some(st_core::identity::APP_ID.to_string()), ..WindowOptions::default() };
         let (handle, root) = gpui_kit::open_window(opts, cx, |window, cx| {
             let view = cx.new(|cx| RootView::new(app, themes, theme_id, window, cx));
             let v = view.clone();
