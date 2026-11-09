@@ -353,6 +353,10 @@ impl RootView {
             changed = true;
         }
         let drained = self.icons.drain();
+        // evicted pictures: the window's texture memory keeps them until they are dropped here, on the UI thread
+        for img in drained.release {
+            cx.drop_image(img, Some(window));
+        }
         for m in drained.messages {
             self.app.controller.set_status(&m, false, Some(5));
             changed = true;

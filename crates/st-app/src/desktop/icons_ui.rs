@@ -4,6 +4,8 @@
 use crate::icons::{IconMode, IconStore};
 use crate::pool::Pool;
 use gpui_kit::RenderImage;
+use image::imageops::FilterType;
+use image::RgbaImage;
 use st_core::Row;
 use st_net::CancelToken;
 use st_store::settings::Settings;
@@ -13,7 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SLOT_CAP: usize = 512;
+/// Decoded pixels the station slots may hold in all (plan 9.3): the count above is kept for parity, bytes bound it as well.
+const ICON_BYTES_CAP: usize = 64 << 20;
 const RETRY_CAP: usize = 1024;
+/// Longest side of a station icon kept for the table. Its cells paint it at 16 px, so this stays sharp on a dense
+/// screen without holding a 1024 px picture per row.
+const CELL_PX: u32 = 128;
 
 #[derive(Clone)]
 enum Slot {
@@ -47,6 +54,10 @@ struct State {
     svc_epoch: u64,
     dirty: bool,
     art: Option<(String, Arc<RenderImage>)>,
+    /// Bytes of the pictures held by `Slot::Ready` slots (width x height x 4).
+    bytes: usize,
+    /// Pictures that left the maps; the window drops their textures on its next tick (`Drained::release`).
+    release: Vec<Arc<RenderImage>>,
 }
 
 pub(crate) struct IconManager {
@@ -62,6 +73,30 @@ pub(crate) struct IconManager {
 pub(crate) struct Drained {
     pub repaint: bool,
     pub messages: Vec<String>,
+    /// Pictures the window must drop from its texture atlas (`Context::drop_image`); only the window can do that.
+    pub release: Vec<Arc<RenderImage>>,
+}
+
+fn image_bytes(i: &RenderImage) -> usize {
+    let s = i.size(0);
+    i32::from(s.width).max(0) as usize * i32::from(s.height).max(0) as usize * 4
+}
+
+/// Shrink a picture so its longer side is at most `CELL_PX`, keeping the aspect ratio; a smaller one is left alone.
+fn fit_cell(img: RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let long = u64::from(w.max(h));
+    if long <= u64::from(CELL_PX) {
+        return img;
+    }
+    let side = |v: u32| ((u64::from(v) * u64::from(CELL_PX) / long) as u32).max(1);
+    image::imageops::resize(&img, side(w), side(h), FilterType::Triangle)
+}
+
+/// A station icon as a texture for the table cells: decoded, then shrunk to `CELL_PX`. The icon files on disk keep
+/// their size, and the art box and the service logos decode on their own paths.
+fn cell_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    st_ui::wallpaper::decode(bytes).map(|i| st_ui::wallpaper::to_render_image(fit_cell(i)))
 }
 
 impl IconManager {
@@ -86,6 +121,8 @@ impl IconManager {
                 svc_epoch: 0,
                 dirty: false,
                 art: None,
+                bytes: 0,
+                release: Vec::new(),
             }),
             tx,
             rx: Mutex::new(rx),
@@ -115,18 +152,41 @@ impl IconManager {
         st.cancel.cancel();
         st.cancel = CancelToken::new();
         st.epoch += 1;
+        // only in-flight slots go, and they hold no picture, so there is nothing to release
         st.slots.retain(|_, s| !matches!(s, Slot::InFlight));
         let keep: HashSet<String> = st.slots.keys().cloned().collect();
         st.order.retain(|k| keep.contains(k));
     }
 
+    /// Put `slot` under `key`, keeping `order` (one entry per slot) and `bytes` (the Ready pictures) in step.
+    /// A picture it replaces goes to `release`.
+    fn put(st: &mut State, key: &str, slot: Slot) {
+        if let Slot::Ready(i) = &slot {
+            st.bytes += image_bytes(i);
+        }
+        match st.slots.insert(key.to_string(), slot) {
+            None => st.order.push_back(key.to_string()),
+            Some(Slot::Ready(old)) => {
+                st.bytes = st.bytes.saturating_sub(image_bytes(&old));
+                st.release.push(old);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// A fetch is about to start for `key`.
+    fn begin(st: &mut State, key: &str) {
+        Self::put(st, key, Slot::InFlight);
+        Self::trim(st);
+    }
+
+    /// Evict the oldest slots until both caps hold; their pictures go to `release`.
     fn trim(st: &mut State) {
-        while st.slots.len() > SLOT_CAP {
-            match st.order.pop_front() {
-                Some(k) => {
-                    st.slots.remove(&k);
-                }
-                None => break,
+        while st.slots.len() > SLOT_CAP || st.bytes > ICON_BYTES_CAP {
+            let Some(k) = st.order.pop_front() else { break };
+            if let Some(Slot::Ready(i)) = st.slots.remove(&k) {
+                st.bytes = st.bytes.saturating_sub(image_bytes(&i));
+                st.release.push(i);
             }
         }
         while st.retry_at.len() > RETRY_CAP {
@@ -169,21 +229,19 @@ impl IconManager {
             }
             None => {}
         }
-        st.slots.insert(key.clone(), Slot::InFlight);
-        st.order.push_back(key.clone());
-        Self::trim(&mut st);
+        Self::begin(&mut st, &key);
         let (store, tx, cancel, epoch, small) = (self.store.clone(), self.tx.clone(), st.cancel.clone(), st.epoch, Self::small(&st));
         let row = row.clone();
         let derived = kind == 'd';
         let job_key = key.clone();
         let submitted = self.pool.submit(0, move || {
             let path = if derived { store.best_station_icon(&row, small, false, Some(&cancel)) } else { store.station_icon(&row.favicon, small, Some(&cancel)) };
-            let img = path.and_then(|p| std::fs::read(p).ok()).and_then(|b| st_ui::render_image_from_bytes(&b));
+            let img = path.and_then(|p| std::fs::read(p).ok()).and_then(|b| cell_image(&b));
             let _ = tx.send(Done::Station { key: job_key, epoch, img, derived });
         });
         if submitted.is_err() {
             // a full queue is retried after 2 s
-            st.slots.insert(key.clone(), Slot::Retry);
+            Self::put(&mut st, &key, Slot::Retry);
             st.retry_at.insert(key.clone(), Instant::now() + Duration::from_secs(2));
             st.retry_order.push_back(key);
         }
@@ -268,13 +326,15 @@ impl IconManager {
         st.cancel = CancelToken::new();
         st.epoch += 1;
         st.svc_epoch += 1;
-        st.slots.clear();
+        let (slots, service, art) = (std::mem::take(&mut st.slots), std::mem::take(&mut st.service), st.art.take());
+        st.release.extend(slots.into_values().filter_map(|s| if let Slot::Ready(i) = s { Some(i) } else { None }));
+        st.release.extend(service.into_values());
+        st.release.extend(art.map(|(_, i)| i));
+        st.bytes = 0;
         st.order.clear();
         st.retry_at.clear();
         st.retry_order.clear();
-        st.service.clear();
         st.service_asked.clear();
-        st.art = None;
         st.dirty = true;
         n
     }
@@ -283,23 +343,28 @@ impl IconManager {
     pub fn drain(&self) -> Drained {
         let rx = self.rx.lock().unwrap();
         let mut st = self.st.lock().unwrap();
-        let mut out = Drained { repaint: false, messages: Vec::new() };
+        let mut out = Drained { repaint: false, messages: Vec::new(), release: Vec::new() };
         while let Ok(done) = rx.try_recv() {
             match done {
                 Done::Station { key, epoch, img, derived } => {
                     if epoch != st.epoch {
                         continue;
                     }
+                    if !st.slots.contains_key(&key) {
+                        // trimmed while the fetch ran: keeping the picture would put it outside the caps for good
+                        if let Some(i) = img {
+                            st.release.push(i);
+                        }
+                        continue;
+                    }
                     match img {
                         Some(i) => {
-                            st.slots.insert(key.clone(), Slot::Ready(i));
+                            Self::put(&mut st, &key, Slot::Ready(i));
                             st.retry_at.remove(&key);
                         }
-                        None if derived => {
-                            st.slots.insert(key.clone(), Slot::Miss);
-                        }
+                        None if derived => Self::put(&mut st, &key, Slot::Miss),
                         None => {
-                            st.slots.insert(key.clone(), Slot::Retry);
+                            Self::put(&mut st, &key, Slot::Retry);
                             st.retry_at.insert(key.clone(), Instant::now() + Duration::from_secs(60));
                             st.retry_order.push_back(key.clone());
                         }
@@ -325,8 +390,8 @@ impl IconManager {
                     Some(i) => {
                         let sz = i.size(0);
                         out.messages.push(format!("Re-cached icon for {title}  ({}\u{d7}{})", i32::from(sz.width), i32::from(sz.height)));
-                        st.slots.insert(key.clone(), Slot::Ready(i));
-                        st.order.push_back(key);
+                        Self::put(&mut st, &key, Slot::Ready(i));
+                        Self::trim(&mut st);
                         out.repaint = true;
                     }
                     None => out.messages.push(format!("No broadcaster logo found for {title}")),
@@ -337,6 +402,7 @@ impl IconManager {
             st.dirty = false;
             out.repaint = true;
         }
+        out.release = std::mem::take(&mut st.release);
         out
     }
 }
