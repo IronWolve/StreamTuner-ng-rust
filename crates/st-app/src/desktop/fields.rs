@@ -4,6 +4,7 @@
 
 use super::dialogwin::{self, buttons, Builder, Parts, Reuse};
 use super::options::list_max;
+use super::prefs::feed_is_on_screen;
 use super::RootView;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
@@ -91,6 +92,14 @@ impl FieldsView {
             };
             fields.push(Field { key, label, kind, inputs, picked });
         }
+        // the ticks, values and counts here come from the table, which holds the feed on screen: when the main window
+        // moves to another feed this box no longer describes it, so it closes (the filters typed so far are kept)
+        cx.observe_in(&root, window, |this, root, window, cx| {
+            if !feed_is_on_screen(&this.cid, root.read(cx).app.controller.view.current_service.as_deref()) {
+                window.remove_window();
+            }
+        })
+        .detach();
         FieldsView { root, cid, fields, scroll: ScrollHandle::new(), live: false }
     }
 
@@ -165,8 +174,8 @@ impl Render for FieldsView {
                     .checked(is_shown)
                     .disabled(f.key == "title")
                     .on_click(cx.listener(move |this, _on: &bool, _w, cx| {
-                        let k = key.clone();
-                        this.root.update(cx, |r, cx| r.toggle_column(&k, cx));
+                        let (k, cid) = (key.clone(), this.cid.clone());
+                        this.root.update(cx, |r, cx| r.toggle_column_for(&cid, &k, cx));
                         cx.notify();
                     }));
                 let controls = match f.kind {

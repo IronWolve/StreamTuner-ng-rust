@@ -11,6 +11,12 @@ pub(crate) const WALLPAPERS: [(&str, &str); 4] = [("", "Theme default"), ("synth
 
 pub(crate) const IMAGE_SUFFIXES: [&str; 6] = ["png", "jpg", "jpeg", "webp", "bmp", "gif"];
 
+/// Whether feed `cid` is the one the main window shows now (`current`), the only one whose columns, values and counts the
+/// table holds.
+pub(crate) fn feed_is_on_screen(cid: &str, current: Option<&str>) -> bool {
+    current == Some(cid)
+}
+
 impl RootView {
     pub(crate) fn put(&self, key: &str, v: Value) {
         let _ = self.app.controller.deps().settings.set(key, v);
@@ -30,7 +36,7 @@ impl RootView {
         let t = st_theme::find(&self.themes, &s.get_str("theme", "dark"));
         self.theme_id = t.id.clone();
         let fam = s.get_str("app_font_family", "");
-        // with no configured family Windows uses Segoe UI; elsewhere the system font stays
+        // with no configured family Windows uses Segoe UI; elsewhere `apply_theme` puts back the toolkit's own family
         let fam = if fam.is_empty() || !st_theme::valid_font_family(&fam) { cfg!(windows).then(|| "Segoe UI".to_string()) } else { Some(fam) };
         self.font_px = s.get_int("app_font_size", 14).clamp(8, 28) as f32;
         self.sync_wallpaper(cx);
@@ -137,13 +143,20 @@ impl RootView {
         self.table.update(cx, |t, cx| t.set_hidden_extra(hidden, cx));
     }
 
-    /// Show or hide a column for the feed on screen. The choice belongs to that feed: it starts from the columns the table
-    /// shows now and is saved as `feed_columns[cid]`.
+    /// Show or hide a column for the feed on screen (the Columns menu).
     pub(crate) fn toggle_column(&mut self, key: &str, cx: &mut Context<Self>) {
-        if key == "title" {
+        let Some(cid) = self.app.controller.view.current_service.clone() else { return };
+        self.toggle_column_for(&cid, key, cx);
+    }
+
+    /// Show or hide a column for feed `cid`. The choice belongs to that feed: it starts from the columns the table shows
+    /// now and is saved as `feed_columns[cid]`. The table holds only the feed on screen, so a request for any other feed
+    /// (a Fields box left open while the main window moved on) changes nothing rather than the wrong feed.
+    pub(crate) fn toggle_column_for(&mut self, cid: &str, key: &str, cx: &mut Context<Self>) {
+        if key == "title" || !feed_is_on_screen(cid, self.app.controller.view.current_service.as_deref()) {
             return;
         }
-        let Some(cid) = self.app.controller.view.current_service.clone() else { return };
+        let cid = cid.to_string();
         let mut keys: Vec<String> = self.table.read(cx).column_choices().into_iter().filter(|(_, _, shown)| *shown).map(|(k, _, _)| k).collect();
         if let Some(i) = keys.iter().position(|k| k == key) {
             keys.remove(i);
@@ -236,3 +249,6 @@ impl RootView {
         });
     }
 }
+
+#[cfg(test)]
+include!("prefs.tests.rs");
