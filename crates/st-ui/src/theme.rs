@@ -31,6 +31,16 @@ pub struct Tokens {
 
 impl Global for Tokens {}
 
+/// The font family the kit had before this app first set one, kept so that clearing the font setting can put it back.
+struct InitialFont(SharedString);
+
+impl Global for InitialFont {}
+
+/// The family the kit should draw with: the configured one, or the kit's own when none is configured.
+fn family_to_use<'a>(configured: Option<&'a str>, initial: &'a str) -> &'a str {
+    configured.filter(|f| !f.is_empty()).unwrap_or(initial)
+}
+
 pub fn color(c: Rgb) -> Hsla {
     rgb(((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32).into()
 }
@@ -75,6 +85,12 @@ impl Tokens {
 
 /// Install the tokens and push the palette into the kit's theme.
 pub fn apply(t: &Theme, wallpaper: bool, font_family: Option<&str>, font_px: f32, cx: &mut App) {
+    // the first call comes before any configured family reaches the kit, so this is the kit's own default
+    if cx.try_global::<InitialFont>().is_none() {
+        let initial = KitTheme::global(cx).font_family.clone();
+        cx.set_global(InitialFont(initial));
+    }
+    let initial = cx.global::<InitialFont>().0.clone();
     let tokens = Tokens::from_theme(t, wallpaper);
     let tk = tokens.clone();
     KitTheme::update(cx, |k| {
@@ -131,9 +147,8 @@ pub fn apply(t: &Theme, wallpaper: bool, font_family: Option<&str>, font_px: f32
         c.tab_bar_segmented = tk.panel2.into();
         c.tab_foreground = tk.dim.into();
         c.tab_active_foreground = tk.text.into();
-        if let Some(f) = font_family {
-            k.font_family = f.to_string().into();
-        }
+        // None (nothing configured) restores the kit's family, so a font picked earlier does not outlive "System default"
+        k.font_family = family_to_use(font_family, &initial).to_string().into();
         k.font_size = px(font_px);
     });
     cx.set_global(tokens);
@@ -142,3 +157,6 @@ pub fn apply(t: &Theme, wallpaper: bool, font_family: Option<&str>, font_px: f32
 pub fn tokens(cx: &App) -> &Tokens {
     cx.global::<Tokens>()
 }
+
+#[cfg(test)]
+include!("theme.tests.rs");
