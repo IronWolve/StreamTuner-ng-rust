@@ -314,6 +314,56 @@ impl Populated {
     }
 }
 
+/// The selected station: its address (a row's identity) and, kept beside it, where that row sits in `rows`, so the
+/// window can ask for the row on every paint without a search through a list of 100,000. The place is a hint that is
+/// checked on every use (the row there must still have the address, else the list is searched), so it can cost time
+/// but never gives another row. `rows` changes only through `rows_replaced` and `rows_appended`; a Now Playing patch,
+/// a sort and a filter do not move a row inside `rows` (the sort and the filter only change `order`), so the place
+/// survives them. No place means the address is not in `rows`.
+#[derive(Debug, Default)]
+struct Selection {
+    url: Option<String>,
+    at: Option<usize>,
+}
+
+impl Selection {
+    fn url(&self) -> Option<&str> {
+        self.url.as_deref()
+    }
+
+    /// The first row with this address.
+    fn find(rows: &[Row], url: &str) -> Option<usize> {
+        rows.iter().position(|r| r.url == url)
+    }
+
+    /// Select another address (or none).
+    fn set(&mut self, url: Option<String>, rows: &[Row]) {
+        self.at = url.as_deref().and_then(|u| Self::find(rows, u));
+        self.url = url;
+    }
+
+    /// `rows` was replaced by another list: look for the selected address in it.
+    fn rows_replaced(&mut self, rows: &[Row]) {
+        self.at = self.url.as_deref().and_then(|u| Self::find(rows, u));
+    }
+
+    /// `rows` grew at its end, from `base` on: a place that was found stays right; an address that was missing may be
+    /// among the new rows.
+    fn rows_appended(&mut self, rows: &[Row], base: usize) {
+        if self.at.is_none() {
+            self.at = self.url.as_deref().and_then(|u| rows.get(base..).and_then(|tail| Self::find(tail, u))).map(|i| i + base);
+        }
+    }
+
+    /// Where the selected row is in `rows`: the remembered place if the row there still has the address, otherwise
+    /// a search (a place that went stale).
+    fn index(&self, rows: &[Row]) -> Option<usize> {
+        let url = self.url.as_deref()?;
+        let at = self.at?;
+        if rows.get(at).is_some_and(|r| r.url == url) { Some(at) } else { Self::find(rows, url) }
+    }
+}
+
 pub struct StationTable {
     rows: Arc<Vec<Row>>,
     haystack: Vec<String>,
@@ -326,7 +376,7 @@ pub struct StationTable {
     filter: String,
     /// The Fields box's filters for the feed on screen.
     field_filters: Vec<(Col, FieldFilter)>,
-    selected: Option<String>,
+    selected: Selection,
     scroll: UniformListScrollHandle,
     /// Horizontal scrolling of the header and the rows together, for when the columns are wider than the pane.
     hscroll: ScrollHandle,
@@ -505,7 +555,7 @@ impl StationTable {
             sort: None,
             filter: String::new(),
             field_filters: Vec::new(),
-            selected: None,
+            selected: Selection::default(),
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             width_hint: Vec::new(),
@@ -777,6 +827,7 @@ impl StationTable {
     pub fn set_rows(&mut self, rows: Arc<Vec<Row>>, cx: &mut Context<Self>) {
         self.haystack = rows.iter().map(Self::search_text).collect();
         self.populated = Populated::of(&rows);
+        self.selected.rows_replaced(&rows);
         self.rows = rows;
         self.rebuild(cx);
     }
@@ -788,6 +839,7 @@ impl StationTable {
         }
         self.haystack.extend(rows[base..].iter().map(Self::search_text));
         self.populated.add(&rows[base..]);
+        self.selected.rows_appended(&rows, base);
         self.rows = rows;
         self.rebuild(cx);
     }
@@ -913,12 +965,11 @@ impl StationTable {
     }
 
     pub fn selected_row(&self) -> Option<Row> {
-        let url = self.selected.as_ref()?;
-        self.rows.iter().find(|r| &r.url == url).cloned()
+        self.rows.get(self.selected.index(&self.rows)?).cloned()
     }
 
     pub fn select_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
-        self.selected = url;
+        self.selected.set(url, &self.rows);
         cx.emit(TableEvent::Selected(self.selected_row()));
         cx.notify();
     }
@@ -982,7 +1033,7 @@ impl StationTable {
         if n == 0 {
             return;
         }
-        let cur = self.selected.as_ref().and_then(|u| self.order.iter().position(|i| &self.rows[*i as usize].url == u));
+        let cur = self.selected.url().and_then(|u| self.order.iter().position(|i| self.rows[*i as usize].url == u));
         // a first or repeated letter looks after the selected row; a longer prefix may stay on it
         let start = match cur {
             None => 0,
@@ -1004,7 +1055,7 @@ impl StationTable {
 
     /// Moves the selection by `delta` rows; false when it stayed on the row it was on.
     fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        let cur = self.selected.as_ref().and_then(|u| self.order.iter().position(|i| &self.rows[*i as usize].url == u));
+        let cur = self.selected.url().and_then(|u| self.order.iter().position(|i| self.rows[*i as usize].url == u));
         let Some((next, moved)) = step_index(cur, self.order.len(), delta) else {
             return false;
         };
@@ -1140,7 +1191,7 @@ impl Render for StationTable {
                 range
                     .map(|vi| {
                         let r = &this.rows[this.order[vi] as usize];
-                        let selected = this.selected.as_deref() == Some(r.url.as_str());
+                        let selected = this.selected.url() == Some(r.url.as_str());
                         let url = r.url.clone();
                         let row_for_click = r.clone();
                         let row_for_ctx = r.clone();

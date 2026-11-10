@@ -633,7 +633,8 @@ impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.win_bounds = window.bounds();
         let t = tokens(cx).clone();
-        let v = self.app.controller.view.clone();
+        // borrowed, not copied: this runs for every repaint, and the elements below take their own copies of what they show
+        let v = &self.app.controller.view;
         window.set_window_title(identity::APP_NAME);
         let services: Vec<AnyElement> = v
             .services
@@ -683,7 +684,9 @@ impl Render for RootView {
                 .collect()
         };
         let playing = v.playing.is_some();
-        let fav_state = self.table.read(cx).selected_row().map(|r| self.app.controller.is_favorite(&r.url)).unwrap_or(false);
+        // asked once: the Favorite button needs both whether a row is selected and whether it is a favorite
+        let selected = self.table.read(cx).selected_row();
+        let fav_state = selected.as_ref().is_some_and(|r| self.app.controller.is_favorite(&r.url));
         let menubar = self.menubar(&t, cx);
         let scope_label = match self.search_scope {
             Scope::Loaded => "Loaded list",
@@ -703,7 +706,7 @@ impl Render for RootView {
                 cx.notify();
             })))
             .child(Button::new("addstation").label("Add station\u{2026}").disabled(self.app.controller.batch_pending).on_click(cx.listener(|this, _e, w, cx| this.add_station_dialog(w, cx))))
-            .child(Button::new("fav").label("\u{2605} Favorite").disabled(self.table.read(cx).selected_row().is_none()).when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
+            .child(Button::new("fav").label("\u{2605} Favorite").disabled(selected.is_none()).when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
                     this.toggle_favorite_row(&r);
                     cx.notify();
