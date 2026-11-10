@@ -67,6 +67,15 @@ impl Provider for Jamendo {
             Some(Value::Array(a)) => a.clone(),
             _ => Vec::new(),
         };
+        // HTTP 200 with a failure header (a blocked client id, a rate limit) is a refusal, not an empty directory
+        if let Some(head) = data.get("headers").filter(|h| h.is_object()) {
+            let status = head.get("status").map(py_str).unwrap_or_else(|| "success".into());
+            if !matches!(status.to_lowercase().as_str(), "success" | "ok") {
+                let why = head.get("error_message").filter(|v| py_truthy(v)).or_else(|| head.get("code").filter(|v| py_truthy(v))).map(py_str).unwrap_or_else(|| "failed".into());
+                let why: String = why.chars().take(120).collect();
+                return Err(ProviderError::new("ValueError", &format!("Jamendo refused the request: {why}"), origin));
+            }
+        }
         let streams = fan_out(ctx, &radios, 8, |rd| {
             let mut o = ctx.request();
             o.timeout = Duration::from_secs(12);
@@ -104,6 +113,9 @@ impl Provider for Jamendo {
             r.listformat = "url".into();
             let _ = to_count(None);
             rows.push(r);
+        }
+        if !radios.is_empty() && rows.is_empty() && q.is_none() {
+            return Err(ProviderError::new("ValueError", "Jamendo listed radios but none of their streams could be looked up", origin));
         }
         rows.sort_by_key(|r| r.title.to_lowercase());
         Ok(rows)

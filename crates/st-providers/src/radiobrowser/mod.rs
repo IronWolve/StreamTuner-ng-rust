@@ -186,6 +186,22 @@ impl RadioBrowser {
         }
     }
 
+    /// Title-case a tag for the category list without turning "80s" into "80S".
+    fn pretty_tag(tag: &str) -> String {
+        let titled = title_case(tag);
+        let mut out = String::with_capacity(titled.len());
+        let mut prev_digit = false;
+        for c in titled.chars() {
+            if prev_digit && c.is_ascii_uppercase() {
+                out.push(c.to_ascii_lowercase());
+            } else {
+                out.push(c);
+            }
+            prev_digit = c.is_ascii_digit();
+        }
+        out
+    }
+
     fn map(data: &[Value]) -> Vec<Row> {
         let mut rows = Vec::new();
         for s in data {
@@ -296,7 +312,7 @@ impl Provider for RadioBrowser {
             };
             match o.get("name") {
                 Some(v) if py_truthy(v) => match v {
-                    Value::String(s) => names.push(title_case(s)),
+                    Value::String(s) => names.push(Self::pretty_tag(s)),
                     _ => return Err(ProviderError::new("AttributeError", "name has no attribute 'title'", origin)),
                 },
                 _ => {}

@@ -1,7 +1,9 @@
 //! iHeartRadio: about 3,700 live US broadcast stations (the official AM/FM streams) through iHeart's keyless web-player API.
 //!
 //! The directory is fetched once, in pages, and kept in a snapshot: `GET https://us.api.iheart.com/api/v2/content/liveStations
-//! ?limit=500&offset=<n>` (20 s each) until `total` is reached. The call is **all-or-nothing**: reaching offset 20,000 before
+//! ?limit=500&offset=<n>` (20 s each). A full first page is followed by the remaining pages side by side (four at a time,
+//! three while a refresh runs), put back in page order; a short first page is still followed one page at a time. One
+//! transport hiccup on a page is asked again after 300 ms. The call is **all-or-nothing**: reaching offset 20,000 before
 //! `total` raises `iHeart directory exceeds its supported safety limit`, an early empty page raises, and any error or the
 //! airlock deadline yields no rows and nothing cached (the previously cached list stays on screen). Categories are the
 //! stations' primary genres with at least eight stations; `\u{2605} All Stations` is everything, filtered locally.
@@ -11,7 +13,8 @@
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy};
 use st_core::{ExtraColumn, ExtraKind, ExtraValue, Row};
-use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
+use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
+use st_net::NetError;
 use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
@@ -38,6 +41,46 @@ impl IHeart {
         IHeart { api: url.into(), snap: Snapshots::new() }
     }
 
+    /// One directory page. A transport error is asked again once, 300 ms later; cancel and the deadline are not.
+    fn fetch_page(&self, ctx: &CallContext, offset: usize) -> ProviderResult<(Vec<Value>, usize)> {
+        let mut attempt = 0u8;
+        loop {
+            if ctx.cancel.is_cancelled() {
+                return Err(ProviderError { text: "request cancelled".into(), origin: None });
+            }
+            let mut o = ctx.request();
+            o.timeout = Duration::from_secs(20);
+            match ctx.http.get_json(&format!("{}?limit={PAGE}&offset={offset}", self.api), &o) {
+                Err(e @ (NetError::Cancelled | NetError::Deadline)) => return Err(ProviderError::from_net(e, "iheart::load")),
+                Err(e) if attempt == 0 => {
+                    attempt = 1;
+                    for _ in 0..6 {
+                        if ctx.cancel.is_cancelled() {
+                            return Err(ProviderError { text: "request cancelled".into(), origin: None });
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let _ = e;
+                    continue;
+                }
+                Err(e) => return Err(ProviderError::from_net(e, "iheart::load")),
+                Ok(d) => {
+                    let Value::Object(d) = d else { return Err(err("ValueError", "iHeart returned an invalid station page")) };
+                    let hits = match d.get("hits") {
+                        Some(Value::Array(h)) if d.contains_key("total") => h.clone(),
+                        _ => return Err(err("ValueError", "iHeart station page is missing required fields")),
+                    };
+                    let raw = d.get("total").filter(|x| py_truthy(x));
+                    let n = match raw {
+                        None => 0,
+                        Some(v) => st_core::row::py_int(v).ok_or_else(|| err("ValueError", "invalid literal for int() with base 10"))?,
+                    };
+                    return Ok((hits, n.max(0) as usize));
+                }
+            }
+        }
+    }
+
     fn load(&self, ctx: &CallContext) -> ProviderResult<Vec<Row>> {
         let (generation, cached, current) = self.snap.read("stations");
         if current {
@@ -47,50 +90,55 @@ impl IHeart {
         }
         let mut rows: Vec<Row> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let (mut offset, mut total): (usize, Option<usize>) = (0, None);
-        while total.is_none_or(|t| offset < t) && offset < SAFETY_CAP {
-            if ctx.cancel.is_cancelled() {
-                return Err(ProviderError { text: "request cancelled".into(), origin: None });
-            }
-            let mut o = ctx.request();
-            o.timeout = Duration::from_secs(20);
-            let d = ctx.http.get_json(&format!("{}?limit={PAGE}&offset={offset}", self.api), &o).map_err(|e| ProviderError::from_net(e, "iheart::load"))?;
-            let Value::Object(d) = d else { return Err(err("ValueError", "iHeart returned an invalid station page")) };
-            let hits = match d.get("hits") {
-                Some(Value::Array(h)) if d.contains_key("total") => h.clone(),
-                _ => return Err(err("ValueError", "iHeart station page is missing required fields")),
-            };
-            let t = match total {
-                Some(t) => t,
-                None => {
-                    let v = d.get("total").filter(|x| py_truthy(x));
-                    let n = match v {
-                        None => 0,
-                        Some(v) => st_core::row::py_int(v).ok_or_else(|| err("ValueError", "invalid literal for int() with base 10"))?,
-                    };
-                    let n = n.max(0) as usize;
-                    if n == 0 && !hits.is_empty() {
-                        // stations without a usable total (0, false, null or "") are one page of a directory of unknown size
-                        return Err(err("ValueError", "iHeart station page has an unusable total"));
-                    }
-                    total = Some(n);
-                    n
-                }
-            };
-            if hits.is_empty() {
-                if offset < t {
-                    return Err(err("ValueError", "iHeart station directory ended before its reported total"));
-                }
-                break;
-            }
-            offset += hits.len();
-            for r in Self::map(&hits)? {
+        let take = |hits: &[Value], rows: &mut Vec<Row>, seen: &mut HashSet<String>| -> ProviderResult<()> {
+            for r in Self::map(hits)? {
                 if seen.insert(r.url.clone()) {
                     rows.push(r);
                 }
             }
+            Ok(())
+        };
+        let (hits, total) = self.fetch_page(ctx, 0)?;
+        if total == 0 && !hits.is_empty() {
+            // stations without a usable total (0, false, null or "") are one page of a directory of unknown size
+            return Err(err("ValueError", "iHeart station page has an unusable total"));
         }
-        if total.is_some_and(|t| offset < t) {
+        if hits.is_empty() && total > 0 {
+            return Err(err("ValueError", "iHeart station directory ended before its reported total"));
+        }
+        take(&hits, &mut rows, &mut seen)?;
+        let mut offset = hits.len();
+        if hits.len() == PAGE && offset < total {
+            // a full first page: the rest of the directory goes out together and comes back in page order
+            let end = total.min(SAFETY_CAP);
+            let mut offsets = Vec::new();
+            let mut at = PAGE;
+            while at < end {
+                offsets.push(at);
+                at += PAGE;
+            }
+            let pages = fan_out(ctx, &offsets, 4, |at| self.fetch_page(ctx, *at).map(|(h, _)| h))?;
+            for later in &pages {
+                if later.is_empty() {
+                    return Err(err("ValueError", "iHeart station directory ended before its reported total"));
+                }
+                offset += later.len();
+                take(later, &mut rows, &mut seen)?;
+            }
+            if offset < total.min(SAFETY_CAP) {
+                return Err(err("ValueError", "iHeart station directory ended before its reported total"));
+            }
+        } else {
+            while offset < total && offset < SAFETY_CAP {
+                let (hits, _) = self.fetch_page(ctx, offset)?;
+                if hits.is_empty() {
+                    return Err(err("ValueError", "iHeart station directory ended before its reported total"));
+                }
+                offset += hits.len();
+                take(&hits, &mut rows, &mut seen)?;
+            }
+        }
+        if total > 0 && offset < total {
             return Err(err("ValueError", "iHeart directory exceeds its supported safety limit"));
         }
         Ok(self.snap.publish("stations", generation, rows))

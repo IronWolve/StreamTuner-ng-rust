@@ -149,18 +149,27 @@ impl Shoutcast {
     /// Fetch one bounded group of genres; per-genre failures are kept as errors, cancel and deadline propagate.
     fn sweep(&self, ctx: &CallContext, genres: &[String]) -> ProviderResult<(Vec<Row>, Vec<String>)> {
         let results = fan_out(ctx, genres, 10, |g| {
-            match self.post(ctx, "/Home/BrowseByGenre", vec![("genrename".into(), g.clone())], 15).map_err(|e| match e {
-                NetError::Cancelled => ProviderError { text: "request cancelled".into(), origin: None },
-                NetError::Deadline => ProviderError { text: "timed out".into(), origin: None },
-                other => ProviderError { text: other.to_string(), origin: None },
-            }) {
-                Ok(v) => match Self::map(&v) {
-                    Ok(rows) => Ok((rows, None)),
-                    Err(_) => Ok((Vec::new(), Some(format!("Shoutcast genre request failed: {g}")))),
-                },
-                Err(e) if e.text == "request cancelled" || e.text == "timed out" => Err(e),
-                Err(_) => Ok((Vec::new(), Some(format!("Shoutcast genre request failed: {g}")))),
+            // one hiccup in a few hundred genre requests must not drop that genre; cancel and the deadline still stop the sweep
+            for attempt in 0..2 {
+                match self.post(ctx, "/Home/BrowseByGenre", vec![("genrename".into(), g.clone())], 15) {
+                    Err(NetError::Cancelled) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+                    Err(NetError::Deadline) => return Err(ProviderError { text: "timed out".into(), origin: None }),
+                    Ok(v) => match Self::map(&v) {
+                        Ok(rows) => return Ok((rows, None)),
+                        Err(_) if attempt == 0 => {}
+                        Err(_) => return Ok((Vec::new(), Some(format!("Shoutcast genre request failed: {g}")))),
+                    },
+                    Err(_) if attempt == 0 => {}
+                    Err(_) => return Ok((Vec::new(), Some(format!("Shoutcast genre request failed: {g}")))),
+                }
+                for _ in 0..6 {
+                    if ctx.cancel.is_cancelled() {
+                        return Err(ProviderError { text: "request cancelled".into(), origin: None });
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
             }
+            Ok((Vec::new(), Some(format!("Shoutcast genre request failed: {g}"))))
         })?;
         let mut seen = HashSet::new();
         let mut rows = Vec::new();

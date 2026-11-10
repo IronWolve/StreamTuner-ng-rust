@@ -3,13 +3,13 @@
 //! Live365's station API is token-gated, but `sitemap-main.xml` publicly lists every station page and each URL embeds
 //! the mount id: `/station/<Name-Slug>-a<id>`. The sitemap is read once (about 5,400 stations): the name comes from the slug,
 //! the stream is `streaming.live365.com/<id>` (played directly, ICY). The `listen` page server-renders a small *featured*
-//! set; each featured stream is probed with a header-only request (`Icy-MetaData: 1`, 8 s, 12 in parallel) for richer
+//! set; each featured stream is probed with a header-only request (`Icy-MetaData: 1`, 4 s, 12 in parallel) for richer
 //! metadata. Replicated quirk: the probe has **no HTTP status check**, so a 4xx/5xx still yields a row built from the
 //! response headers (`title = icy-name or <id>`, `bitrate` only when all digits); a failed probe skips the station.
 //! Endpoints: `https://live365.com/sitemap-main.xml` (25 s), `https://live365.com/listen` (15 s).
 
 use regex::Regex;
-use st_core::Row;
+use st_core::{ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use st_net::{NetError, BROWSER_UA};
 use std::collections::BTreeSet;
@@ -60,6 +60,7 @@ impl Live365 {
             let mut r = Row::make(if name.is_empty() { &m[2] } else { &name }, &url);
             r.homepage = loc.to_string();
             r.listformat = "url".into();
+            r.extra.push(("live365_id".into(), ExtraValue::Text(m[2].to_string())));
             rows.push(r);
         }
         if rows.is_empty() {
@@ -74,7 +75,7 @@ impl Live365 {
         let url = format!("{}{sid}", self.stream);
         let mut o = ctx.request();
         o.headers = vec![("User-Agent".into(), BROWSER_UA.into()), ("Icy-MetaData".into(), "1".into())];
-        o.timeout = Duration::from_secs(8);
+        o.timeout = Duration::from_secs(4);
         o.header_only = true;
         let resp = match ctx.http.request(&url, &o) {
             Ok(r) => r,
@@ -88,6 +89,8 @@ impl Live365 {
         let mut r = Row::make(&name, &url);
         r.genre = h("icy-genre");
         r.homepage = h("icy-url");
+        r.description = h("icy-description");
+        r.extra.push(("live365_id".into(), ExtraValue::Text(sid.to_string())));
         r.bitrate = if !br.is_empty() && br.bytes().all(|b| b.is_ascii_digit()) { br.parse().unwrap_or(0) } else { 0 };
         r.format = { let c = h("content-type"); if c.is_empty() { "audio/mpeg".into() } else { c } };
         r.listformat = "url".into();
@@ -102,6 +105,9 @@ impl Live365 {
         o.timeout = Duration::from_secs(15);
         let html = ctx.http.get_text(&self.listen, &o).map_err(|e| ProviderError::from_net(e, "live365::featured"))?;
         let ids: Vec<String> = id_re.captures_iter(&html).map(|c| c[1].to_string()).collect::<BTreeSet<_>>().into_iter().collect();
+        if ids.is_empty() {
+            return Err(ProviderError::new("ValueError", "Live365's page no longer lists stations in the expected form (the page changed)", "live365::featured"));
+        }
         let mut rows: Vec<Row> = fan_out(ctx, &ids, 12, |sid| self.probe(ctx, sid))?.into_iter().flatten().collect();
         rows.sort_by_key(|r| r.title.to_lowercase());
         Ok(rows)
@@ -117,7 +123,8 @@ impl Default for Live365 {
 impl Provider for Live365 {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "Live365");
-        m.set_fields(&[]);
+        m.set_fields(&["genre", "bitrate", "format", "description"]);
+        m.extra_columns = vec![ExtraColumn { label: "Live365 ID".into(), key: "live365_id".into(), kind: ExtraKind::Text, shown: false }];
         m.description = "Live365 \u{2014} independent stations (full directory via the public sitemap).".into();
         m.homepage = "https://live365.com/".into();
         m.priority = Priority::Standard;

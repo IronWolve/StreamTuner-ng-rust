@@ -15,7 +15,8 @@ use st_core::compat::{py_truthy, strip};
 use st_core::security::valid_url;
 use st_core::urlparse::{quote, urlsplit};
 use st_core::Row;
-use st_host::{CallContext, OptionSpec, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
+use st_host::{fan_out, CallContext, OptionSpec, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
+use std::collections::HashSet;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -56,44 +57,9 @@ impl AudioAddict {
         let b = base.trim_end_matches('/').to_string();
         AudioAddict { api: b.clone(), playlist_api: b }
     }
-}
 
-impl Default for AudioAddict {
-    fn default() -> Self {
-        AudioAddict::new()
-    }
-}
-
-impl Provider for AudioAddict {
-    fn meta(&self) -> ProviderMeta {
-        let mut m = ProviderMeta::new(ID, "AudioAddict");
-        m.set_fields(&["description"]);
-        m.description = "AudioAddict family \u{2014} DI.FM, RadioTunes, JazzRadio, RockRadio, ClassicalRadio, ZenRadio.".into();
-        m.homepage = "https://www.audioaddict.com/".into();
-        m.priority = Priority::Optional;
-        m.has_search = true;
-        m.needs_resolve = true;
-        m.category_sort = false;
-        m.icon_emoji = Some("\u{1F39A}".into());
-        m.options_spec = vec![
-            OptionSpec::Choice {
-                key: "audioaddict_quality".into(),
-                label: "Bitrate".into(),
-                default: "_hi".into(),
-                choices: vec![("320 kbps MP3".into(), "_hi".into()), ("128 kbps AAC".into(), "".into()), ("64 kbps AAC".into(), "_aac".into())],
-            },
-            OptionSpec::Secret { key: "audioaddict_listen_key".into(), label: "Listen Key".into() },
-        ];
-        m
-    }
-
-    fn update_categories(&self, _ctx: &CallContext) -> ProviderResult<Vec<String>> {
-        Ok(NETWORKS.iter().map(|(l, _, _)| l.to_string()).collect())
-    }
-
-    fn update_streams(&self, ctx: &CallContext, category: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
+    fn network_rows(&self, ctx: &CallContext, category: &str, net: &str, domain: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
         let origin = "audioaddict::update_streams";
-        let Some((_, net, domain)) = NETWORKS.iter().find(|(l, _, _)| *l == category) else { return Ok(Vec::new()) };
         let mut o = ctx.request();
         o.timeout = Duration::from_secs(20);
         let data = ctx.http.get_json(&format!("{}/{net}/channels", self.api), &o).map_err(|e| ProviderError::from_net(e, origin))?;
@@ -133,6 +99,61 @@ impl Provider for AudioAddict {
             rows.push(r);
         }
         Ok(rows)
+    }
+}
+
+impl Default for AudioAddict {
+    fn default() -> Self {
+        AudioAddict::new()
+    }
+}
+
+impl Provider for AudioAddict {
+    fn meta(&self) -> ProviderMeta {
+        let mut m = ProviderMeta::new(ID, "AudioAddict");
+        m.set_fields(&["description"]);
+        m.description = "AudioAddict family \u{2014} DI.FM, RadioTunes, JazzRadio, RockRadio, ClassicalRadio, ZenRadio.".into();
+        m.homepage = "https://www.audioaddict.com/".into();
+        m.priority = Priority::Optional;
+        m.has_search = true;
+        m.needs_resolve = true;
+        m.category_sort = false;
+        m.icon_emoji = Some("\u{1F39A}".into());
+        m.options_spec = vec![
+            OptionSpec::Choice {
+                key: "audioaddict_quality".into(),
+                label: "Bitrate".into(),
+                default: "_hi".into(),
+                choices: vec![("320 kbps MP3".into(), "_hi".into()), ("128 kbps AAC".into(), "".into()), ("64 kbps AAC".into(), "_aac".into())],
+            },
+            OptionSpec::Secret { key: "audioaddict_listen_key".into(), label: "Listen Key".into() },
+        ];
+        m
+    }
+
+    fn update_categories(&self, _ctx: &CallContext) -> ProviderResult<Vec<String>> {
+        Ok(NETWORKS.iter().map(|(l, _, _)| l.to_string()).collect())
+    }
+
+    fn update_streams(&self, ctx: &CallContext, category: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
+        if let Some((label, net, domain)) = NETWORKS.iter().find(|(l, _, _)| *l == category) {
+            return self.network_rows(ctx, label, net, domain, search);
+        }
+        // an all-sources search names no network: look through every network, side by side
+        if search.filter(|s| !s.is_empty()).is_none() {
+            return Ok(Vec::new());
+        }
+        let groups = fan_out(ctx, &NETWORKS, 6, |(label, net, domain)| self.network_rows(ctx, label, net, domain, search))?;
+        let mut seen = HashSet::new();
+        let mut found = Vec::new();
+        for group in groups {
+            for row in group {
+                if seen.insert(row.url.clone()) {
+                    found.push(row);
+                }
+            }
+        }
+        Ok(found)
     }
 
     fn resolve_url(&self, ctx: &CallContext, row: &Row) -> ProviderResult<Row> {

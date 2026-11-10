@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy, strip};
-use st_core::{to_count, Row};
+use st_core::{ExtraColumn, ExtraKind, ExtraValue, to_count, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use std::time::Duration;
 
@@ -49,7 +49,12 @@ impl Default for RadioParadise {
 impl Provider for RadioParadise {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "Radio Paradise");
-        m.set_fields(&["format", "listeners"]);
+        m.set_fields(&["bitrate", "format", "listeners"]);
+        m.extra_columns = vec![
+            ExtraColumn { label: "Quality".into(), key: "quality".into(), kind: ExtraKind::Text, shown: true },
+            ExtraColumn { label: "Channel".into(), key: "rp_channel".into(), kind: ExtraKind::Int, shown: false },
+            ExtraColumn { label: "Type".into(), key: "kind".into(), kind: ExtraKind::Text, shown: false },
+        ];
         m.description = "Hand-curated, listener-supported radio \u{2014} every channel & quality.".into();
         m.homepage = "https://radioparadise.com/".into();
         m.priority = Priority::Standard;
@@ -111,10 +116,20 @@ impl Provider for RadioParadise {
                     continue;
                 }
                 let mut r = Row::make(&title, &format!("{STREAM}{path}"));
-                r.genre = "Radio Paradise".into();
                 r.listeners = listeners;
+                r.bitrate = if qk.bytes().all(|b| b.is_ascii_digit()) { qk.parse().unwrap_or(0) } else { 0 };
                 r.format = mime.into();
+                r.favicon = c.get("image").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
                 r.listformat = "url".into();
+                r.extra.push(("quality".into(), ExtraValue::Text((*label).into())));
+                if let Some(n) = c.get("chan").and_then(st_core::row::py_int).and_then(|n| i64::try_from(n).ok()) {
+                    r.extra.push(("rp_channel".into(), ExtraValue::Int(n)));
+                }
+                if let Some(k) = c.get("type").filter(|x| py_truthy(x)).map(py_str) {
+                    if !k.is_empty() {
+                        r.extra.push(("kind".into(), ExtraValue::Text(k)));
+                    }
+                }
                 rows.push(r);
             }
         }
