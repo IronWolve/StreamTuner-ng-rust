@@ -123,6 +123,8 @@ pub struct View {
     pub row_patch: Vec<(String, String)>,
     /// A search view is on screen (the Back to category button shows).
     pub in_search: bool,
+    /// A row just left the list on screen. The window selects the station that takes its place, then clears this.
+    pub select_after_drop: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -448,6 +450,7 @@ impl Controller {
             rows_append_rev: u64::MAX,
             row_patch: Vec::new(),
             in_search: false,
+            select_after_drop: None,
         };
         let song_history = crate::songlog::SongHistory::from_oldest_first(crate::songlog::load(d.files.root()));
         let songs_saver = crate::songlog::Saver::new(d.files.root());
@@ -2669,9 +2672,11 @@ impl Controller {
             Ok(now) => {
                 let in_favs = self.view.current_service.as_deref() == Some(FAVORITES) && self.view.current_category.as_deref() == Some("Favorites");
                 if !now && in_favs {
-                    let rows = self.d.bookmarks.list("Favorites", None);
-                    self.view.rows = Arc::new(rows);
-                    self.view.rows_rev += 1;
+                    if !self.drop_row_in_place(&row.url) {
+                        let rows = self.d.bookmarks.list("Favorites", None);
+                        self.view.rows = Arc::new(rows);
+                        self.view.rows_rev += 1;
+                    }
                     self.set_status(&format!("Removed from Favorites: {}", row.title), false, Some(3));
                 } else if now {
                     self.set_status(&format!("Favorited {}", row.title), false, Some(3));
@@ -2743,12 +2748,23 @@ impl Controller {
             return;
         }
         let msg = format!("Removed from Local: {title}");
-        if self.view.current_service.as_deref() == Some(LOCAL) {
-            self.select_category("My Stations");
+        if self.view.current_service.as_deref() == Some(LOCAL) && self.drop_row_in_place(url) {
             self.hold_notice(&msg);
         } else {
             self.set_status(&msg, false, Some(3));
         }
+    }
+
+    /// Take one station out of the list on screen. The sort, the scroll place and the other rows stay.
+    fn drop_row_in_place(&mut self, url: &str) -> bool {
+        if !self.view.rows.iter().any(|r| r.url == url) {
+            return false;
+        }
+        let rows: Vec<Row> = self.view.rows.iter().filter(|r| r.url != url).cloned().collect();
+        self.view.rows = Arc::new(rows);
+        self.view.rows_rev += 1;
+        self.view.select_after_drop = Some(url.to_string());
+        true
     }
 
     /// The window is on screen (`false` when it is hidden or minimised). A refresh that came due while it was away

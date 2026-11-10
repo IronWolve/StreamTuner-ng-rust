@@ -171,7 +171,7 @@ impl RootView {
                             cx.notify();
                         })
                     }))
-                    .item(gpui_kit::component::menu::PopupMenuItem::new(if is_fav { "Remove from Favorites" } else { "Add to Favorites" }).on_click(move |_e, _w, cx| {
+                    .item(gpui_kit::component::menu::PopupMenuItem::new(if is_fav { "Remove favorite" } else { "\u{2605} Favorite" }).on_click(move |_e, _w, cx| {
                         m2.update(cx, |t, cx| {
                             t.toggle_favorite_row(&r2, cx);
                             cx.notify();
@@ -219,7 +219,7 @@ impl RootView {
                     menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Open Website").on_click(move |_e, _w, cx| cx.open_url(&r4.homepage)));
                 }
                 if in_local {
-                    menu = menu.separator().item(gpui_kit::component::menu::PopupMenuItem::new("Remove").on_click(move |_e, _w, cx| {
+                    menu = menu.separator().item(gpui_kit::component::menu::PopupMenuItem::new("Remove from Local").on_click(move |_e, _w, cx| {
                         m5.update(cx, |t, cx| {
                             t.app.controller.remove_local(&r5.url);
                             cx.notify();
@@ -424,6 +424,11 @@ impl RootView {
         }
         let rev = self.app.controller.view.rows_rev;
         if rev != self.last_rev {
+            let dropped = self.app.controller.view.select_after_drop.clone();
+            let old_place = dropped.as_deref().and_then(|u| {
+                let table = self.table.read(cx);
+                (table.selected_url() == Some(u)).then(|| table.displayed_index(u)).flatten()
+            });
             self.last_rev = rev;
             let rows = self.app.controller.view.rows.clone();
             let extra = self.app.controller.view.extra_columns.clone();
@@ -434,7 +439,13 @@ impl RootView {
                     Some(base) => t.append_rows(rows, base, cx),
                     None => t.set_rows(rows, cx),
                 }
+                if let Some(at) = old_place {
+                    t.select_displayed_index(at, cx);
+                }
             });
+            if dropped.is_some() {
+                self.app.controller.view.select_after_drop = None;
+            }
             // the list taken holds every Now Playing text noted so far
             self.app.controller.view.row_patch.clear();
             changed = true;
@@ -518,7 +529,23 @@ impl RootView {
             }
             TableEvent::Context(_, _) | TableEvent::Selected(_) => cx.notify(),
             TableEvent::Space => self.space_pressed(true, cx),
+            TableEvent::Delete => self.delete_selected(cx),
         }
+    }
+
+    /// Delete removes the selected station from Local, or from the Favorites list. History and other feeds are left alone.
+    fn delete_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(row) = self.table.read(cx).selected_row() else { return };
+        let service = self.app.controller.view.current_service.as_deref();
+        let category = self.app.controller.view.current_category.as_deref();
+        if service == Some(crate::list_providers::LOCAL) {
+            self.app.controller.remove_local(&row.url);
+        } else if service == Some(crate::list_providers::FAVORITES) && category == Some("Favorites") && self.app.controller.is_favorite(&row.url) {
+            self.toggle_favorite_row(&row, cx);
+        } else {
+            return;
+        }
+        cx.notify();
     }
 
     /// The loaded-list filter waits 220 ms after the last keystroke.
@@ -830,7 +857,7 @@ impl Render for RootView {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .child(v.player_text.clone())
-                    .when(!self.np_menu, |d| d.tooltip(|window, cx| Tooltip::new("Right-click for track options (copy, search the web, info, website)").build(window, cx)))
+                    .when(!self.np_menu, |d| d.tooltip(|window, cx| Tooltip::new("Right-click for track options (favorite, copy, search the web, info, website)").build(window, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
                         this.np_menu = true;
                         cx.notify();
@@ -843,20 +870,55 @@ impl Render for RootView {
                     }));
                 np.context_menu(move |menu, _window, cx| {
                     let Some(p) = me.read(cx).app.controller.view.playing.clone() else { return menu };
-                    let (row, text) = (p.row.clone(), p.row.playing.clone());
-                    let mut menu = menu;
+                    let row = p.row;
+                    let text = row.playing.clone();
+                    let is_fav = me.read(cx).app.controller.is_favorite(&row.url);
+                    let (m_fav, r_fav) = (me.clone(), row.clone());
+                    let mut menu = menu
+                        .item(PopupMenuItem::new(if is_fav { "Remove favorite" } else { "\u{2605} Favorite" }).on_click(move |_e, _w, cx| {
+                            m_fav.update(cx, |t, cx| {
+                                t.toggle_favorite_row(&r_fav, cx);
+                                cx.notify();
+                            })
+                        }))
+                        .separator();
                     if !text.is_empty() {
-                        let t = text.clone();
-                        menu = menu.item(PopupMenuItem::new("Copy playing track").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(t.clone()))));
+                        let (t, m_copy) = (text.clone(), me.clone());
+                        menu = menu.item(PopupMenuItem::new("Copy playing track").on_click(move |_e, _w, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
+                            m_copy.update(cx, |v, cx| {
+                                v.app.controller.set_status("Song copied", false, Some(3));
+                                cx.notify();
+                            });
+                        }));
+                    }
+                    let (u, m_url) = (row.url.clone(), me.clone());
+                    menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
+                        m_url.update(cx, |v, cx| {
+                            v.app.controller.set_status("URL copied", false, Some(3));
+                            cx.notify();
+                        });
+                    }));
+                    if !text.is_empty() {
                         menu = menu.item(songs_ui::search_item(&text));
                     }
                     if !row.title.trim().is_empty() {
                         menu = menu.item(songs_ui::station_search_item(&row.title));
                     }
-                    let (u, r2, m2, hp) = (row.url.clone(), row.clone(), me.clone(), row.homepage.clone());
-                    menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| cx.write_to_clipboard(ClipboardItem::new_string(u.clone())))).separator().item(PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
-                        let r = r2.clone();
-                        m2.update(cx, |t, cx| t.station_info_dialog(r, window, cx));
+                    let (r_info, m_info, hp) = (row.clone(), me.clone(), row.homepage.clone());
+                    menu = menu.separator().item(PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
+                        let r = r_info.clone();
+                        m_info.update(cx, |t, cx| t.station_info_dialog(r, window, cx));
+                    }));
+                    let (r_icon, m_icon) = (row.clone(), me.clone());
+                    menu = menu.item(PopupMenuItem::new("Recache icon").on_click(move |_e, _w, cx| {
+                        let row = r_icon.clone();
+                        m_icon.update(cx, |t, cx| {
+                            t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
+                            t.icons.recache(&row);
+                            cx.notify();
+                        });
                     }));
                     if st_core::security::valid_url(&hp, false, true, false) {
                         menu = menu.item(PopupMenuItem::new("Open Website").on_click(move |_e, _w, cx| cx.open_url(&hp)));

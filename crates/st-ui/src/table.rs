@@ -68,6 +68,8 @@ pub enum TableEvent {
     ColumnsChanged,
     /// Plain Space: play the selected station, or stop the one playing.
     Space,
+    /// Delete: remove the selected station from Local or from Favorites.
+    Delete,
 }
 
 pub type FavFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -364,6 +366,11 @@ impl Selection {
         let at = self.at?;
         if rows.get(at).is_some_and(|r| r.url == url) { Some(at) } else { Self::find(rows, url) }
     }
+}
+
+/// The shown place to select after the row at `old` leaves a list that now has `shown` rows.
+fn place_after_removal(old: usize, shown: usize) -> Option<usize> {
+    if shown == 0 { None } else { Some(old.min(shown - 1)) }
 }
 
 pub struct StationTable {
@@ -976,6 +983,26 @@ impl StationTable {
         cx.notify();
     }
 
+    /// The selected address, even when that row has just left the list.
+    pub fn selected_url(&self) -> Option<&str> {
+        self.selected.url()
+    }
+
+    /// Where this address sits in the list as shown, after the sort and the filter.
+    pub fn displayed_index(&self, url: &str) -> Option<usize> {
+        self.order.iter().position(|&i| self.rows.get(i as usize).is_some_and(|r| r.url == url))
+    }
+
+    /// Select the station that took the place of a removed row, or the last one when that place is gone.
+    pub fn select_displayed_index(&mut self, old_place: usize, cx: &mut Context<Self>) {
+        let Some(i) = place_after_removal(old_place, self.order.len()) else {
+            self.select_url(None, cx);
+            return;
+        };
+        let url = self.rows.get(self.order[i] as usize).map(|r| r.url.clone());
+        self.select_url(url, cx);
+    }
+
     fn visible(&self) -> Vec<ColumnDef> {
         visible_columns(&self.columns, self.feed_cols.as_deref(), &self.visible_cols, &self.hidden_extra, &self.extra, self.offered.as_deref(), &|c| self.populated.has(c))
     }
@@ -1286,6 +1313,12 @@ impl Render for StationTable {
                     let typing = !this.typed.is_empty() && this.typed_at.is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(1000));
                     if plain && !typing {
                         cx.emit(TableEvent::Space);
+                    }
+                }
+                "delete" => {
+                    let m = &ev.keystroke.modifiers;
+                    if !(m.control || m.alt || m.platform || m.shift) {
+                        cx.emit(TableEvent::Delete);
                     }
                 }
                 _ => {
