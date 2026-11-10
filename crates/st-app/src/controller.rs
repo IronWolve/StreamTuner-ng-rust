@@ -46,6 +46,12 @@ const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
 const STARTUP_NOTE_HOLD: Duration = Duration::from_secs(8);
 /// The background refresh of the visible category runs every 20 minutes (plan 5.4).
 pub const BACKGROUND_REFRESH_SECS: u64 = 20 * 60;
+/// The 20-minute refresh leaves the All category and lists bigger than this to the 6-hour rule (D55).
+const REFRESH_MAX_ROWS: usize = 3_000;
+/// A page refused because the provider's slots are full is asked again this many times (D55).
+const BUSY_RETRIES: u32 = 6;
+/// How long a refresh that came due while the window was hidden waits after the window returns.
+const REFRESH_AFTER_SHOW: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope {
@@ -287,6 +293,16 @@ pub struct Controller {
     epochs: HashMap<String, u64>,
     cache_gen: u64,
     bg_secs: u64,
+    /// The window is on screen. A hidden or minimised window postpones the 20-minute refresh.
+    window_shown: bool,
+    /// The 20-minute refresh came due while nobody was looking.
+    refresh_due: bool,
+    /// When a postponed refresh may run (1.5 s after the window returns).
+    refresh_at: Option<Instant>,
+    /// Cancels the category fetch of the service just left. A search or a category click does not.
+    cat_cancel: CancelToken,
+    /// Cancels a disk read the view has already moved on from, before the file is parsed.
+    disk_cancel: CancelToken,
     /// The Options "Cache & Data" message line and the busy flag of an export or import.
     pub data_msg: String,
     pub data_busy: bool,
@@ -344,6 +360,25 @@ pub fn arrange_categories(meta: &ProviderMeta, names: &[String]) -> Vec<String> 
         }
     }
     out
+}
+
+/// Ask again when the provider's slots are still held by the categories just left. Other refusals are returned as they are.
+fn call_asking_again(host: &PluginHost, call: &Call, cancel: &CancelToken) -> st_core::CallResult<CallData> {
+    let mut tries = 0u32;
+    loop {
+        let r = host.call(call);
+        let busy = r.status == Status::Timeout && r.message == st_host::messages::STILL_RUNNING;
+        if !busy || tries >= BUSY_RETRIES || cancel.is_cancelled() || !host.is_enabled(&call.cid) {
+            return r;
+        }
+        tries += 1;
+        for _ in 0..10 {
+            if cancel.is_cancelled() {
+                return r;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 fn n(x: usize) -> String {
@@ -447,6 +482,11 @@ impl Controller {
             epochs: HashMap::new(),
             cache_gen: 0,
             bg_secs: 0,
+            window_shown: true,
+            refresh_due: false,
+            refresh_at: None,
+            cat_cancel: CancelToken::new(),
+            disk_cancel: CancelToken::new(),
             data_msg: String::new(),
             data_busy: false,
             data_rev: 0,
@@ -617,10 +657,19 @@ impl Controller {
         if let Some(a) = self.all.take() {
             a.cancel.cancel();
         }
+        // a list the view has passed is not parsed
+        self.disk_cancel.cancel();
+        self.disk_cancel = CancelToken::new();
         self.view.loading = false;
         self.view.can_cancel = false;
         self.view.in_search = false;
         self.view.notice_tip.clear();
+    }
+
+    /// Drop the category fetch of the previous service. The new token belongs to the service being entered.
+    fn replace_category_fetch(&mut self) {
+        self.cat_cancel.cancel();
+        self.cat_cancel = CancelToken::new();
     }
 
     /// A selection resets the table to the provider's default sort, or the natural order.
@@ -631,6 +680,7 @@ impl Controller {
     }
 
     pub fn select_service(&mut self, cid: &str) {
+        self.replace_category_fetch();
         self.cancel_load();
         self.svc_gen += 1;
         self.view_gen += 1;
@@ -663,11 +713,18 @@ impl Controller {
             let tx = self.tx.clone();
             let disk = self.d.disk.clone();
             let cid_s = cid.to_string();
+            let stop = self.disk_cancel.clone();
             let _ = self.cache.submit(0, move || {
+                if stop.is_cancelled() {
+                    return;
+                }
                 let hit = disk.load(&cid_s, CATEGORIES_KEY).and_then(|(p, age)| match p {
                     Payload::Categories(c) => Some((c, age)),
                     _ => None,
                 });
+                if stop.is_cancelled() {
+                    return;
+                }
                 let _ = tx.send(Event::CatsDisk { svc, cid: cid_s, hit });
             });
         }
@@ -678,10 +735,15 @@ impl Controller {
         let tx = self.tx.clone();
         let cid_s = cid.to_string();
         let fresh = method == Method::RefreshCategories;
+        let cancel = self.cat_cancel.clone();
         let job = move || {
             let mut call = Call::new(&cid_s, method);
             call.timeout = LOAD_TIMEOUT;
-            let result = host.call(&call);
+            call.cancel = Some(cancel.clone());
+            let result = call_asking_again(&host, &call, &cancel);
+            if cancel.is_cancelled() {
+                return;
+            }
             let _ = tx.send(Event::Cats { svc, cid: cid_s, result, fresh });
         };
         if self.work.submit(0, job).is_err() {
@@ -817,11 +879,18 @@ impl Controller {
         let tx = self.tx.clone();
         let disk = self.d.disk.clone();
         let (cid_s, cat_s) = (cid.clone(), cat.to_string());
+        let stop = self.disk_cancel.clone();
         let _ = self.cache.submit(0, move || {
+            if stop.is_cancelled() {
+                return;
+            }
             let hit = disk.load(&cid_s, &cat_s).and_then(|(p, age)| match p {
                 Payload::Rows(r) => Some((r, age)),
                 _ => None,
             });
+            if stop.is_cancelled() {
+                return;
+            }
             let _ = tx.send(Event::RowsDisk { token, cid: cid_s, cat: cat_s, hit });
         });
     }
@@ -887,7 +956,7 @@ impl Controller {
                 call.search = search_s.clone();
                 call.timeout = LOAD_TIMEOUT;
                 call.cancel = Some(cancel.clone());
-                let r = host.call(&call);
+                let r = call_asking_again(&host, &call, &cancel);
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -959,6 +1028,7 @@ impl Controller {
     pub fn reload(&mut self) {
         let (Some(cid), cat) = (self.view.current_service.clone(), self.view.current_category.clone()) else { return };
         let title = self.title_of(&cid);
+        self.replace_category_fetch();
         self.d.host.reenable_if_auto_disabled(&cid);
         *self.epochs.entry(cid.clone()).or_insert(0) += 1;
         for ((c, _), job) in self.bg.iter() {
@@ -1106,7 +1176,7 @@ impl Controller {
                 call.search = Some(query.clone());
                 call.timeout = LOAD_TIMEOUT;
                 call.cancel = Some(cancel.clone());
-                let r = host.call(&call);
+                let r = call_asking_again(&host, &call, &cancel);
                 if cancel.is_cancelled() {
                     return;
                 }
@@ -1247,6 +1317,11 @@ impl Controller {
     pub fn background_refresh(&mut self) {
         let (Some(cid), Some(cat)) = (self.view.current_service.clone(), self.view.current_category.clone()) else { return };
         if cid == FAVORITES || cid == LOCAL || cat.is_empty() || self.view.in_search || self.view.rows.is_empty() {
+            return;
+        }
+        // All, and a list too big to fetch quietly, wait for the 6-hour rule (a shown stale snapshot loads then).
+        let all = self.meta(&cid).is_some_and(|m| m.all_category.as_deref() == Some(cat.as_str()));
+        if all || self.view.rows.len() > REFRESH_MAX_ROWS {
             return;
         }
         self.bg_refresh_pair(&cid, &cat, true, 0);
@@ -1675,6 +1750,8 @@ impl Controller {
                 let _ = disk.save(&c2, CATEGORIES_KEY, &Payload::Categories(names));
             });
         }
+        // Compare with the saved snapshot, not the screen: the screen's Now Playing text is filled in live.
+        let unchanged = self.mem.get(&cid, &cat).is_some_and(|(prev, _)| prev.as_ref() == rows.as_slice());
         let arc = Arc::new(rows);
         self.mem.put(&cid, &cat, arc.clone(), Stamp::At(Instant::now()));
         let (disk, c2, k2, r2) = (self.d.disk.clone(), cid.clone(), cat.clone(), arc.clone());
@@ -1682,11 +1759,15 @@ impl Controller {
             let _ = disk.save(&c2, &k2, &Payload::Rows((*r2).clone()));
         });
         if quiet {
-            self.view.rows = arc.clone();
-            self.view.rows_rev += 1;
             self.view.can_retry = false;
             self.view.notice.clear();
-            self.set_status(&format!("{cat}: refreshed ({} stations)", n(arc.len())), false, Some(5));
+            if unchanged {
+                self.set_status(&format!("{cat}: up to date ({} stations)", n(arc.len())), false, Some(5));
+            } else {
+                self.view.rows = arc.clone();
+                self.view.rows_rev += 1;
+                self.set_status(&format!("{cat}: refreshed ({} stations)", n(arc.len())), false, Some(5));
+            }
         }
     }
 
@@ -1743,6 +1824,7 @@ impl Controller {
     /// Apply finished background work, at most `ROW_BUDGET` rows or `PUMP_BUDGET` of time per call (the rest waits in
     /// order for the next one); true when anything on screen changed.
     pub fn pump(&mut self) -> bool {
+        self.run_due_refresh();
         let mut changed = self.sync_engine();
         if let Some(t) = self.status_expires {
             if Instant::now() >= t {
@@ -2344,8 +2426,15 @@ impl Controller {
         }
         if self.bg_secs >= BACKGROUND_REFRESH_SECS {
             self.bg_secs = 0;
-            self.background_refresh();
+            if self.window_shown {
+                self.refresh_due = false;
+                self.refresh_at = None;
+                self.background_refresh();
+            } else {
+                self.refresh_due = true;
+            }
         }
+        self.run_due_refresh();
         let snap = self.d.player.snapshot();
         if self.view.playing.is_some() && !self.pending_play {
             if snap.playing {
@@ -2553,12 +2642,41 @@ impl Controller {
         }
     }
 
+    /// The window is on screen (`false` when it is hidden or minimised). A refresh that came due while it was away
+    /// runs 1.5 s after it returns.
+    pub fn set_window_visible(&mut self, shown: bool) {
+        if shown && !self.window_shown && self.refresh_due {
+            self.refresh_at = Some(Instant::now() + REFRESH_AFTER_SHOW);
+        }
+        self.window_shown = shown;
+    }
+
+    fn run_due_refresh(&mut self) {
+        if self.refresh_due && self.window_shown && self.refresh_at.is_some_and(|t| Instant::now() >= t) {
+            self.refresh_due = false;
+            self.refresh_at = None;
+            self.background_refresh();
+        }
+    }
+
+    /// Cancel Reload all and every background refresh without a status line. Used when the app is quitting.
+    fn stop_background_work(&mut self) {
+        self.ra_index.take();
+        self.ra.take();
+        for (_, job) in self.bg.drain() {
+            job.cancel.cancel();
+        }
+        self.view.reload_all = false;
+        self.cat_cancel.cancel();
+    }
+
     pub fn shutdown(&mut self) {
         self.engine_starting = false; // the player reports itself stopped from here on; that is not a failed start
         if let Some(d) = self.discord.take() {
             d.close();
         }
         self.cancel_load();
+        self.stop_background_work();
         // nothing reads the results from here on: dropping the receiver lets a worker waiting for room go on its way
         self.rx = sync_channel(1).1;
         self.d.player.stop();
@@ -2573,6 +2691,8 @@ impl Controller {
         self.work.shutdown();
         self.playback.shutdown();
         self.cache.shutdown();
+        // in-flight list saves finish, or the wait ends and the process may cut them (plan 5.9, 5 s)
+        let _ = self.cache.wait_idle(Duration::from_secs(5));
         self.io.shutdown();
     }
 

@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 pub const QUEUE_FULL: &str = "Background queue is full; try again shortly";
 
@@ -16,6 +17,8 @@ struct State {
     len: usize,
     threads: usize,
     idle: usize,
+    /// Jobs taken from the queue and not yet finished.
+    running: usize,
     stop: bool,
 }
 
@@ -33,7 +36,7 @@ impl Pool {
             name,
             max_threads: Arc::new(AtomicUsize::new(max_threads)),
             max_queue: 128,
-            state: Arc::new((Mutex::new(State { queue: BTreeMap::new(), len: 0, threads: 0, idle: 0, stop: false }), Condvar::new())),
+            state: Arc::new((Mutex::new(State { queue: BTreeMap::new(), len: 0, threads: 0, idle: 0, running: 0, stop: false }), Condvar::new())),
         }
     }
 
@@ -103,6 +106,25 @@ impl Pool {
         lock.lock().unwrap().stop = true;
         cv.notify_all();
     }
+
+    /// Wait until nothing is queued or running, or until `limit` passes. False when work was still going.
+    pub fn wait_idle(&self, limit: Duration) -> bool {
+        let (lock, cv) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        let deadline = Instant::now() + limit;
+        while g.len > 0 || g.running > 0 {
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let (next, timeout) = cv.wait_timeout(g, deadline - now).unwrap();
+            g = next;
+            if timeout.timed_out() && (g.len > 0 || g.running > 0) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 fn worker(st: Arc<(Mutex<State>, Condvar)>, max: Arc<AtomicUsize>) {
@@ -123,6 +145,7 @@ fn worker(st: Arc<(Mutex<State>, Condvar)>, max: Arc<AtomicUsize>) {
                 if let Some((&p, _)) = g.queue.iter().find(|(_, q)| !q.is_empty()) {
                     let job = g.queue.get_mut(&p).unwrap().pop_front().unwrap();
                     g.len -= 1;
+                    g.running += 1;
                     break Some(job);
                 }
                 if g.stop {
@@ -136,6 +159,9 @@ fn worker(st: Arc<(Mutex<State>, Condvar)>, max: Arc<AtomicUsize>) {
         match job {
             Some(j) => {
                 let _ = catch_unwind(AssertUnwindSafe(j));
+                let mut g = lock.lock().unwrap();
+                g.running = g.running.saturating_sub(1);
+                cv.notify_all();
             }
             None => return,
         }

@@ -311,6 +311,9 @@ impl RootView {
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ticks += 1;
+        // hidden in the tray, or not presented: the 20-minute refresh waits until the window is back
+        let shown = !self.window_hidden && window.is_visible();
+        self.app.controller.set_window_visible(shown);
         let mut changed = self.app.controller.pump();
         if self.poll_wallpaper() {
             changed = true;
