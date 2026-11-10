@@ -5,6 +5,8 @@ pub const DISABLED: &str = "plugin is disabled";
 pub const UNSUPPORTED_METHOD: &str = "unsupported plugin method";
 pub const STILL_RUNNING: &str = "previous plugin requests are still running";
 pub const CAPACITY_BUSY: &str = "plugin request capacity is busy";
+/// A second background call of a provider that already has one. Not recorded: it leaves a slot for the user's click.
+pub const BACKGROUND_ALREADY: &str = "a background refresh of this provider is already running";
 pub const QUEUE_FULL: &str = "plugin worker queue is full";
 pub const CANCELLED: &str = "request cancelled";
 pub const INVALID_PAGE_METADATA: &str = "Plugin returned invalid page metadata";

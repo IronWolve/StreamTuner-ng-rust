@@ -340,7 +340,7 @@ impl HttpService {
                 return Ok(Response { status, headers: hdrs, url, body: Vec::new() });
             }
             if status >= 400 && !opts.allow_error_status {
-                return Err(NetError::Request(format!("HTTPError fetching {}", redact_url(&url))));
+                return Err(NetError::Request(format!("HTTPError (HTTP {status}) fetching {}", redact_url(&url))));
             }
             let declared = resp.headers().get("content-length").and_then(|v| v.to_str().ok()).map(str::to_string);
             // A prefix read ends by itself, and the read loop still caps it, so a long announced length is not a reason to refuse.

@@ -106,6 +106,8 @@ struct Slots {
     total: usize,
     per_regular: HashMap<String, usize>,
     per_playback: HashMap<String, usize>,
+    /// Background calls under way per provider. At most one, so a click still finds a regular slot.
+    per_background: HashMap<String, usize>,
 }
 
 struct Inner {
@@ -130,6 +132,8 @@ struct Reservation {
     inner: Arc<Mutex<Inner>>,
     cid: String,
     playback: bool,
+    /// This call holds the provider's single background slot.
+    background: bool,
 }
 
 impl Drop for Reservation {
@@ -141,6 +145,11 @@ impl Drop for Reservation {
         *count = count.saturating_sub(1);
         if let Some(n) = per.get_mut(&self.cid) {
             *n = n.saturating_sub(1);
+        }
+        if self.background {
+            if let Some(n) = s.per_background.get_mut(&self.cid) {
+                *n = n.saturating_sub(1);
+            }
         }
     }
 }
@@ -232,9 +241,10 @@ impl PluginHost {
         {
             let mut g = self.inner.lock().unwrap();
             g.state.entry(cid.to_string()).or_default().enabled = Some(on);
-            if on {
-                if let Some(h) = g.health.get_mut(cid) {
-                    h.auto_disabled = false;
+            if let Some(h) = g.health.get_mut(cid) {
+                // Switching off by hand clears the trip, so that choice is what gets saved.
+                h.auto_disabled = false;
+                if on {
                     h.consecutive_errors = 0;
                 }
             }
@@ -275,7 +285,18 @@ impl PluginHost {
     }
 
     fn persist_state(&self) {
-        let snapshot = self.inner.lock().unwrap().state.clone();
+        // A provider switched off by the crash budget stays off for this run only. A dead network, a laptop waking
+        // up or a service down for an hour must not make it vanish from the sidebar after a restart (D54).
+        let snapshot = {
+            let g = self.inner.lock().unwrap();
+            let mut snapshot = g.state.clone();
+            for (cid, entry) in snapshot.iter_mut() {
+                if g.health.get(cid).is_some_and(|h| h.auto_disabled) {
+                    entry.enabled = Some(true);
+                }
+            }
+            snapshot
+        };
         (self.persist)(&snapshot);
     }
 
@@ -299,46 +320,47 @@ impl PluginHost {
         h.log.drain(..extra);
     }
 
-    fn record(&self, cid: &str, result: CallResult<CallData>) -> CallResult<CallData> {
-        let mut persist = false;
-        {
-            let mut g = self.inner.lock().unwrap();
-            let state_enabled_false = {
-                let h = g.health.entry(cid.to_string()).or_default();
-                h.status = Some(result.status);
-                h.message = result.message.clone();
-                if matches!(result.status, Status::Error | Status::Timeout) {
+    /// A `resolve_url` error does not count toward the three-error switch: a station that will not start is that
+    /// station's problem. The error is still logged and `error_count` still grows, and a later success still clears
+    /// the streak.
+    fn record(&self, req: &Call, result: CallResult<CallData>) -> CallResult<CallData> {
+        let cid = req.cid.as_str();
+        let counts = req.method != Method::ResolveUrl;
+        let mut g = self.inner.lock().unwrap();
+        let trip = {
+            let h = g.health.entry(cid.to_string()).or_default();
+            h.status = Some(result.status);
+            h.message = result.message.clone();
+            if matches!(result.status, Status::Error | Status::Timeout) {
+                if counts {
                     h.consecutive_errors += 1;
-                    h.error_count += 1;
-                    Self::log(h, &result.message);
-                    if h.consecutive_errors >= AUTO_DISABLE_THRESHOLD && !h.auto_disabled {
-                        h.auto_disabled = true;
-                        h.message = msg::auto_disabled(h.consecutive_errors, &result.message);
-                        true
-                    } else {
-                        false
-                    }
+                }
+                h.error_count += 1;
+                Self::log(h, &result.message);
+                if counts && h.consecutive_errors >= AUTO_DISABLE_THRESHOLD && !h.auto_disabled {
+                    h.auto_disabled = true;
+                    h.message = msg::auto_disabled(h.consecutive_errors, &result.message);
+                    true
                 } else {
-                    h.consecutive_errors = 0;
-                    h.ok_count += 1;
-                    if result.message.contains("rejected from") {
-                        Self::log(h, &result.message);
-                    }
-                    if result.status == Status::Partial {
-                        for e in result.errors.iter().take(5) {
-                            Self::log(h, &format!("partial: {e}"));
-                        }
-                    }
                     false
                 }
-            };
-            if state_enabled_false {
-                g.state.entry(cid.to_string()).or_default().enabled = Some(false);
-                persist = true;
+            } else {
+                h.consecutive_errors = 0;
+                h.ok_count += 1;
+                if result.message.contains("rejected from") {
+                    Self::log(h, &result.message);
+                }
+                if result.status == Status::Partial {
+                    for e in result.errors.iter().take(5) {
+                        Self::log(h, &format!("partial: {e}"));
+                    }
+                }
+                false
             }
-        }
-        if persist {
-            self.persist_state();
+        };
+        if trip {
+            // Off for this run. The file is not written here; a later save writes this provider as still on.
+            g.state.entry(cid.to_string()).or_default().enabled = Some(false);
         }
         result
     }
@@ -362,10 +384,15 @@ impl PluginHost {
         if !test_only && !self.is_enabled(cid) {
             return Self::fail(Status::Disabled, msg::DISABLED);
         }
-        // Capacity: per-provider cap 2 regular + 1 playback, then the lane's reserved slots, then the 16 total.
+        let background_slot = req.background && !req.playback;
+        // Capacity: one background call per provider (so a click keeps a slot), then per-provider cap 2 regular + 1
+        // playback, then the lane's reserved slots, then the 16 total. Refusals are not recorded.
         {
             let mut g = self.inner.lock().unwrap();
             let s = &mut g.slots;
+            if background_slot && s.per_background.get(cid).copied().unwrap_or(0) >= 1 {
+                return Self::fail(Status::Timeout, msg::BACKGROUND_ALREADY);
+            }
             let (per_limit, lane_used, lane_cap) =
                 if req.playback { (1, s.playback, PLAYBACK_SLOTS) } else { (2, s.regular, REGULAR_SLOTS) };
             let per_used = if req.playback { s.per_playback.get(cid) } else { s.per_regular.get(cid) }.copied().unwrap_or(0);
@@ -381,10 +408,13 @@ impl PluginHost {
             } else {
                 s.regular += 1;
                 *s.per_regular.entry(cid.to_string()).or_default() += 1;
+                if background_slot {
+                    *s.per_background.entry(cid.to_string()).or_default() += 1;
+                }
             }
             s.total += 1;
         }
-        let reservation = Reservation { inner: self.inner.clone(), cid: cid.to_string(), playback: req.playback };
+        let reservation = Reservation { inner: self.inner.clone(), cid: cid.to_string(), playback: req.playback, background: background_slot };
         let internal_cancel = CancelToken::new();
         let deadline = Instant::now() + req.timeout;
         let ctx = CallContext {
@@ -417,28 +447,28 @@ impl PluginHost {
         let raw = loop {
             if external.as_ref().is_some_and(CancelToken::is_cancelled) {
                 internal_cancel.cancel();
-                return self.record(cid, Self::fail(Status::Cancelled, msg::CANCELLED));
+                return self.record(req, Self::fail(Status::Cancelled, msg::CANCELLED));
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 internal_cancel.cancel();
-                return self.record(cid, Self::fail(Status::Timeout, &msg::timed_out(req.timeout.as_secs_f64())));
+                return self.record(req, Self::fail(Status::Timeout, &msg::timed_out(req.timeout.as_secs_f64())));
             }
             match rx.recv_timeout(remaining.min(Duration::from_millis(50))) {
                 Ok(r) => break r,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => {
-                    return self.record(cid, Self::fail(Status::Error, "worker ended without a result"));
+                    return self.record(req, Self::fail(Status::Error, "worker ended without a result"));
                 }
             }
         };
         if Instant::now() >= deadline {
             internal_cancel.cancel();
-            return self.record(cid, Self::fail(Status::Timeout, &msg::timed_out(req.timeout.as_secs_f64())));
+            return self.record(req, Self::fail(Status::Timeout, &msg::timed_out(req.timeout.as_secs_f64())));
         }
         if external.as_ref().is_some_and(CancelToken::is_cancelled) {
             internal_cancel.cancel();
-            return self.record(cid, Self::fail(Status::Cancelled, msg::CANCELLED));
+            return self.record(req, Self::fail(Status::Cancelled, msg::CANCELLED));
         }
         match raw {
             Err(e) => {
@@ -449,7 +479,7 @@ impl PluginHost {
                     }
                 }
                 let m: String = self.redact(&m).chars().take(2048).collect();
-                self.record(cid, Self::fail(Status::Error, &m))
+                self.record(req, Self::fail(Status::Error, &m))
             }
             Ok(raw) => self.finish(req, raw),
         }
@@ -466,25 +496,25 @@ impl PluginHost {
                     let mut r = CallResult::new(Status::Empty);
                     r.data = Some(CallData::Categories(Vec::new()));
                     r.message = msg::NO_RESULTS.into();
-                    return self.record(cid, r);
+                    return self.record(req, r);
                 }
                 let mut r = CallResult::new(Status::Ok);
                 r.data = Some(CallData::Categories(cats));
-                self.record(cid, r)
+                self.record(req, r)
             }
             Raw::Resolved(row) => {
                 if !valid_url(&row.url, false, false, local) {
-                    return self.record(cid, Self::fail(Status::Error, msg::INVALID_PLAYBACK_URL));
+                    return self.record(req, Self::fail(Status::Error, msg::INVALID_PLAYBACK_URL));
                 }
                 let mut r = CallResult::new(Status::Ok);
                 r.data = Some(CallData::Resolved(row));
-                self.record(cid, r)
+                self.record(req, r)
             }
             Raw::Rows(_) | Raw::Page(_) => {
                 let (rows, has_more, next_offset, complete, errors) = match raw {
                     Raw::Page(PageResult::Page { rows, has_more, next_offset, complete, errors }) => {
                         if next_offset.is_some_and(|n| n <= req.offset) {
-                            return self.record(cid, Self::fail(Status::Error, msg::INVALID_PAGE_METADATA));
+                            return self.record(req, Self::fail(Status::Error, msg::INVALID_PAGE_METADATA));
                         }
                         let mut next = next_offset;
                         if has_more && next.is_none() {
@@ -538,6 +568,10 @@ impl PluginHost {
                 if !safe_errors.is_empty() || !complete {
                     r = CallResult::new(Status::Partial);
                     r.message = msg::partial(safe_errors.len());
+                    if !note.is_empty() {
+                        r.message.push_str("; ");
+                        r.message.push_str(&note);
+                    }
                     r.complete = false;
                     r.errors = safe_errors;
                 } else if data.is_empty() {
@@ -550,7 +584,7 @@ impl PluginHost {
                 r.data = Some(CallData::Rows(data));
                 r.has_more = has_more;
                 r.next_offset = next_offset.map(|n| n as u64);
-                self.record(cid, r)
+                self.record(req, r)
             }
         }
     }

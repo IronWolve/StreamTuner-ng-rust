@@ -1657,6 +1657,10 @@ impl Controller {
         let looking = self.view.current_service.as_deref() == Some(cid.as_str()) && self.view.current_category.as_deref() == Some(cat.as_str());
         let quiet = looking && !self.view.loading && !self.view.in_search;
         if !complete || rows.is_empty() {
+            // A second background call was refused so the user's click keeps a slot. That is not a failed list.
+            if error == st_host::messages::BACKGROUND_ALREADY {
+                return;
+            }
             let _ = error;
             if quiet {
                 self.view.notice = "Showing saved stations \u{2014} refresh incomplete; use Retry".into();
