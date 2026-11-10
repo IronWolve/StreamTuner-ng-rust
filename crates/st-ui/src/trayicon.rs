@@ -65,6 +65,11 @@ impl Canvas {
 
 /// A `size` x `size` RGBA picture for `key` (an unknown key draws the music note).
 pub fn glyph(key: &str, size: u32) -> RgbaImage {
+    glyph_muted(key, size, false)
+}
+
+/// The same picture with a slash across it while the sound is muted.
+pub fn glyph_muted(key: &str, size: u32, muted: bool) -> RgbaImage {
     const S: u32 = 256; // drawn large, then reduced for smooth edges
     let k = S as f32 / 64.0;
     let mut bg = Canvas { img: RgbaImage::new(S, S), ink: Rgba([28, 31, 36, 255]) };
@@ -119,6 +124,10 @@ pub fn glyph(key: &str, size: u32) -> RgbaImage {
             c.seg(p(31.0, 14.0), p(46.0, 22.0), 4.0 * k);
             c.seg(p(46.0, 22.0), p(40.0, 30.0), 3.0 * k);
         }
+    }
+    if muted {
+        c.ink = Rgba([239, 119, 113, 255]);
+        c.seg(p(14.0, 14.0), p(50.0, 50.0), 4.0 * k);
     }
     resize(&c.img, size, size, FilterType::Triangle)
 }

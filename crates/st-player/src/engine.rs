@@ -110,6 +110,7 @@ enum Cmd {
     Play { url: String, generation: u64 },
     Stop,
     Volume(i64),
+    Mute(bool),
     Normalize(bool),
     Meter(bool),
     Buffer(u32),
@@ -218,6 +219,7 @@ impl Player for EnginePlayer {
             }
             g.snap.error.clear();
             g.snap.generation = generation;
+            g.snap.heard = false;
             g.snap.icy_title.clear();
             g.snap.playing = true; // not idle while connecting
             g.snap.bitrate_kbps = 0;
@@ -231,6 +233,7 @@ impl Player for EnginePlayer {
         {
             let mut g = self.shared.lock().unwrap();
             g.snap.playing = false;
+            g.snap.heard = false;
             g.snap.icy_title.clear();
         }
         self.send(Cmd::Stop);
@@ -240,6 +243,11 @@ impl Player for EnginePlayer {
         let v = v.clamp(0, 100);
         self.shared.lock().unwrap().snap.volume = v as u8;
         self.send(Cmd::Volume(v as i64));
+    }
+
+    fn set_muted(&self, on: bool) {
+        self.shared.lock().unwrap().snap.muted = on;
+        self.send(Cmd::Mute(on));
     }
 
     fn volume(&self) -> u8 {
@@ -361,9 +369,18 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             match rx.try_recv() {
                 Ok(Cmd::Play { url, generation: g }) => {
                     generation = g;
+                    // the poll of the previous station may have latched heard after play() cleared it; this start has not been heard
+                    {
+                        let mut sh = shared.lock().unwrap();
+                        if sh.snap.generation == g {
+                            sh.snap.heard = false;
+                        }
+                    }
                     // this start waits for the pre-roll; once the sound begins the poll sets the dropout wait again
                     start.begin(preroll);
                     let _ = mpv.set_property("cache-pause-wait", &start_wait(preroll).to_string());
+                    let muted = shared.lock().unwrap().snap.muted;
+                    let _ = mpv.set_property("mute", if muted { "yes" } else { "no" });
                     if let Err(e) = mpv.command(&["loadfile", &url, "replace"]) {
                         let mut sh = shared.lock().unwrap();
                         if sh.snap.generation == g {
@@ -377,6 +394,9 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                 }
                 Ok(Cmd::Volume(v)) => {
                     let _ = mpv.set_property("volume", &v.to_string());
+                }
+                Ok(Cmd::Mute(on)) => {
+                    let _ = mpv.set_property("mute", if on { "yes" } else { "no" });
                 }
                 Ok(Cmd::Normalize(on)) => {
                     normalize = on;
@@ -435,6 +455,7 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
         if last_poll.elapsed() >= due {
             last_poll = Instant::now();
             let idle = mpv.get_string("idle-active").is_some_and(|s| s == "yes");
+            let core_idle = mpv.get_string("core-idle").map(|s| s == "yes");
             let title = match mpv.get_node("metadata") {
                 Some(md @ Value::Map(_)) => {
                     let pick = |k: &str| match md.get(k) {
@@ -453,6 +474,10 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             // a reply is accepted only for the current playback generation
             if sh.snap.generation == generation {
                 sh.snap.playing = !idle;
+                // core-idle is false only while the core is actually advancing, which is the sound having started
+                if !idle && core_idle == Some(false) {
+                    sh.snap.heard = true;
+                }
                 sh.snap.icy_title = title;
                 sh.snap.bitrate_kbps = bitrate;
                 sh.snap.codec = codec;

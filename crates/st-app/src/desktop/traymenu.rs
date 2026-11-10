@@ -45,13 +45,14 @@ fn item(icon: Option<MenuIcon>, text: &str, action: Action) -> Row {
     Row::Item { icon, text: text.to_string(), action }
 }
 
-/// The main menu: now playing, Play / Stop, Stop, Favorites, Show / Hide, Quit.
-fn main_rows(now_playing: &str) -> Vec<Row> {
+/// The main menu: now playing, Play / Stop, Stop, Mute, Favorites, Show / Hide, Quit.
+fn main_rows(now_playing: &str, muted: bool) -> Vec<Row> {
     vec![
         item(Some(MenuIcon::Note), &clip60(now_playing), Action::Disabled),
         Row::Sep,
         item(Some(MenuIcon::Play), "Play / Stop", Action::Event(UiEvent::PlayStop)),
         item(Some(MenuIcon::Stop), "Stop", Action::Event(UiEvent::Stop)),
+        item(Some(if muted { MenuIcon::Muted } else { MenuIcon::Speaker }), if muted { "Unmute" } else { "Mute" }, Action::Event(UiEvent::ToggleMute)),
         Row::Sep,
         item(Some(MenuIcon::Favorite), "Favorites", Action::Favorites),
         Row::Sep,
@@ -262,8 +263,8 @@ fn open_popup(origin: Point<Pixels>, size: Size<Pixels>, cx: &mut App, build: im
 }
 
 /// Open the tray menu at a click (logical screen position); returns the session so that a second click can close it.
-pub(crate) fn open_main(window: &mut Window, cx: &mut App, now_playing: &str, favorites: &[String], look: Look, anchor: Point<Pixels>) -> Rc<Session> {
-    let rows = main_rows(now_playing);
+pub(crate) fn open_main(window: &mut Window, cx: &mut App, now_playing: &str, muted: bool, favorites: &[String], look: Look, anchor: Point<Pixels>) -> Rc<Session> {
+    let rows = main_rows(now_playing, muted);
     let (item_w, height) = measure(&rows, window, &look);
     let size = size(px(item_w + FRAME), px(height));
     let origin = place(anchor, size, cx);
@@ -369,9 +370,10 @@ impl super::RootView {
         let look = Look { t: st_ui::tokens(cx).clone(), family, font_px: self.font_px, ratio, queue: self.integration.queue() };
         let view = &self.app.controller.view;
         let now_playing = if view.playing.is_some() { view.player_text.clone() } else { "Stopped".to_string() };
+        let muted = view.muted;
         let favs: Vec<String> = self.app.controller.deps().bookmarks.favorites().iter().take(FAVORITES_SHOWN).map(|r| r.title.clone()).collect();
         let anchor = point(px(x as f32 / ratio), px(y as f32 / ratio));
-        self.tray_menu = Some(open_main(window, cx, &now_playing, &favs, look, anchor));
+        self.tray_menu = Some(open_main(window, cx, &now_playing, muted, &favs, look, anchor));
     }
 }
 

@@ -200,10 +200,9 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
         let m4 = me.clone();
         let playback: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, cx: &mut Context<PopupMenu>| {
             let norm = m4.read(cx).app.controller.view.normalize;
+            let muted = m4.read(cx).app.controller.view.muted;
             menu.item(item("Play", &m4, |t, _w, cx| {
-                if let Some(r) = t.table.read(cx).selected_row() {
-                    t.app.controller.play(&r);
-                }
+                t.play_selected_or_last(cx);
                 cx.notify();
             }))
             .item(item("Stop   Ctrl+.", &m4, |t, _w, cx| {
@@ -211,6 +210,7 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
                 cx.notify();
             }))
             .separator()
+            .item(check("Mute   Ctrl+M", muted, &m4, |t, _w, cx| t.set_mute_from_ui(cx)))
             .item(check("Normalize loudness", norm, &m4, |t, _w, cx| {
                 let on = !t.app.controller.view.normalize;
                 t.app.controller.set_normalize(on);

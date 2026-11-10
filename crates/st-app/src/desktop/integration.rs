@@ -46,6 +46,8 @@ pub(crate) enum UiEvent {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Pause,
     Stop,
+    /// The tray's Mute / Unmute row, and the mute key.
+    ToggleMute,
     Favorite(usize),
     Quit,
     Media(MediaKey),
@@ -83,22 +85,37 @@ mod sys {
     use std::collections::HashMap;
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+    struct Look {
+        key: String,
+        muted: bool,
+        text: String,
+    }
+
     pub struct Platform {
         tray: Option<TrayIcon>,
+        look: std::sync::Mutex<Look>,
         _hotkeys: Option<GlobalHotKeyManager>,
         keys: HashMap<u32, MediaKey>,
     }
 
-    fn icon(key: &str) -> Option<Icon> {
-        let img = st_ui::trayicon::glyph(key, 32);
+    fn icon(key: &str, muted: bool) -> Option<Icon> {
+        let img = st_ui::trayicon::glyph_muted(key, 32, muted);
         Icon::from_rgba(img.into_raw(), 32, 32).ok()
+    }
+
+    /// The station line, cut, with " (muted)" kept whole when the sound is off.
+    fn tip(text: &str, muted: bool) -> String {
+        let base = clip60(text);
+        let base = if base.is_empty() { st_core::identity::APP_NAME.to_string() } else { base };
+        if muted { format!("{base} (muted)") } else { base }
     }
 
     impl Platform {
         pub fn new(icon_key: &str, visible: bool) -> Platform {
             // no native menu: a right-click is reported and the app draws its own, in the theme's colours
-            let mut b = TrayIconBuilder::new().with_tooltip(st_core::identity::APP_NAME);
-            if let Some(i) = icon(icon_key) {
+            let look = Look { key: icon_key.to_string(), muted: false, text: String::new() };
+            let mut b = TrayIconBuilder::new().with_tooltip(tip("", false));
+            if let Some(i) = icon(icon_key, false) {
                 b = b.with_icon(i);
             }
             let tray = b.build().ok();
@@ -116,7 +133,16 @@ mod sys {
                     }
                 }
             }
-            Platform { tray, _hotkeys: hotkeys, keys }
+            Platform { tray, look: std::sync::Mutex::new(look), _hotkeys: hotkeys, keys }
+        }
+
+        fn repaint(&self) {
+            let look = self.look.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(t) = &self.tray else { return };
+            if let Some(i) = icon(&look.key, look.muted) {
+                let _ = t.set_icon(Some(i));
+            }
+            let _ = t.set_tooltip(Some(tip(&look.text, look.muted)));
         }
 
         pub fn has_tray(&self) -> bool {
@@ -130,16 +156,18 @@ mod sys {
         }
 
         pub fn set_icon(&self, key: &str) {
-            if let (Some(t), Some(i)) = (&self.tray, icon(key)) {
-                let _ = t.set_icon(Some(i));
-            }
+            self.look.lock().unwrap_or_else(|e| e.into_inner()).key = key.to_string();
+            self.repaint();
+        }
+
+        pub fn set_muted(&self, on: bool) {
+            self.look.lock().unwrap_or_else(|e| e.into_inner()).muted = on;
+            self.repaint();
         }
 
         pub fn set_now_playing(&self, text: &str) {
-            let t = clip60(text);
-            if let Some(tray) = &self.tray {
-                let _ = tray.set_tooltip(Some(if t.is_empty() { st_core::identity::APP_NAME.to_string() } else { t }));
-            }
+            self.look.lock().unwrap_or_else(|e| e.into_inner()).text = text.to_string();
+            self.repaint();
         }
 
         // the menu is drawn by the app from the window's own copy of these
@@ -186,6 +214,7 @@ mod sys {
         }
         pub fn set_visible(&self, _v: bool) {}
         pub fn set_icon(&self, _key: &str) {}
+        pub fn set_muted(&self, _on: bool) {}
         pub fn set_now_playing(&self, _text: &str) {}
         pub fn set_favorites(&self, _titles: &[String]) {}
         pub fn set_playback(&self, _pb: &Playback) {}
@@ -203,11 +232,12 @@ pub(crate) struct Integration {
     text: String,
     favs: Vec<String>,
     playback: Playback,
+    muted: bool,
 }
 
 impl Integration {
     pub fn new(enabled: bool, icon_key: &str) -> Integration {
-        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), favs: Vec::new(), playback: Playback::default() }
+        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), favs: Vec::new(), playback: Playback::default(), muted: false }
     }
 
     /// Tell the media-player service and the tray menu what is playing; cheap when nothing changed.
@@ -224,7 +254,7 @@ impl Integration {
     }
 
     /// Bring the tray in line with the settings and what is playing; cheap when nothing changed.
-    pub fn sync(&mut self, enabled: bool, icon_key: &str, now_playing: &str, favorite_titles: &[String]) {
+    pub fn sync(&mut self, enabled: bool, icon_key: &str, now_playing: &str, favorite_titles: &[String], muted: bool) {
         if enabled != self.visible {
             self.visible = enabled;
             self.p.set_visible(enabled);
@@ -232,6 +262,10 @@ impl Integration {
         if icon_key != self.icon {
             self.icon = icon_key.to_string();
             self.p.set_icon(icon_key);
+        }
+        if muted != self.muted {
+            self.muted = muted;
+            self.p.set_muted(muted);
         }
         if now_playing != self.text {
             self.text = now_playing.to_string();

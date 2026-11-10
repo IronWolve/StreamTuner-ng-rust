@@ -38,6 +38,10 @@ pub struct Snapshot {
     pub icy_title: String,
     /// The last playback error of the current generation, redacted.
     pub error: String,
+    /// This generation has produced sound. It stays set after the stream drops, and a new play clears it.
+    pub heard: bool,
+    /// The engine is muted. The volume is unchanged, and a new start of the app begins unmuted.
+    pub muted: bool,
     /// `(left, right, left peak, right peak)` dB while the meter is on.
     pub levels: Option<[f32; 4]>,
     pub volume: u8,
@@ -54,6 +58,8 @@ pub trait Player: Send + Sync {
     fn stop(&self);
     fn set_volume(&self, v: i32);
     fn volume(&self) -> u8;
+    /// Mute without changing the volume. The default does nothing, for a player that has no engine.
+    fn set_muted(&self, _on: bool) {}
     fn set_normalize(&self, on: bool);
     fn set_meter(&self, on: bool);
     /// Seconds of a stream to collect before it starts playing (0 to 30; 0 starts at once).

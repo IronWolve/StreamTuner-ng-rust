@@ -81,6 +81,11 @@ impl RootView {
 
     /// A key in the Services (pane 0) or Categories (pane 1) list.
     pub(crate) fn list_key(&mut self, pane: usize, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        if ev.keystroke.key == "space" && !(m.control || m.alt || m.platform || m.shift) {
+            self.space_pressed(false, cx);
+            return;
+        }
         let view = &self.app.controller.view;
         let (items, ids, cur): (Vec<String>, Vec<String>, Option<usize>) = if pane == 0 {
             let cur = view.current_service.as_ref().and_then(|c| view.services.iter().position(|s| &s.id == c));

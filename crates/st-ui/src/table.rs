@@ -66,6 +66,8 @@ pub enum TableEvent {
     Clicked(Row),
     /// A header edge drag ended: the widths changed and should be saved.
     ColumnsChanged,
+    /// Plain Space: play the selected station, or stop the one playing.
+    Space,
 }
 
 pub type FavFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -1275,6 +1277,15 @@ impl Render for StationTable {
                 "enter" => {
                     if let Some(r) = this.selected_row() {
                         cx.emit(TableEvent::Activate(r));
+                    }
+                }
+                "space" => {
+                    let m = &ev.keystroke.modifiers;
+                    let plain = !(m.control || m.alt || m.platform || m.shift);
+                    // a word being spelled keeps the space (#12); a modified space is a shortcut
+                    let typing = !this.typed.is_empty() && this.typed_at.is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(1000));
+                    if plain && !typing {
+                        cx.emit(TableEvent::Space);
                     }
                 }
                 _ => {

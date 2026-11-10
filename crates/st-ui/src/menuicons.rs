@@ -11,6 +11,10 @@ pub enum MenuIcon {
     Favorite,
     Window,
     Quit,
+    /// A speaker, for the tray's Mute row.
+    Speaker,
+    /// A speaker with a slash, for the tray's Unmute row.
+    Muted,
 }
 
 type P = (f32, f32);
@@ -40,6 +44,8 @@ fn steps(icon: MenuIcon) -> Vec<Step> {
         MenuIcon::Window => vec![Step { shape: Shape::RoundRect { x: 2.0, y: 3.0, w: 12.0, h: 10.0, r: 1.0 }, fill: false }, line((2.0, 6.0), (14.0, 6.0))],
         MenuIcon::Note => vec![line((10.0, 3.0), (10.0, 11.0)), line((10.0, 3.0), (14.0, 4.0)), Step { shape: Shape::Ellipse { x: 5.0, y: 9.0, w: 5.0, h: 4.0 }, fill: true }],
         MenuIcon::Quit => vec![line((4.0, 4.0), (12.0, 12.0)), line((12.0, 4.0), (4.0, 12.0))],
+        MenuIcon::Speaker => vec![poly(&[(3.0, 6.0), (6.0, 6.0), (10.0, 3.0), (10.0, 13.0), (6.0, 10.0), (3.0, 10.0)], true), line((12.0, 6.0), (14.0, 5.0)), line((12.0, 8.0), (14.5, 8.0)), line((12.0, 10.0), (14.0, 11.0))],
+        MenuIcon::Muted => vec![poly(&[(3.0, 6.0), (6.0, 6.0), (10.0, 3.0), (10.0, 13.0), (6.0, 10.0), (3.0, 10.0)], true), line((12.0, 5.0), (15.0, 11.0)), line((15.0, 5.0), (12.0, 11.0))],
     }
 }
 
@@ -205,8 +211,9 @@ pub fn ink(icon: MenuIcon, panel: [u8; 3], text: [u8; 3]) -> [u8; 3] {
         MenuIcon::Play => green,
         MenuIcon::Stop => red,
         MenuIcon::Favorite => gold,
-        MenuIcon::Note | MenuIcon::Window => blue,
+        MenuIcon::Note | MenuIcon::Window | MenuIcon::Speaker => blue,
         MenuIcon::Quit => text,
+        MenuIcon::Muted => red,
     }
 }
 

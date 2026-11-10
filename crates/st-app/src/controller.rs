@@ -103,6 +103,8 @@ pub struct View {
     pub player_text: String,
     pub stream_info: String,
     pub volume: u8,
+    /// Muted until the volume is moved. Not saved: a start is always with sound.
+    pub muted: bool,
     pub normalize: bool,
     pub no_engine: Option<String>,
     pub levels: Option<[f32; 4]>,
@@ -266,6 +268,16 @@ pub struct Controller {
     nav_suppress: bool,
     want_category: Option<String>,
     play_started: Option<Instant>,
+    /// The station now playing has produced sound, so a later drop may be tried again.
+    heard: bool,
+    /// How many times the current drop has been tried again (0 to 5).
+    stream_retries: u8,
+    /// Bumped by Stop and by a play the user asked for, so a waiting try does not start.
+    retry_token: u64,
+    /// When to start the station again, the row, and the token that try belongs to.
+    retry_due: Option<(Instant, Row, u64)>,
+    /// The play about to run is one of those tries, so it does not clear the counter.
+    retrying: bool,
     pending_play: bool,
     /// The audio engine was still starting when last looked at; `sync_engine` watches until it is up or has failed.
     engine_starting: bool,
@@ -423,6 +435,7 @@ impl Controller {
             player_text: "Stopped".into(),
             stream_info: String::new(),
             volume,
+            muted: false,
             normalize,
             no_engine: no_engine.clone(),
             levels: None,
@@ -463,6 +476,11 @@ impl Controller {
             nav_suppress: false,
             want_category: None,
             play_started: None,
+            heard: false,
+            stream_retries: 0,
+            retry_token: 0,
+            retry_due: None,
+            retrying: false,
             pending_play: false,
             engine_starting,
             switch_from: None,
@@ -2258,10 +2276,18 @@ impl Controller {
 
     pub fn play(&mut self, row: &Row) {
         let Some(row) = station_row(&row.to_value(), false, None).or_else(|| station_row(&row.to_value(), true, None)) else {
+            // a try that cannot start is abandoned; a click on a bad row leaves whatever is playing
+            if self.retrying {
+                self.stop();
+            }
             self.set_status("\u{26a0} Unsupported station URL", true, None);
             return;
         };
-        self.keep_playing_for_now();
+        let from_retry = self.note_who_started_playback();
+        // a try again is the same station, not a switch: a failure must not restore a "reconnecting" line with no clock
+        if !from_retry {
+            self.keep_playing_for_now();
+        }
         self.play_gen += 1;
         let pgen = self.play_gen;
         self.pending_play = true;
@@ -2364,9 +2390,12 @@ impl Controller {
         if !valid_url(url, false, false, false) {
             return Err("Enter a valid stream URL (http, https, icy or mmsh)".into());
         }
+        let from_retry = self.note_who_started_playback();
         let mut row = Row::make(&redact_url(url), url);
         row.source = self.view.current_service.clone().filter(|s| st_core::security::valid_id(s));
-        self.keep_playing_for_now();
+        if !from_retry {
+            self.keep_playing_for_now();
+        }
         self.play_gen += 1;
         self.view.playing = Some(Playing { row: row.clone(), source: self.view.current_service.clone().unwrap_or_default() });
         self.start_playback(row.clone(), &row);
@@ -2374,6 +2403,7 @@ impl Controller {
     }
 
     pub fn stop(&mut self) {
+        self.cancel_retry();
         self.play_gen += 1;
         self.pending_play = false;
         self.switch_from = None;
@@ -2405,9 +2435,68 @@ impl Controller {
 
     pub fn set_volume(&mut self, v: i32) {
         let v = v.clamp(0, 100);
+        let was = self.view.muted;
         self.view.volume = v as u8;
         self.d.player.set_volume(v);
+        if was {
+            self.view.muted = false;
+            self.d.player.set_muted(false);
+            self.set_status(&format!("Volume {v}%"), false, Some(2));
+        }
         let _ = self.d.settings.set("volume", Value::Number(v.into()));
+    }
+
+    /// Mute or restore the sound. The saved volume is left as it is, and the choice is not saved.
+    pub fn set_muted(&mut self, on: bool) {
+        self.view.muted = on;
+        self.d.player.set_muted(on);
+        let back = format!("Volume {}%", self.view.volume);
+        self.set_status(if on { "Muted" } else { &back }, false, Some(2));
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.set_muted(!self.view.muted);
+    }
+
+    /// A play the user asked for, or Stop, forgets a waiting try. A try's own play does not. True when this play is that try.
+    fn note_who_started_playback(&mut self) -> bool {
+        if self.retrying {
+            self.retrying = false;
+            return true;
+        }
+        self.cancel_retry();
+        false
+    }
+
+    fn cancel_retry(&mut self) {
+        self.retrying = false;
+        self.retry_token = self.retry_token.wrapping_add(1);
+        self.stream_retries = 0;
+        self.retry_due = None;
+        self.heard = false;
+    }
+
+    fn retriable_stream(url: &str) -> bool {
+        let u = url.to_ascii_lowercase();
+        u.starts_with("http://") || u.starts_with("https://") || u.starts_with("icy://") || u.starts_with("mmsh://")
+    }
+
+    /// A network stream that had sound is started again after 2, 4, 8, 15 and 30 s. A station that never played is not.
+    fn schedule_retry(&mut self) -> bool {
+        let Some(playing) = self.view.playing.clone() else { return false };
+        if !self.heard || !Self::retriable_stream(&playing.row.url) || self.stream_retries >= 5 {
+            return false;
+        }
+        const DELAYS_MS: [u64; 5] = [2_000, 4_000, 8_000, 15_000, 30_000];
+        let n = self.stream_retries;
+        self.stream_retries += 1;
+        self.retry_token = self.retry_token.wrapping_add(1);
+        let token = self.retry_token;
+        self.retry_due = Some((Instant::now() + Duration::from_millis(DELAYS_MS[n as usize]), playing.row.clone(), token));
+        self.play_started = None;
+        self.view.player_text = format!("Reconnecting - {}", playing.row.title);
+        self.set_status(&format!("Stream interrupted - trying again ({} of 5)...", n + 1), false, Some(6));
+        true
     }
 
     pub fn set_normalize(&mut self, on: bool) {
@@ -2435,8 +2524,20 @@ impl Controller {
             }
         }
         self.run_due_refresh();
+        if let Some((when, row, token)) = self.retry_due.clone() {
+            if token != self.retry_token {
+                self.retry_due = None;
+            } else if Instant::now() >= when {
+                self.retry_due = None;
+                self.retrying = true;
+                self.play(&row);
+            }
+        }
         let snap = self.d.player.snapshot();
-        if self.view.playing.is_some() && !self.pending_play {
+        if self.view.playing.is_some() && !self.pending_play && self.retry_due.is_none() {
+            if snap.heard {
+                self.heard = true;
+            }
             if snap.playing {
                 let np = snap.icy_title.clone();
                 let title = self.view.playing.as_ref().map(|p| p.row.title.clone()).unwrap_or_default();
@@ -2461,17 +2562,25 @@ impl Controller {
                         self.apply_now_playing(&np);
                     }
                 }
-            } else if self.play_started.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) {
+                if self.stream_retries > 0 && self.play_started.is_some_and(|t| t.elapsed() > Duration::from_secs(20)) {
+                    self.stream_retries = 0;
+                }
+            } else if self.play_started.is_some_and(|t| t.elapsed() > Duration::from_secs(1)) && !self.schedule_retry() {
                 let failure = snap.error.clone();
+                let exhausted = self.heard && self.stream_retries >= 5;
                 let was = self.view.playing.take();
                 self.d.player.stop();
                 self.view.player_text = "Stopped".into();
                 self.view.stream_info.clear();
                 self.play_started = None;
+                self.heard = false;
+                self.stream_retries = 0;
+                self.retry_due = None;
                 self.discord_queue(DiscordAction::Clear);
                 if !failure.is_empty() {
                     let m = self.redact(&failure);
-                    self.set_status(&format!("\u{26a0} Stream unavailable: {m}"), true, None);
+                    let extra = if exhausted { " - press Play to try again" } else { "" };
+                    self.set_status(&format!("\u{26a0} Stream unavailable: {m}{extra}"), true, None);
                 } else {
                     self.set_status("Playback ended", false, None);
                 }

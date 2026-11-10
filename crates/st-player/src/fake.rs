@@ -58,6 +58,7 @@ impl Player for FakePlayer {
         let mut s = self.state.lock().unwrap();
         s.generation = generation;
         s.playing = true;
+        s.heard = false;
         s.error.clear();
         true
     }
@@ -68,6 +69,10 @@ impl Player for FakePlayer {
     fn set_volume(&self, v: i32) {
         self.calls.lock().unwrap().push(format!("volume {}", v.clamp(0, 100)));
         self.state.lock().unwrap().volume = v.clamp(0, 100) as u8;
+    }
+    fn set_muted(&self, on: bool) {
+        self.calls.lock().unwrap().push(format!("mute {on}"));
+        self.state.lock().unwrap().muted = on;
     }
     fn volume(&self) -> u8 {
         self.state.lock().unwrap().volume

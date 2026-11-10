@@ -41,7 +41,7 @@ mod traymenu;
 mod viz_ui;
 mod wallpaper;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, ReloadAll, OpenOptions, FocusSearch, SearchAllSources, ToggleFavorite, StopPlayback, TogglePlay, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, ReloadAll, OpenOptions, FocusSearch, SearchAllSources, ToggleFavorite, StopPlayback, TogglePlay, SpacePlay, ToggleMute, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -101,6 +101,8 @@ pub struct RootView {
     pub(crate) closing: Option<std::time::Instant>,
     pub(crate) retry_pending: bool,
     pub(crate) shut: bool,
+    /// The last station that started playing. Play with nothing selected resumes it.
+    last_row: Option<Row>,
     pub(crate) wp: wallpaper::WallpaperState,
     pub(crate) icons: Arc<icons_ui::IconManager>,
     pub(crate) integration: integration::Integration,
@@ -252,7 +254,11 @@ impl RootView {
         let volume = cx.new(|_| SliderState::new().min(0.0).max(100.0).step(1.0).default_value(vol0));
         cx.subscribe(&volume, |this, _s, ev: &SliderEvent, cx| {
             if let SliderEvent::Change(v) = ev {
+                let was = this.app.controller.view.muted;
                 this.app.controller.set_volume(v.start().round() as i32);
+                if was {
+                    this.sync_integration();
+                }
                 cx.notify();
             }
         })
@@ -290,7 +296,7 @@ impl RootView {
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
         let favs_seen = app.controller.deps().bookmarks.favorites();
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -315,6 +321,12 @@ impl RootView {
         let shown = !self.window_hidden && window.is_visible();
         self.app.controller.set_window_visible(shown);
         let mut changed = self.app.controller.pump();
+        // remember the station that started, without copying it on every tick
+        if self.app.controller.view.playing.as_ref().map(|p| p.row.url.as_str()) != self.last_row.as_ref().map(|r| r.url.as_str()) {
+            if let Some(p) = self.app.controller.view.playing.as_ref() {
+                self.last_row = Some(p.row.clone());
+            }
+        }
         if self.poll_wallpaper() {
             changed = true;
         }
@@ -399,16 +411,7 @@ impl RootView {
             integration::notify(&title, &body);
         }
         if self.ticks % 25 == 2 {
-            let s = self.app.controller.deps().settings.clone();
-            let favs: Vec<String> = self.app.controller.deps().bookmarks.favorites().iter().take(25).map(|r| r.title.clone()).collect();
-            let np = if self.app.controller.view.playing.is_some() { self.app.controller.view.player_text.clone() } else { "Stopped".to_string() };
-            self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &favs);
-            let playing = self.app.controller.view.playing.as_ref();
-            self.integration.set_playback(integration::Playback {
-                playing: playing.is_some(),
-                station: playing.map(|p| p.row.title.clone()).unwrap_or_default(),
-                track: if playing.is_some() { self.app.controller.track_title().to_string() } else { String::new() },
-            });
+            self.sync_integration();
         }
         for ev in self.integration.poll() {
             self.on_integration(ev, window, cx);
@@ -460,14 +463,11 @@ impl RootView {
             }
             UiEvent::PlayStop | UiEvent::Media(MediaKey::PlayPause) => self.toggle_play(cx),
             intent @ (UiEvent::Play | UiEvent::Pause) => match integration::explicit_act(&intent, self.app.controller.view.playing.is_some()) {
-                Some(integration::Act::Start) => {
-                    if let Some(r) = self.table.read(cx).selected_row() {
-                        self.app.controller.play(&r);
-                    }
-                }
+                Some(integration::Act::Start) => self.play_selected_or_last(cx),
                 Some(integration::Act::Stop) => self.app.controller.stop(),
                 None => {}
             },
+            UiEvent::ToggleMute => self.set_mute_from_ui(cx),
             UiEvent::Stop | UiEvent::Media(MediaKey::Stop) => self.app.controller.stop(),
             UiEvent::Favorite(i) => {
                 let favs = self.app.controller.deps().bookmarks.favorites();
@@ -491,12 +491,16 @@ impl RootView {
         }
     }
 
-    /// Volume ±5 with the status text for 1.5 s.
+    /// Volume ±5 with the status text for 1.5 s. A change also un-mutes.
     fn nudge_volume(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let was = self.app.controller.view.muted;
         let v = (self.app.controller.view.volume as i32 + delta).clamp(0, 100);
         self.app.controller.set_volume(v);
         self.volume.update(cx, |s, cx| s.set_value(v as f32, window, cx));
         self.app.controller.set_status_for(&format!("Volume {v}%"), false, Some(Duration::from_millis(1500)));
+        if was {
+            self.sync_integration();
+        }
         cx.notify();
     }
 
@@ -513,6 +517,7 @@ impl RootView {
                 cx.notify();
             }
             TableEvent::Context(_, _) | TableEvent::Selected(_) => cx.notify(),
+            TableEvent::Space => self.space_pressed(true, cx),
         }
     }
 
@@ -594,10 +599,55 @@ impl RootView {
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
         if self.app.controller.view.playing.is_some() {
             self.app.controller.stop();
-        } else if let Some(r) = self.table.read(cx).selected_row() {
-            self.app.controller.play(&r);
+        } else {
+            self.play_selected_or_last(cx);
         }
         cx.notify();
+    }
+
+    /// Play the selected row, or the last station that played, or say that nothing is selected.
+    pub(crate) fn play_selected_or_last(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = self.table.read(cx).selected_row().or_else(|| self.last_row.clone()) {
+            self.app.controller.play(&r);
+        } else {
+            self.app.controller.set_status("Select a station to play", false, Some(4));
+        }
+    }
+
+    /// Space: with the station list focused and a different row selected, switch to it; otherwise play or stop.
+    pub(crate) fn space_pressed(&mut self, table_focused: bool, cx: &mut Context<Self>) {
+        if table_focused {
+            if let Some(r) = self.table.read(cx).selected_row() {
+                let same = self.app.controller.view.playing.as_ref().is_some_and(|p| p.row.url == r.url);
+                if !same {
+                    self.app.controller.play(&r);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.toggle_play(cx);
+    }
+
+    /// Mute from the label, the menu, a key or the tray. The tray picture follows at once.
+    pub(crate) fn set_mute_from_ui(&mut self, cx: &mut Context<Self>) {
+        self.app.controller.toggle_mute();
+        self.sync_integration();
+        cx.notify();
+    }
+
+    /// The tray icon, its tooltip and the media-player line. Cheap when nothing changed.
+    fn sync_integration(&mut self) {
+        let s = self.app.controller.deps().settings.clone();
+        let favs: Vec<String> = self.app.controller.deps().bookmarks.favorites().iter().take(25).map(|r| r.title.clone()).collect();
+        let np = if self.app.controller.view.playing.is_some() { self.app.controller.view.player_text.clone() } else { "Stopped".to_string() };
+        self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &favs, self.app.controller.view.muted);
+        let playing = self.app.controller.view.playing.as_ref();
+        self.integration.set_playback(integration::Playback {
+            playing: playing.is_some(),
+            station: playing.map(|p| p.row.title.clone()).unwrap_or_default(),
+            track: if playing.is_some() { self.app.controller.track_title().to_string() } else { String::new() },
+        });
     }
 
     /// The now-playing artwork: bottom-left of the Services pane, 56 to 140 px wide, hidden when art is off or nothing plays.
@@ -749,7 +799,7 @@ impl Render for RootView {
                 }
             })))
             .child(div().text_color(t.text).child(" Search: "))
-            .child(div().flex_1().child(Input::new(&self.search).cleanable(true)))
+            .child(div().flex_1().key_context("TextField").child(Input::new(&self.search).cleanable(true)))
             .child({
                 let (me, cur) = (cx.entity(), self.search_scope);
                 Button::new("scope").label(format!("{scope_label} \u{25be}")).tooltip("Where to search \u{2014} Loaded list: filter what is shown. This source: this feed's own search. All sources: every feed that can search (Ctrl+Shift+F)").dropdown_menu(move |menu: PopupMenu, _w, _cx| {
@@ -817,7 +867,17 @@ impl Render for RootView {
             .when(v.visualization == "vu" && playing, |d| d.child(self.vu_element()))
             .when(v.visualization == "spectrogram" && playing, |d| d.child(self.history_element(cx)))
             .child(div().w(px(1.0)).h_full().my(px(3.0)).mx(px(6.0)).flex_none().bg(color([120, 120, 120])))
-            .child(div().flex_none().child("Vol"))
+            .child({
+                let muted = v.muted;
+                div()
+                    .id("vol-mute")
+                    .flex_none()
+                    .cursor_pointer()
+                    .when(muted, |d| d.font_weight(FontWeight::BOLD).text_color(color([239, 119, 113])))
+                    .tooltip(move |window, cx| Tooltip::new(if muted { "Click to un-mute  (Ctrl+M)" } else { "Click to mute  (Ctrl+M)" }).build(window, cx))
+                    .child(if muted { "Muted" } else { "Vol" })
+                    .on_click(cx.listener(|this, _e, _w, cx| this.set_mute_from_ui(cx)))
+            })
             .child(div().w(px(120.0)).flex_none().child(Slider::new(&self.volume)))
             .child(Button::new("norm").label("Norm").tooltip("Normalize loudness \u{2014} even out the volume between stations").when(v.normalize, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
                 let on = !this.app.controller.view.normalize;
@@ -1035,6 +1095,11 @@ impl Render for RootView {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
+            .on_action(cx.listener(|this, _: &SpacePlay, w, cx| {
+                let table_focused = this.table.read(cx).focus_handle().is_focused(w);
+                this.space_pressed(table_focused, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleMute, _w, cx| this.set_mute_from_ui(cx)))
             .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _e, _w, cx| {
                 this.app.controller.nav_back();
@@ -1108,6 +1173,13 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-.", StopPlayback, None),
             KeyBinding::new("ctrl-space", TogglePlay, None),
             KeyBinding::new("ctrl-p", TogglePlay, None),
+            // plain Space is the table's and the lists' own key, and a text box keeps its spaces
+            KeyBinding::new("space", SpacePlay, Some("Root && !TextField && !StationTable && !PaneList")),
+            KeyBinding::new("ctrl-m", ToggleMute, None),
+            // the mute key as this toolkit names it (the lower-cased keysym)
+            KeyBinding::new("xf86audiomute", ToggleMute, None),
+            KeyBinding::new("xf86audioraisevolume", VolumeUp, None),
+            KeyBinding::new("xf86audiolowervolume", VolumeDown, None),
             KeyBinding::new("alt-f", MenuFile, None),
             KeyBinding::new("f10", MenuFile, None),
             KeyBinding::new("alt-v", MenuView, None),

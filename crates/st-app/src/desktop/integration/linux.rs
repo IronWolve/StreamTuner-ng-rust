@@ -34,11 +34,11 @@ fn plain(s: &str) -> String {
     s.replace('_', "__")
 }
 
-fn pixmaps(key: &str) -> Vec<Icon> {
+fn pixmaps(key: &str, muted: bool) -> Vec<Icon> {
     ICON_SIZES
         .iter()
         .map(|&px| {
-            let img = st_ui::trayicon::glyph(key, px);
+            let img = st_ui::trayicon::glyph_muted(key, px, muted);
             // the protocol wants ARGB32, network byte order
             Icon { width: px as i32, height: px as i32, data: img.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect() }
         })
@@ -51,6 +51,7 @@ struct StTray {
     pixmaps: Vec<Icon>,
     text: String,
     favs: Vec<String>,
+    muted: bool,
 }
 
 impl StTray {
@@ -78,7 +79,9 @@ impl Tray for StTray {
 
     fn tool_tip(&self) -> ToolTip {
         let t = clip60(&self.text);
-        ToolTip { title: if t.is_empty() { APP_NAME.to_string() } else { t }, ..Default::default() }
+        let title = if t.is_empty() { APP_NAME.to_string() } else { t };
+        let title = if self.muted { format!("{title} (muted)") } else { title };
+        ToolTip { title, ..Default::default() }
     }
 
     /// A click toggles the window; other clicks are ignored.
@@ -86,7 +89,7 @@ impl Tray for StTray {
         push(&self.inbox, UiEvent::ToggleWindow);
     }
 
-    /// The menu of plan 4.17: the now-playing line, Play / Stop, Stop, Favorites, Show / Hide, Quit.
+    /// The menu of plan 4.17: the now-playing line, Play / Stop, Stop, Mute, Favorites, Show / Hide, Quit.
     fn menu(&self) -> Vec<MenuItem<StTray>> {
         let line = if self.text.is_empty() { "Stopped".to_string() } else { clip60(&self.text) };
         let favorites: Vec<MenuItem<StTray>> = if self.favs.is_empty() {
@@ -99,6 +102,7 @@ impl Tray for StTray {
             MenuItem::Separator,
             StTray::item("Play / Stop", "media-playback-start", UiEvent::PlayStop),
             StTray::item("Stop", "media-playback-stop", UiEvent::Stop),
+            StTray::item(if self.muted { "Unmute" } else { "Mute" }, if self.muted { "audio-volume-muted" } else { "audio-volume-high" }, UiEvent::ToggleMute),
             MenuItem::Separator,
             SubMenu { label: "Favorites".into(), icon_name: "emblem-favorite".into(), submenu: favorites, ..Default::default() }.into(),
             MenuItem::Separator,
@@ -124,6 +128,7 @@ enum Cmd {
     Text(String),
     Favorites(Vec<String>),
     Playback(Playback),
+    Muted(bool),
 }
 
 struct Wanted {
@@ -131,6 +136,7 @@ struct Wanted {
     icon: String,
     text: String,
     favs: Vec<String>,
+    muted: bool,
 }
 
 pub struct Platform {
@@ -144,7 +150,7 @@ impl Platform {
         let (tx, rx) = channel();
         let inbox = Inbox::default();
         let up = Arc::new(AtomicBool::new(false));
-        let wanted = Wanted { visible, icon: icon_key.to_string(), text: String::new(), favs: Vec::new() };
+        let wanted = Wanted { visible, icon: icon_key.to_string(), text: String::new(), favs: Vec::new(), muted: false };
         let (i2, u2) = (inbox.clone(), up.clone());
         let _ = std::thread::Builder::new().name("desktop-bus".into()).spawn(move || run(rx, wanted, i2, u2));
         Platform { tx, inbox, up }
@@ -175,6 +181,10 @@ impl Platform {
         let _ = self.tx.send(Cmd::Playback(pb.clone()));
     }
 
+    pub fn set_muted(&self, on: bool) {
+        let _ = self.tx.send(Cmd::Muted(on));
+    }
+
     pub fn poll(&self) -> Vec<UiEvent> {
         std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -199,7 +209,7 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                 Cmd::Visible(v) => want.visible = v,
                 Cmd::Icon(k) => {
                     want.icon = k;
-                    let px = pixmaps(&want.icon);
+                    let px = pixmaps(&want.icon, want.muted);
                     if let Some(h) = &tray {
                         h.update(|t| t.pixmaps = px);
                     }
@@ -223,6 +233,16 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                         m.set_playback(&pb);
                     }
                     playback = pb;
+                }
+                Cmd::Muted(on) => {
+                    want.muted = on;
+                    let px = pixmaps(&want.icon, on);
+                    if let Some(h) = &tray {
+                        h.update(|t| {
+                            t.muted = on;
+                            t.pixmaps = px;
+                        });
+                    }
                 }
             }
         }
@@ -248,7 +268,7 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                 up.store(false, Ordering::Relaxed);
             }
         } else if tray.is_none() && Instant::now() >= retry_at {
-            let t = StTray { inbox: inbox.clone(), up: up.clone(), pixmaps: pixmaps(&want.icon), text: want.text.clone(), favs: want.favs.clone() };
+            let t = StTray { inbox: inbox.clone(), up: up.clone(), pixmaps: pixmaps(&want.icon, want.muted), text: want.text.clone(), favs: want.favs.clone(), muted: want.muted };
             match t.spawn() {
                 Ok(h) => {
                     tray = Some(h);
