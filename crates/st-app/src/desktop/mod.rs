@@ -97,6 +97,8 @@ pub struct RootView {
     np_menu: bool,
     data_rev_seen: u64,
     extra_cid: Option<String>,
+    /// The category whose icons are still wanted. Leaving it drops the ones still queued.
+    icon_category: Option<String>,
     dragging: Option<u8>,
     pub(crate) closing: Option<std::time::Instant>,
     pub(crate) retry_pending: bool,
@@ -296,7 +298,7 @@ impl RootView {
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
         let favs_seen = app.controller.deps().bookmarks.favorites();
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen };
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -328,6 +330,8 @@ impl RootView {
             }
         }
         if self.poll_wallpaper() {
+            // the picture arrived, or it could not be read: the panels follow whether one is really there
+            self.reapply_appearance(cx);
             changed = true;
         }
         if self.ticks % 25 == 0 {
@@ -364,6 +368,11 @@ impl RootView {
             self.apply_feed_columns(cx);
             self.apply_field_filters(cx);
             self.icons.set_current_service(self.extra_cid.as_deref().unwrap_or(""));
+        }
+        let category = self.app.controller.view.current_category.clone();
+        if category != self.icon_category {
+            self.icon_category = category;
+            self.icons.drop_pending();
         }
         if self.ticks % 25 == 1 {
             self.icons.refresh_mode();

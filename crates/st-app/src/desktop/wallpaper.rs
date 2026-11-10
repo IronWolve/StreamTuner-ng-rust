@@ -25,12 +25,16 @@ pub(crate) struct WallpaperState {
     rx: Receiver<Loaded>,
     /// The explicit custom image that could not be found (reported once).
     missing_reported: Option<String>,
+    /// A key that was asked for and did not decode. It is not asked again, and it is not shown.
+    failed: Option<String>,
+    /// The name shown when that key cannot be read, cut to 120 characters.
+    label: String,
 }
 
 impl WallpaperState {
     pub fn new() -> WallpaperState {
         let (tx, rx) = channel();
-        WallpaperState { wanted: None, image: None, cache: Vec::new(), loading: None, tx, rx, missing_reported: None }
+        WallpaperState { wanted: None, image: None, cache: Vec::new(), loading: None, tx, rx, missing_reported: None, failed: None, label: String::new() }
     }
 }
 
@@ -209,10 +213,15 @@ impl RootView {
             self.wp.image = Some(img.clone());
             return;
         }
+        if self.wp.failed.as_deref() == Some(key.as_str()) {
+            self.wp.image = None;
+            return;
+        }
         if self.wp.loading.as_deref() == Some(key.as_str()) {
             return;
         }
         self.wp.loading = Some(key.clone());
+        self.wp.label = spec.chars().take(120).collect();
         let tx = self.wp.tx.clone();
         let spec2 = spec.clone();
         std::thread::spawn(move || {
@@ -248,6 +257,13 @@ impl RootView {
                     self.wp.image = Some(img);
                     changed = true;
                 }
+            } else if self.wp.wanted.as_deref() == Some(key.as_str()) {
+                // the file is there but does not decode: say so, drop the old picture, and do not ask again
+                self.wp.failed = Some(key);
+                self.wp.image = None;
+                let label = if self.wp.label.is_empty() { "image".to_string() } else { self.wp.label.clone() };
+                self.app.controller.set_status(&format!("Wallpaper image not found or unreadable: {label}"), false, Some(8));
+                changed = true;
             }
         }
         changed

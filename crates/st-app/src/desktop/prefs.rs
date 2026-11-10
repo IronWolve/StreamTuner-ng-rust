@@ -45,9 +45,9 @@ impl RootView {
         cx.refresh_windows();
     }
 
-    /// Whether a wallpaper is wanted: the panels are 80 % opaque while one is shown or loading.
+    /// Whether a picture is actually behind the panels. They stay opaque while one is only wanted or failed to load.
     pub(crate) fn wallpaper_active(&self) -> bool {
-        self.wp.wanted.is_some()
+        self.wp.image.is_some()
     }
 
     pub(crate) fn set_theme(&mut self, id: &str, cx: &mut Context<Self>) {

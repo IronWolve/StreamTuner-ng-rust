@@ -99,6 +99,16 @@ fn cell_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     st_ui::wallpaper::decode(bytes).map(|i| st_ui::wallpaper::to_render_image(fit_cell(i)))
 }
 
+/// Cancel queued icon jobs and forget the slots that were still fetching. A picture already kept stays.
+fn drop_pending_slots(st: &mut State) {
+    st.cancel.cancel();
+    st.cancel = CancelToken::new();
+    st.epoch += 1;
+    st.slots.retain(|_, s| !matches!(s, Slot::InFlight));
+    let keep: HashSet<String> = st.slots.keys().cloned().collect();
+    st.order.retain(|k| keep.contains(k));
+}
+
 impl IconManager {
     pub fn new(store: IconStore, settings: Settings, threads: usize) -> IconManager {
         let (tx, rx) = channel();
@@ -149,13 +159,12 @@ impl IconManager {
             return;
         }
         st.current_service = cid.to_string();
-        st.cancel.cancel();
-        st.cancel = CancelToken::new();
-        st.epoch += 1;
-        // only in-flight slots go, and they hold no picture, so there is nothing to release
-        st.slots.retain(|_, s| !matches!(s, Slot::InFlight));
-        let keep: HashSet<String> = st.slots.keys().cloned().collect();
-        st.order.retain(|k| keep.contains(k));
+        drop_pending_slots(&mut st);
+    }
+
+    /// The list changed. Queued icon jobs for the list just left are dropped. Pictures already kept stay.
+    pub fn drop_pending(&self) {
+        drop_pending_slots(&mut self.st.lock().unwrap());
     }
 
     /// Put `slot` under `key`, keeping `order` (one entry per slot) and `bytes` (the Ready pictures) in step.
