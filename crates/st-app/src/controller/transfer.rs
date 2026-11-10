@@ -46,7 +46,7 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    st_store::files::atomic_write(path, bytes, &mut || Ok(())).map_err(|e| e.to_string())
+    st_store::files::atomic_write(path, bytes, true, &mut || Ok(())).map_err(|e| e.to_string())
 }
 
 fn unix_now() -> i64 {

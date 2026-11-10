@@ -196,10 +196,11 @@ fn written() -> &'static Mutex<HashMap<PathBuf, u64>> {
 
 /// Save the history as version `rev` through the store's atomic writer: a uniquely named private file beside the target,
 /// flushed to disk, then moved into place, so a crash never leaves half a file and a linked history file is refused.
-/// A version older than one already saved is skipped. `entries` is oldest first; the file lists the newest first.
+/// A version already saved, or an older one, is skipped, so quitting does not write the file again.
+/// `entries` is oldest first; the file lists the newest first.
 pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()> {
     let mut last = written().lock().unwrap_or_else(|e| e.into_inner());
-    if last.get(root).is_some_and(|w| *w > rev) {
+    if last.get(root).is_some_and(|w| *w >= rev) {
         return Ok(());
     }
     // a damaged file that is still in place: try to move it aside again, and never write over it
@@ -214,7 +215,7 @@ pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()>
     let items: Vec<Value> = entries.iter().rev().map(|e| json!({ "song": e.song, "station": e.station, "source": e.source, "cid": e.cid, "url": e.url, "lf": e.listformat, "at": e.at })).collect();
     let body = serde_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".into());
     let target = root.join(FILE);
-    atomic_write(&target, body.as_bytes(), &mut || {
+    atomic_write(&target, body.as_bytes(), true, &mut || {
         if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
         }

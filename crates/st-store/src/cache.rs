@@ -91,7 +91,7 @@ impl DiskCache {
             return Err(StoreError::msg(format!("JSON file exceeds the supported {}-byte limit", self.max_bytes)));
         }
         let target = path.clone();
-        atomic_write(&path, text.as_bytes(), &mut || {
+        atomic_write(&path, text.as_bytes(), false, &mut || {
             if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
             }
@@ -174,7 +174,7 @@ impl DiskCache {
         }
         if migrate_legacy_urls(&mut v, 0) {
             let text = encode(&v, Layout::Spaced);
-            let _ = atomic_write(&path, text.as_bytes(), &mut || Ok(()));
+            let _ = atomic_write(&path, text.as_bytes(), false, &mut || Ok(()));
         }
         let ts = match v.get("ts") {
             None => 0.0,

@@ -150,9 +150,10 @@ fn open_private(path: &Path) -> std::io::Result<fs::File> {
     o.open(path)
 }
 
-/// Write `bytes` next to `target` and rename it over the target. `gate` runs just before the
-/// rename (the caller's lock-protected checks). A leftover temp file is always removed.
-pub fn atomic_write(target: &Path, bytes: &[u8], gate: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+/// Write `bytes` next to `target` and rename it over the target. `sync` waits until the bytes are on disk.
+/// A list that can be fetched again passes false. `gate` runs just before the rename (the caller's
+/// lock-protected checks). A leftover temp file is always removed.
+pub fn atomic_write(target: &Path, bytes: &[u8], sync: bool, gate: &mut dyn FnMut() -> Result<()>) -> Result<()> {
     let dir = target.parent().ok_or_else(|| StoreError::msg("Invalid data file name"))?;
     fs::create_dir_all(dir)?;
     let tmp = dir.join(tmp_name());
@@ -160,7 +161,9 @@ pub fn atomic_write(target: &Path, bytes: &[u8], gate: &mut dyn FnMut() -> Resul
         let mut f = open_private(&tmp)?;
         f.write_all(bytes)?;
         f.flush()?;
-        f.sync_all()?;
+        if sync {
+            f.sync_all()?;
+        }
         drop(f);
         gate()?;
         fs::rename(&tmp, target)?;
@@ -349,7 +352,7 @@ impl Files {
         let target = self.path(name);
         let shared = self.shared.clone();
         let nm = name.to_string();
-        atomic_write(&target, text.as_bytes(), &mut || {
+        atomic_write(&target, text.as_bytes(), true, &mut || {
             let mut g = shared.inner.lock().unwrap();
             if let Ok(m) = fs::symlink_metadata(&target) {
                 if m.file_type().is_symlink() {
