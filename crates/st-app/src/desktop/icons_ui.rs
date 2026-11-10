@@ -234,7 +234,8 @@ impl IconManager {
         let row = row.clone();
         let derived = kind == 'd';
         let job_key = key.clone();
-        let submitted = self.pool.submit(0, move || {
+        // in front of the waiting jobs: this row is painted now, the ones queued earlier belong to rows that have scrolled away
+        let submitted = self.pool.submit_front(0, move || {
             let path = if derived { store.best_station_icon(&row, small, false, Some(&cancel)) } else { store.station_icon(&row.favicon, small, Some(&cancel)) };
             let img = path.and_then(|p| std::fs::read(p).ok()).and_then(|b| cell_image(&b));
             let _ = tx.send(Done::Station { key: job_key, epoch, img, derived });

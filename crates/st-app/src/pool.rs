@@ -39,12 +39,27 @@ impl Pool {
 
     /// Queue a job; `Err(QUEUE_FULL)` when 128 jobs already wait.
     pub fn submit(&self, priority: i32, job: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
+        self.enqueue(priority, Box::new(job), false)
+    }
+
+    /// Like `submit`, but the job goes in front of the ones waiting at the same priority, so what is wanted now (the rows
+    /// on screen) is not served after what nobody looks at any more. The queue limit and the refusal are the same.
+    pub fn submit_front(&self, priority: i32, job: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
+        self.enqueue(priority, Box::new(job), true)
+    }
+
+    fn enqueue(&self, priority: i32, job: Job, front: bool) -> Result<(), &'static str> {
         let (lock, cv) = &*self.state;
         let mut g = lock.lock().unwrap();
         if g.stop || g.len >= self.max_queue {
             return Err(QUEUE_FULL);
         }
-        g.queue.entry(priority).or_default().push_back(Box::new(job));
+        let waiting = g.queue.entry(priority).or_default();
+        if front {
+            waiting.push_front(job);
+        } else {
+            waiting.push_back(job);
+        }
         g.len += 1;
         if g.idle == 0 && g.threads < self.max_threads.load(Ordering::SeqCst) {
             self.spawn_locked(&mut g);
