@@ -15,6 +15,14 @@ pub enum MenuIcon {
     Speaker,
     /// A speaker with a slash, for the tray's Unmute row.
     Muted,
+    /// Three small stars, for the Favorites row of the tray card.
+    Stars,
+}
+
+/// The tray's star, centred on `(cx, cy)` and scaled from the 16px star (`s` = 1).
+fn star(cx: f32, cy: f32, s: f32) -> Vec<P> {
+    const RAW: [P; 10] = [(8.0, 2.0), (10.0, 6.0), (14.0, 6.5), (11.0, 9.5), (12.0, 14.0), (8.0, 12.0), (4.0, 14.0), (5.0, 9.5), (2.0, 6.5), (6.0, 6.0)];
+    RAW.into_iter().map(|(x, y)| ((x - 8.0) * s + cx, (y - 8.0) * s + cy)).collect()
 }
 
 type P = (f32, f32);
@@ -38,14 +46,16 @@ fn steps(icon: MenuIcon) -> Vec<Step> {
     let poly = |pts: &[P], fill| Step { shape: Shape::Poly(pts.to_vec()), fill };
     let line = |a: P, b: P| Step { shape: Shape::Line(a, b), fill: false };
     match icon {
-        MenuIcon::Play => vec![poly(&[(5.0, 3.0), (13.0, 8.0), (5.0, 13.0)], true)],
-        MenuIcon::Stop => vec![Step { shape: Shape::RoundRect { x: 4.0, y: 4.0, w: 8.0, h: 8.0, r: 1.0 }, fill: true }],
-        MenuIcon::Favorite => vec![poly(&[(8.0, 2.0), (10.0, 6.0), (14.0, 6.5), (11.0, 9.5), (12.0, 14.0), (8.0, 12.0), (4.0, 14.0), (5.0, 9.5), (2.0, 6.5), (6.0, 6.0)], true)],
+        // Play, Stop, the star and the speaker are outlines: the tray card draws them that way.
+        MenuIcon::Play => vec![poly(&[(5.0, 3.0), (13.0, 8.0), (5.0, 13.0)], false)],
+        MenuIcon::Stop => vec![Step { shape: Shape::RoundRect { x: 4.0, y: 4.0, w: 8.0, h: 8.0, r: 1.5 }, fill: false }],
+        MenuIcon::Favorite => vec![poly(&star(8.0, 8.0, 1.0), false)],
+        MenuIcon::Stars => vec![poly(&star(8.0, 4.3, 0.40), true), poly(&star(4.7, 11.4, 0.40), true), poly(&star(11.3, 11.4, 0.40), true)],
         MenuIcon::Window => vec![Step { shape: Shape::RoundRect { x: 2.0, y: 3.0, w: 12.0, h: 10.0, r: 1.0 }, fill: false }, line((2.0, 6.0), (14.0, 6.0))],
         MenuIcon::Note => vec![line((10.0, 3.0), (10.0, 11.0)), line((10.0, 3.0), (14.0, 4.0)), Step { shape: Shape::Ellipse { x: 5.0, y: 9.0, w: 5.0, h: 4.0 }, fill: true }],
         MenuIcon::Quit => vec![line((4.0, 4.0), (12.0, 12.0)), line((12.0, 4.0), (4.0, 12.0))],
-        MenuIcon::Speaker => vec![poly(&[(3.0, 6.0), (6.0, 6.0), (10.0, 3.0), (10.0, 13.0), (6.0, 10.0), (3.0, 10.0)], true), line((12.0, 6.0), (14.0, 5.0)), line((12.0, 8.0), (14.5, 8.0)), line((12.0, 10.0), (14.0, 11.0))],
-        MenuIcon::Muted => vec![poly(&[(3.0, 6.0), (6.0, 6.0), (10.0, 3.0), (10.0, 13.0), (6.0, 10.0), (3.0, 10.0)], true), line((12.0, 5.0), (15.0, 11.0)), line((15.0, 5.0), (12.0, 11.0))],
+        MenuIcon::Speaker => vec![poly(&[(3.0, 6.0), (6.0, 6.0), (10.0, 3.0), (10.0, 13.0), (6.0, 10.0), (3.0, 10.0)], false), line((12.0, 6.0), (14.0, 5.0)), line((12.0, 8.0), (14.5, 8.0)), line((12.0, 10.0), (14.0, 11.0))],
+        MenuIcon::Muted => vec![poly(&[(3.0, 6.0), (6.0, 6.0), (10.0, 3.0), (10.0, 13.0), (6.0, 10.0), (3.0, 10.0)], false), line((12.0, 5.0), (15.0, 11.0)), line((15.0, 5.0), (12.0, 11.0))],
     }
 }
 
@@ -209,11 +219,11 @@ pub fn ink(icon: MenuIcon, panel: [u8; 3], text: [u8; 3]) -> [u8; 3] {
     let (green, red, gold, blue) = if dark { ([0x65, 0xdc, 0x9b], [0xef, 0x77, 0x71], [0xed, 0xc0, 0x64], [0x81, 0xba, 0xff]) } else { ([0x17, 0x74, 0x48], [0xb6, 0x31, 0x2c], [0x89, 0x60, 0x09], [0x21, 0x66, 0xa4]) };
     match icon {
         MenuIcon::Play => green,
-        MenuIcon::Stop => red,
-        MenuIcon::Favorite => gold,
-        MenuIcon::Note | MenuIcon::Window | MenuIcon::Speaker => blue,
-        MenuIcon::Quit => text,
-        MenuIcon::Muted => red,
+        MenuIcon::Stop | MenuIcon::Muted => red,
+        MenuIcon::Favorite | MenuIcon::Stars => gold,
+        MenuIcon::Note | MenuIcon::Window => blue,
+        // the mute speaker and the quit cross take the text colour; Unmute's speaker stays red
+        MenuIcon::Speaker | MenuIcon::Quit => text,
     }
 }
 

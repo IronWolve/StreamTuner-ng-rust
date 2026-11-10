@@ -489,6 +489,11 @@ impl RootView {
             },
             UiEvent::ToggleMute => self.set_mute_from_ui(cx),
             UiEvent::Stop | UiEvent::Media(MediaKey::Stop) => self.app.controller.stop(),
+            UiEvent::FavoritePlaying => {
+                if let Some(p) = self.app.controller.view.playing.clone() {
+                    self.toggle_favorite_row(&p.row, cx);
+                }
+            }
             UiEvent::Favorite(i) => {
                 let favs = self.app.controller.deps().bookmarks.favorites();
                 if let Some(r) = favs.get(i).cloned() {
@@ -1324,8 +1329,8 @@ pub fn run(data: DataDir) -> ExitCode {
         })
         .expect("failed to open window");
         if traymenu::demo() {
-            // development: show the tray menu once, as a click at this screen position would
-            let _ = handle.update(cx, |_, window, cx| root.update(cx, |this, cx| this.open_tray_menu(300, 260, window, cx)));
+            // development: both tray cards, playing and stopped-and-muted, held open for a capture
+            let _ = handle.update(cx, |_, window, cx| root.update(cx, |this, cx| this.open_tray_samples(window, cx)));
         }
         cx.on_window_closed(|cx, _id| {
             // the app ends with its main window: dialog windows alone do not keep it running

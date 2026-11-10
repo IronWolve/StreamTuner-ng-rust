@@ -48,6 +48,8 @@ pub(crate) enum UiEvent {
     Stop,
     /// The tray's Mute / Unmute row, and the mute key.
     ToggleMute,
+    /// The tray card's "Favorite this station": the station that is playing, not a row of the Favorites submenu.
+    FavoritePlaying,
     Favorite(usize),
     Quit,
     Media(MediaKey),
