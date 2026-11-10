@@ -157,8 +157,23 @@ fn covered(step: &Step, p: P) -> bool {
 
 /// One icon at `ratio` device pixels per logical pixel, in `ink` (straight alpha; edges antialiased 8x8).
 pub fn menu_icon(icon: MenuIcon, ink: [u8; 3], ratio: f32) -> RgbaImage {
+    paint(&steps(icon), ink, 255, ratio)
+}
+
+/// Gold for a lit favourite star: pale on a dark theme, deep on a light one.
+pub fn favourite_gold(dark: bool) -> [u8; 3] {
+    if dark { [0xed, 0xc0, 0x64] } else { [0xa0, 0x6c, 0x00] }
+}
+
+/// The Favorite button's star. An outline when the station is not a favourite, filled when it is.
+/// `alpha` is 190 for the outline at rest and 80 when the button is disabled.
+pub fn favourite_star(filled: bool, ink: [u8; 3], alpha: u8, ratio: f32) -> RgbaImage {
+    paint(&[Step { shape: Shape::Poly(star(8.0, 8.0, 1.0)), fill: filled }], ink, alpha, ratio)
+}
+
+/// Draw `steps` into a 16px box. `alpha` scales the coverage, so a disabled star can be the same shape drawn faintly.
+fn paint(steps: &[Step], ink: [u8; 3], alpha: u8, ratio: f32) -> RgbaImage {
     let size = ((16.0 * ratio).round() as u32).max(1);
-    let steps = steps(icon);
     const SUB: u32 = 8;
     let scale = size as f32 / 16.0;
     let mut img = RgbaImage::new(size, size);
@@ -174,7 +189,7 @@ pub fn menu_icon(icon: MenuIcon, ink: [u8; 3], ratio: f32) -> RgbaImage {
                 }
             }
             if hit > 0 {
-                img.put_pixel(px, py, Rgba([ink[0], ink[1], ink[2], (hit * 255 / (SUB * SUB)) as u8]));
+                img.put_pixel(px, py, Rgba([ink[0], ink[1], ink[2], (hit * alpha as u32 / (SUB * SUB)) as u8]));
             }
         }
     }

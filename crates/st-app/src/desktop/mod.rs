@@ -854,12 +854,24 @@ impl Render for RootView {
                 cx.notify();
             })))
             .child(Button::new("addstation").label("Add station\u{2026}").disabled(self.app.controller.batch_pending).on_click(cx.listener(|this, _e, w, cx| this.add_station_dialog(w, cx))))
-            .child(Button::new("fav").label("\u{2605} Favorite").disabled(selected.is_none()).when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
-                if let Some(r) = this.table.read(cx).selected_row() {
-                    this.toggle_favorite_row(&r, cx);
-                    cx.notify();
-                }
-            })))
+            .child({
+                // The button stays a normal button. Only the star changes: an outline until the station is a favourite, then a filled gold star.
+                let disabled = selected.is_none();
+                let text_rgb = self.themes.iter().find(|th| th.id == self.theme_id).map(|th| th.text).unwrap_or([0, 0, 0]);
+                let (ink, alpha) = if fav_state { (st_ui::menuicons::favourite_gold(t.dark), 255) } else { (text_rgb, if disabled { 80 } else { 190 }) };
+                let star = st_ui::wallpaper::to_render_image(st_ui::menuicons::favourite_star(fav_state, ink, alpha, window.scale_factor()));
+                Button::new("fav")
+                    .accessibility_label("Favorite")
+                    .disabled(disabled)
+                    .toggled(fav_state)
+                    .on_click(cx.listener(|this, _e, _w, cx| {
+                        if let Some(r) = this.table.read(cx).selected_row() {
+                            this.toggle_favorite_row(&r, cx);
+                            cx.notify();
+                        }
+                    }))
+                    .child(div().flex().items_center().gap(px(6.0)).child(img(ImageSource::Render(star)).w(px(16.0)).h(px(16.0)).flex_none().object_fit(ObjectFit::Contain)).child("Favorite"))
+            })
             .child(div().text_color(t.text).child(" Search: "))
             .child(div().flex_1().key_context("TextField").child(Input::new(&self.search).cleanable(true)))
             .child({
