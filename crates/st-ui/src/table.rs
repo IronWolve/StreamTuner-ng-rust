@@ -398,28 +398,28 @@ fn row_shown(r: &Row, haystack: &str, q: &Query) -> bool {
 
 /// The displayed rows: indices into `rows`, filtered and sorted (ties keep the order of the list).
 fn build_order(rows: &[Row], haystack: &[String], q: &Query) -> Vec<u32> {
-    let mut order: Vec<u32> = (0..rows.len() as u32).filter(|i| row_shown(&rows[*i as usize], &haystack[*i as usize], q)).collect();
-    if let Some((col, desc, numeric)) = q.sort {
-        if numeric {
-            let keys: Vec<f64> = rows.iter().map(|r| StationTable::key_num(r, col)).collect();
-            order.sort_by(|a, b| keys[*a as usize].partial_cmp(&keys[*b as usize]).unwrap_or(Ordering::Equal));
-        } else {
-            let keys: Vec<String> = rows.iter().map(|r| StationTable::key_text(r, col)).collect();
-            order.sort_by(|a, b| keys[*a as usize].cmp(&keys[*b as usize]));
-        }
+    let order: Vec<u32> = (0..rows.len() as u32).filter(|i| row_shown(&rows[*i as usize], &haystack[*i as usize], q)).collect();
+    let Some((col, desc, numeric)) = q.sort else { return order };
+    // One stable sort over the rows that are shown, each carrying its key (a sort key costs a lowered copy of the text,
+    // so none is made for a row the search hides). Descending reverses the comparison, not the result, so rows with
+    // equal keys keep the order of the list in both directions.
+    if numeric {
+        let mut keyed: Vec<(f64, u32)> = order.iter().map(|&i| (StationTable::key_num(&rows[i as usize], col), i)).collect();
         if desc {
-            // stable descending: reverse the comparison, not the result
-            let numeric_keys = numeric;
-            if numeric_keys {
-                let keys: Vec<f64> = rows.iter().map(|r| StationTable::key_num(r, col)).collect();
-                order.sort_by(|a, b| keys[*b as usize].partial_cmp(&keys[*a as usize]).unwrap_or(Ordering::Equal));
-            } else {
-                let keys: Vec<String> = rows.iter().map(|r| StationTable::key_text(r, col)).collect();
-                order.sort_by(|a, b| keys[*b as usize].cmp(&keys[*a as usize]));
-            }
+            keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+        } else {
+            keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
         }
+        keyed.into_iter().map(|(_, i)| i).collect()
+    } else {
+        let mut keyed: Vec<(String, u32)> = order.iter().map(|&i| (StationTable::key_text(&rows[i as usize], col), i)).collect();
+        if desc {
+            keyed.sort_by(|a, b| b.0.cmp(&a.0));
+        } else {
+            keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        keyed.into_iter().map(|(_, i)| i).collect()
     }
-    order
 }
 
 /// What a Now Playing patch left to do.
@@ -854,7 +854,8 @@ impl StationTable {
             Col::Extra(k) => match r.extra.iter().find(|(x, _)| x == k).map(|(_, v)| v) {
                 Some(ExtraValue::Int(i)) => *i as f64,
                 Some(ExtraValue::Float(f)) => *f,
-                Some(ExtraValue::Text(t)) => t.parse().unwrap_or(0.0),
+                // text such as "nan" or "inf" parses but cannot be ordered: it counts as 0, so a sort never meets a NaN
+                Some(ExtraValue::Text(t)) => t.parse::<f64>().ok().filter(|f| f.is_finite()).unwrap_or(0.0),
                 None => 0.0,
             },
             _ => 0.0,
