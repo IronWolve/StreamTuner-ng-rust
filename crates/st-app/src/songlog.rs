@@ -35,12 +35,14 @@ pub struct SongEntry {
 }
 
 impl SongEntry {
-    /// `(artist, title)`: split at the first ` - `; a song without one has no artist.
+    /// `(artist, title)`: split at the first ` - `, en dash or em dash. A song without one has no artist.
     pub fn artist_title(&self) -> (&str, &str) {
-        match self.song.split_once(" - ") {
-            Some((a, t)) => (a.trim(), t.trim()),
-            None => ("", self.song.trim()),
+        for sep in [" - ", " \u{2013} ", " \u{2014} "] {
+            if let Some((a, t)) = self.song.split_once(sep) {
+                return (a.trim(), t.trim());
+            }
         }
+        ("", self.song.trim())
     }
 }
 
