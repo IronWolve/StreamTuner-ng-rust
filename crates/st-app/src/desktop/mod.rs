@@ -41,7 +41,7 @@ mod traymenu;
 mod viz_ui;
 mod wallpaper;
 
-actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, ReloadAll, OpenOptions, FocusSearch, SearchAllSources, ToggleFavorite, StopPlayback, TogglePlay, SpacePlay, ToggleMute, ClearSearch, VolumeUp, VolumeDown, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
+actions!(streamtuner, [OpenLocation, AddStation, Quit, ReloadCurrent, ReloadAll, OpenOptions, FocusSearch, SearchAllSources, ToggleFavorite, StopPlayback, TogglePlay, SpacePlay, ToggleMute, ClearSearch, VolumeUp, VolumeDown, NavBack, NavForward, MenuFile, MenuView, MenuServices, MenuPlayback, MenuTools, MenuHelp, NextPane, PrevPane]);
 
 const MENU_H: f32 = 22.0;
 const TOOLBAR_H: f32 = 44.0;
@@ -641,6 +641,27 @@ impl RootView {
         }
     }
 
+    /// Mouse Back and Forward. A press steps; the release is swallowed too, so a list never sees the button.
+    fn side_button(&mut self, button: &MouseButton, press: bool, window: &Window, cx: &mut Context<Self>) {
+        let back = match button {
+            MouseButton::Navigate(NavigationDirection::Back) => true,
+            MouseButton::Navigate(NavigationDirection::Forward) => false,
+            _ => return,
+        };
+        if !window.is_window_active() || self.open_menu.is_some() || self.tray_menu.is_some() {
+            return;
+        }
+        if press {
+            if back {
+                self.app.controller.nav_back();
+            } else {
+                self.app.controller.nav_forward();
+            }
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     /// Space: with the station list focused and a different row selected, switch to it; otherwise play or stop.
     pub(crate) fn space_pressed(&mut self, table_focused: bool, cx: &mut Context<Self>) {
         if table_focused {
@@ -1163,14 +1184,17 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &ToggleMute, _w, cx| this.set_mute_from_ui(cx)))
             .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _e, _w, cx| {
+            .on_action(cx.listener(|this, _: &NavBack, _w, cx| {
                 this.app.controller.nav_back();
                 cx.notify();
             }))
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _e, _w, cx| {
+            .on_action(cx.listener(|this, _: &NavForward, _w, cx| {
                 this.app.controller.nav_forward();
                 cx.notify();
             }))
+            // mouse Back and Forward: only while this window is in front and no menu is open, and a list never sees them
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| this.side_button(&ev.button, true, window, cx)))
+            .capture_any_mouse_up(cx.listener(|this, ev: &MouseUpEvent, window, cx| this.side_button(&ev.button, false, window, cx)))
             .on_action(cx.listener(|this, _: &gpui_kit::base::actions::SelectLeft, w, cx| {
                 // a top-level menu passes Left and Right up when it has no submenu to move into
                 match this.open_menu {
@@ -1252,6 +1276,8 @@ pub fn run(data: DataDir) -> ExitCode {
             KeyBinding::new("ctrl-up", VolumeUp, None),
             KeyBinding::new("ctrl-down", VolumeDown, None),
             KeyBinding::new("escape", ClearSearch, Some("Root")),
+            KeyBinding::new("alt-left", NavBack, None),
+            KeyBinding::new("alt-right", NavForward, None),
             // Tab moves between the three panes (the kit's own Tab is for the dialogs' fields); F6 does it from anywhere
             KeyBinding::new("tab", NextPane, Some("PaneList")),
             KeyBinding::new("shift-tab", PrevPane, Some("PaneList")),

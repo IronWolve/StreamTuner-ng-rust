@@ -24,6 +24,22 @@ fn check(label: &str, on: bool, me: &Me, f: impl Fn(&mut RootView, &mut Window, 
     item(label, me, f).checked(on)
 }
 
+/// Back or Forward. Disabled when there is nowhere to go. The tip is the one the menu shows on hover.
+fn nav_item(label: &str, id: &'static str, tip: &'static str, enabled: bool, me: &Me, go: impl Fn(&mut RootView) + 'static) -> PopupMenuItem {
+    let me = me.clone();
+    let label = label.to_string();
+    PopupMenuItem::element(move |_w, _cx| {
+        div().id(id).flex_1().child(label.clone()).tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+    })
+    .disabled(!enabled)
+    .on_click(move |_e, _w, cx| {
+        me.update(cx, |t, cx| {
+            go(t);
+            cx.notify();
+        });
+    })
+}
+
 /// One checkable item per field of the feed on screen (Station locked on), then Fields... and Reset; built each time the
 /// menu opens, so it follows the feed.
 pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu {
@@ -93,6 +109,10 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
         let m2 = me.clone();
         let view: MenuBuilder = Rc::new(move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
             let m = m2.clone();
+            let (can_back, can_forward) = {
+                let r = m.read(cx);
+                (r.app.controller.can_back(), r.app.controller.can_forward())
+            };
             let (themes, current) = {
                 let r = m.read(cx);
                 (r.themes.iter().filter(|t| t.group.is_none()).map(|t| (t.id.clone(), t.label.clone())).collect::<Vec<_>>(), r.theme_id.clone())
@@ -103,10 +123,14 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
             let viz = settings.get_str("visualization", "vu");
             let wp_on = settings.get_bool("wallpaper_enabled", true);
             let wp_img = settings.get_str("wallpaper_image", "").trim().to_string();
-            let mut menu = menu.item(item("Reload current channel   F5", &m2, |t, _w, cx| {
-                t.app.controller.reload();
-                cx.notify();
-            }));
+            let mut menu = menu
+                .item(nav_item("Back   Alt+Left", "nav-back", "The list you looked at before (mouse Back button)", can_back, &m2, |t| t.app.controller.nav_back()))
+                .item(nav_item("Forward   Alt+Right", "nav-forward", "Go on to the list you came back from (mouse Forward button)", can_forward, &m2, |t| t.app.controller.nav_forward()))
+                .separator()
+                .item(item("Reload current channel   F5", &m2, |t, _w, cx| {
+                    t.app.controller.reload();
+                    cx.notify();
+                }));
             menu = menu.item(item("Reload all   Shift+F5", &m2, |t, _w, cx| {
                 t.app.controller.reload_all();
                 cx.notify();
