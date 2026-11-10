@@ -285,7 +285,7 @@ impl RootView {
                 };
                 items.push((label, text));
             }
-            items.push(("Homepage".into(), row.homepage.clone()));
+            items.push(("Homepage".into(), st_core::security::display_url(&row.homepage)));
             items.push(("URL".into(), st_core::security::display_url(&row.url)));
             items.retain(|(_, v)| !v.trim().is_empty());
             // every value is read-only text that can be selected with the mouse and copied (Ctrl+C or right-click)
@@ -299,8 +299,8 @@ impl RootView {
                 .collect();
             let all = items.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
             let url = st_core::security::tokenized_url(&row.url);
-            // the song that is playing, else the station's name: something to look up
-            let (song, search_text) = (row.playing.trim().to_string(), if row.playing.trim().is_empty() { row.title.trim().to_string() } else { row.playing.trim().to_string() });
+            let song = row.playing.clone();
+            let station = row.title.clone();
             Box::new(move |_w, _cx| {
                 let (all, url) = (all.clone(), url.clone());
                 let grid = div().flex().flex_col().gap_1().children(fields.iter().map(|(k, state)| {
@@ -313,9 +313,13 @@ impl RootView {
                         .child(div().flex_1().min_w(px(0.0)).child(Textarea::new(state).readonly(true).appearance(false).bordered(false).with_size(gpui_kit::component::Size::Size(px(font_px / 0.875)))))
                 }));
                 let mut footer: Vec<AnyElement> = Vec::new();
-                if !search_text.is_empty() {
-                    let (text, tip) = (search_text.clone(), if song.is_empty() { "Search the web for this station" } else { "Search the web for the song that is playing" });
-                    footer.push(Button::new("si-search").label("Search the web").tooltip(tip).on_click(move |_, _w, cx| cx.open_url(&super::songs_ui::search_url(&text))).into_any_element());
+                let song_url = super::songs_ui::search_url(&song);
+                if !song_url.is_empty() {
+                    footer.push(Button::new("si-search-song").label("Search song").tooltip("Search the web for the song playing now").on_click(move |_, _w, cx| cx.open_url(&song_url)).into_any_element());
+                }
+                let station_url = super::songs_ui::search_url(&station);
+                if !station_url.is_empty() {
+                    footer.push(Button::new("si-search-station").label("Search station").tooltip("Search the web for this station's name").on_click(move |_, _w, cx| cx.open_url(&station_url)).into_any_element());
                 }
                 Parts {
                     body: grid.into_any_element(),

@@ -166,9 +166,15 @@ fn web_search_item(label: &'static str, text: &str) -> PopupMenuItem {
     PopupMenuItem::new(label).on_click(move |_e, _w, cx| cx.open_url(&url))
 }
 
-/// A web search for the song, as an `https` address.
+/// A web search for the song or the station, as an `https` address. Blank text gives an empty address.
+/// Runs of space become one space, and the text is cut at 200 characters, before it is encoded.
 pub(crate) fn search_url(song: &str) -> String {
-    let q: String = url::form_urlencoded::byte_serialize(song.trim().as_bytes()).collect();
+    let words: String = song.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words: String = words.chars().take(200).collect();
+    if words.is_empty() {
+        return String::new();
+    }
+    let q: String = url::form_urlencoded::byte_serialize(words.as_bytes()).collect();
     format!("https://duckduckgo.com/?q={q}")
 }
 
