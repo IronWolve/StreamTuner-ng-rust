@@ -161,7 +161,8 @@ impl DiskCache {
         if meta.file_type().is_symlink() || meta.len() > self.max_bytes {
             return None;
         }
-        let mut v: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
+        let bytes = fs::read(&path).ok()?;
+        let mut v: Value = serde_json::from_slice(&bytes).ok()?;
         if !v.is_object() {
             return None;
         }
@@ -172,7 +173,8 @@ impl DiskCache {
                 _ => return None,
             }
         }
-        if migrate_legacy_urls(&mut v, 0) {
+        // only an old premium address (prem<n>.<domain>) is ever rewritten
+        if st_core::security::contains_prem(&bytes) && migrate_legacy_urls(&mut v, 0) {
             let text = encode(&v, Layout::Spaced);
             let _ = atomic_write(&path, text.as_bytes(), false, &mut || Ok(()));
         }

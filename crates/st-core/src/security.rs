@@ -16,7 +16,7 @@ pub const MAX_STORE_BYTES: u64 = 128 << 20;
 pub const MAX_CACHE_BYTES: u64 = 64 << 20;
 pub const MAX_CACHE_DISK_BYTES: u64 = 256 << 20;
 pub const MAX_CACHE_FILES: usize = 256;
-pub const MAX_EXTRA_COLUMNS: usize = 8;
+pub const MAX_EXTRA_COLUMNS: usize = 16;
 pub const MAX_EXTRA_TEXT: usize = 256;
 pub const RESERVED_ROW_KEYS: [&str; 16] = [
     "title", "url", "homepage", "genre", "playing", "description", "listeners", "votes", "country", "bitrate", "format",
@@ -62,10 +62,73 @@ pub fn is_secret_key(value: &str) -> bool {
     false
 }
 
+/// True when the bytes contain `prem` in any letter case. Only an old premium host is rewritten.
+pub fn contains_prem(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w.eq_ignore_ascii_case(b"prem"))
+}
+
+/// An ordinary address: `scheme://host[:port][/path...]` with a plain ASCII host, no user name and no brackets.
+/// A match can only accept. Anything else, including a port outside 1–65535 or a scheme this call does not allow,
+/// falls through to the full check.
+fn plain_address(value: &str, web: bool) -> bool {
+    let b = value.as_bytes();
+    if b.first().is_none_or(|c| !c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() && i < 10 && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'+' | b'.' | b'-')) {
+        i += 1;
+    }
+    if i + 2 >= b.len() || &b[i..i + 3] != b"://" {
+        return false;
+    }
+    let scheme = &value[..i];
+    i += 3;
+    if i >= b.len() || !b[i].is_ascii_alphanumeric() {
+        return false;
+    }
+    i += 1;
+    while i < b.len() && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'.' | b'-')) {
+        i += 1;
+    }
+    let mut port: Option<u32> = None;
+    if i < b.len() && b[i] == b':' {
+        let start = i + 1;
+        let mut j = start;
+        while j < b.len() && j - start < 5 && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j == start || (j < b.len() && b[j].is_ascii_digit()) || (j < b.len() && !matches!(b[j], b'/' | b'?' | b'#')) {
+            return false;
+        }
+        let Ok(p) = std::str::from_utf8(&b[start..j]).unwrap_or("").parse::<u32>() else { return false };
+        port = Some(p);
+        i = j;
+    }
+    if i < b.len() {
+        if !matches!(b[i], b'/' | b'?' | b'#') {
+            return false;
+        }
+        if b[i + 1..].iter().any(|c| *c <= 0x20 || *c == 0x7f || *c == b'\\') {
+            return false;
+        }
+    }
+    let scheme_ok = if web {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    } else {
+        NETWORK_SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s))
+    };
+    let port_ok = port.is_none_or(|p| (1..=65535).contains(&p));
+    scheme_ok && port_ok
+}
+
 /// The URL splitter's rules plus the checks of `valid_url`; the flags mirror the keyword arguments.
 pub fn valid_url(value: &str, token: bool, web: bool, local: bool) -> bool {
     if value.is_empty() || value.chars().count() > MAX_URL {
         return false;
+    }
+    if plain_address(value, web) {
+        return true;
     }
     if value.chars().any(|c| (c as u32) <= 32 || c as u32 == 127) || value.contains('\\') {
         return false;
@@ -107,6 +170,10 @@ pub fn valid_url(value: &str, token: bool, web: bool, local: bool) -> bool {
 
 /// Remove legacy AudioAddict keys before persistence or display.
 pub fn tokenized_url(value: &str) -> String {
+    // only a host named prem<digits>.<domain> is rewritten
+    if !contains_prem(value.as_bytes()) {
+        return value.to_string();
+    }
     if let Ok(url) = urlsplit(value) {
         let host = url.hostname().unwrap_or_default();
         if let Some(rest) = host.strip_prefix("prem") {

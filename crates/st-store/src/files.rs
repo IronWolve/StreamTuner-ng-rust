@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The schema this build writes and understands.
 pub const SCHEMA: i64 = 1;
@@ -105,9 +105,42 @@ pub struct Files {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Half-written temps older than this are removed at start. A file still being written is younger.
+const STALE_TEMP_SECONDS: u64 = 600;
+
 fn tmp_name() -> String {
-    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let ns = SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     format!("tmp{}_{}_{}.tmp", std::process::id(), TMP_COUNTER.fetch_add(1, Ordering::Relaxed), ns)
+}
+
+/// `tmp{pid}_{n}_{ns}.tmp`: the only name `tmp_name` writes. Anything else is left alone.
+fn is_own_temp_name(name: &str) -> bool {
+    let Some(body) = name.strip_prefix("tmp").and_then(|s| s.strip_suffix(".tmp")) else { return false };
+    let mut parts = body.split('_');
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), Some(c), None) => [a, b, c].iter().all(|s| !s.is_empty() && s.bytes().all(|d| d.is_ascii_digit())),
+        _ => false,
+    }
+}
+
+/// Remove this program's abandoned temp files in `dir`. A missing folder, a symlink and a young file are left as they are.
+fn sweep_stale_temps(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(STALE_TEMP_SECONDS)) else { return };
+    for ent in rd.flatten() {
+        let Some(name) = ent.file_name().to_str().map(str::to_string) else { continue };
+        if !is_own_temp_name(&name) {
+            continue;
+        }
+        let path = ent.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        if meta.modified().is_ok_and(|t| t < cutoff) {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// Encode a value in the given layout. `serde_json` cannot hold NaN or infinity.
@@ -183,6 +216,8 @@ fn file_name(name: &str) -> String {
 
 impl Files {
     pub fn new(root: &Path) -> Files {
+        sweep_stale_temps(root);
+        sweep_stale_temps(&root.join("cache"));
         Files { shared: Arc::new(Shared { root: root.to_path_buf(), inner: Mutex::new(Inner::default()), cv: Condvar::new() }) }
     }
 
@@ -485,3 +520,6 @@ pub fn with_schema(entries: Vec<(&str, Value)>) -> Value {
     }
     Value::Object(m)
 }
+
+#[cfg(test)]
+include!("files.tests.rs");

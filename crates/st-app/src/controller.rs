@@ -116,7 +116,7 @@ pub struct View {
     pub notice_tip: String,
     /// When `rows` grew by appending (`rows_append_rev == rows_rev`), the length before: the table extends instead of rebuilding.
     pub rows_append_base: usize,
-    /// Bumped on every service or category selection; the window then applies `default_sort` (plan 4.9).
+    /// Bumped when the service changes; the window then applies `default_sort`. A category of that service keeps the sort.
     pub sort_epoch: u64,
     pub default_sort: Option<(String, bool)>,
     pub rows_append_rev: u64,
@@ -140,7 +140,7 @@ enum Event {
     CatsDisk { svc: u64, cid: String, hit: Option<(Vec<String>, f64)> },
     Cats { svc: u64, cid: String, result: st_core::CallResult<CallData>, fresh: bool },
     RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64)> },
-    Page { token: Token, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool },
+    Page { token: Token, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool },
     Resolved { play_gen: u64, row: Row, result: st_core::CallResult<CallData> },
     Transfer(transfer::TransferDone),
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
@@ -230,6 +230,8 @@ struct LoadHandle {
     partial: bool,
     errors: Vec<String>,
     capped: bool,
+    /// Set when a later page listed only stations already collected, so the load ended there.
+    note: String,
 }
 
 /// Everything the controller is built from; tests pass fakes.
@@ -696,7 +698,8 @@ impl Controller {
         self.cat_cancel = CancelToken::new();
     }
 
-    /// A selection resets the table to the provider's default sort, or the natural order.
+    /// A new service starts from the provider's default sort, or the natural order.
+    /// A category of the service already open keeps the sort on the table.
     fn reset_sort(&mut self) {
         let spec = self.view.current_service.as_deref().and_then(|c| self.d.host.meta(c)).and_then(|m| m.default_sort);
         self.view.default_sort = spec.map(|s| (s.column, s.descending));
@@ -917,7 +920,6 @@ impl Controller {
     pub fn select_category(&mut self, cat: &str) {
         let Some(cid) = self.view.current_service.clone() else { return };
         self.cancel_load();
-        self.reset_sort();
         self.view_gen += 1;
         self.retain_buf.clear();
         self.live_buf.clear();
@@ -1009,7 +1011,7 @@ impl Controller {
         let cancel = CancelToken::new();
         let meta = self.meta(cid);
         let (ps, pb) = meta.as_ref().map_or((None, None), |m| (m.page_size, m.page_batch_size));
-        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), seen: HashSet::new(), partial: false, errors: Vec::new(), capped: false });
+        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), seen: HashSet::new(), partial: false, errors: Vec::new(), capped: false, note: String::new() });
         self.view.loading = true;
         self.view.can_cancel = true;
         self.view.can_retry = false;
@@ -1032,6 +1034,8 @@ impl Controller {
             let mut limit = ps.filter(|p| *p > 0);
             let mut failed_once = false;
             let mut sent_any = false;
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut kept = 0usize;
             loop {
                 if cancel.is_cancelled() {
                     return;
@@ -1055,7 +1059,7 @@ impl Controller {
                     // a failed continuation page is retried once after a second
                     if sent_any && !failed_once {
                         failed_once = true;
-                        let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: false, retrying: true });
+                        let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: false, retrying: true, repeated: false });
                         for _ in 0..20 {
                             if cancel.is_cancelled() {
                                 return;
@@ -1065,11 +1069,28 @@ impl Controller {
                         limit = pb.or(Some(inf)).filter(|l| *l != inf);
                         continue;
                     }
-                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true, retrying: false });
+                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true, retrying: false, repeated: false });
                     return;
                 }
                 sent_any = true;
-                let more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
+                let mut added = 0usize;
+                if kept < DISPLAY_CAP {
+                    for row in &rows {
+                        if kept + added >= DISPLAY_CAP {
+                            break;
+                        }
+                        if seen.insert(row.url.clone()) {
+                            added += 1;
+                        }
+                    }
+                }
+                let mut more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
+                // a later page of stations that were all listed already: the service is ignoring the offset
+                let repeated = more && offset > 0 && !rows.is_empty() && added == 0 && kept < DISPLAY_CAP;
+                if repeated {
+                    more = false;
+                }
+                kept += added;
                 // a long answer goes out in slices that read like pages the provider itself cut: `complete` is the call's
                 // on every slice, the errors ride on the first (`on_page` collects them once), and only the final slice
                 // of the final call says `last`
@@ -1078,7 +1099,7 @@ impl Controller {
                 loop {
                     let slice: Vec<Row> = rest.by_ref().take(SLICE).collect();
                     let end = rest.len() == 0;
-                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: slice, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete, last: end && !more, retrying: false });
+                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: slice, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete, last: end && !more, retrying: false, repeated: end && repeated });
                     if end {
                         break;
                     }
@@ -2065,9 +2086,9 @@ impl Controller {
                     }
                 }
             }
-            Event::Page { token, cid, rows, status, message, errors, complete, last, retrying } => {
+            Event::Page { token, cid, rows, status, message, errors, complete, last, retrying, repeated } => {
                 self.pages_applied += 1;
-                self.on_page(token, cid, rows, status, message, errors, complete, last, retrying);
+                self.on_page(token, cid, rows, status, message, errors, complete, last, retrying, repeated);
                 if self.ra.is_some() && last {
                     // the open list is loaded: its feed's other lists may go now, and a run that has nothing left
                     // ends here, so its summary is the last word
@@ -2111,13 +2132,16 @@ impl Controller {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_page(&mut self, token: Token, cid: String, mut rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool) {
+    fn on_page(&mut self, token: Token, cid: String, mut rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool) {
         let Some(l) = &self.load else { return };
         if l.token.job != token.job || token.svc != self.svc_gen || token.view != self.view_gen {
             return;
         }
         let (retain, cacheable, category, search) = (l.retain, l.cacheable, l.category.clone(), l.search.clone());
         if let Some(l) = self.load.as_mut() {
+            if repeated {
+                l.note = "Paging stopped: a page repeated stations already listed".into();
+            }
             rows.retain(|r| l.seen.insert(r.url.clone()));
         }
         if cid == FAVORITES {
@@ -2228,6 +2252,10 @@ impl Controller {
                 let mut t = format!("Loaded {} stations from {title}", n(final_rows.len()));
                 if !message.is_empty() && message != "no results" {
                     t.push_str(&format!(" ({message})"));
+                }
+                if !done.note.is_empty() {
+                    t.push(' ');
+                    t.push_str(&done.note);
                 }
                 t
             }

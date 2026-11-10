@@ -1239,18 +1239,33 @@ impl Render for RootView {
     }
 }
 
+/// What a bad theme file, and a saved theme that is no longer there, should tell the user at start.
+/// At most three file errors, then a missing saved theme. One line, cut at 600 characters.
+pub(crate) fn theme_startup_notes(errs: &[(String, String)], themes: &[Theme], saved: &str) -> Vec<String> {
+    let mut parts: Vec<String> = errs.iter().take(3).map(|(name, reason)| format!("Theme file {name} was not loaded: {reason}")).collect();
+    if !themes.iter().any(|t| t.id == saved) {
+        parts.push(format!("The saved theme \"{saved}\" was not found, so Dark is used"));
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    let mut text = parts.join("  \u{b7}  ");
+    if text.chars().count() > 600 {
+        text = text.chars().take(600).collect();
+    }
+    vec![text]
+}
+
 /// Start the window and run until it closes.
 pub fn run(data: DataDir) -> ExitCode {
     let root = data.root.clone();
-    let app = bootstrap::open(&root, Some(data), None);
-    let (builtin, _errs) = {
-        let mut themes = st_theme::builtin_themes();
-        let (user, errs) = st_theme::load_user_themes(&root.join("themes"));
-        themes.extend(user);
-        (themes, errs)
-    };
+    let mut app = bootstrap::open(&root, Some(data), None);
+    let mut themes = st_theme::builtin_themes();
+    let (user, errs) = st_theme::load_user_themes(&root.join("themes"));
+    themes.extend(user);
     let theme_id = app.controller.deps().settings.get_str("theme", "dark");
-    let holder: Arc<Mutex<Option<(App, Vec<Theme>, String)>>> = Arc::new(Mutex::new(Some((app, builtin, theme_id))));
+    app.load_errors.extend(theme_startup_notes(&errs, &themes, &theme_id));
+    let holder: Arc<Mutex<Option<(App, Vec<Theme>, String)>>> = Arc::new(Mutex::new(Some((app, themes, theme_id))));
     // the kit's bundled icons (check marks, arrows) are served from the embedded asset source
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);

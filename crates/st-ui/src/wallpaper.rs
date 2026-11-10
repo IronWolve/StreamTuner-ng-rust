@@ -101,6 +101,22 @@ pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
     image::load_from_memory(bytes).ok().map(|i| i.to_rgba8())
 }
 
+/// The longest side a user's wallpaper is kept at. A larger picture is scaled down once, keeping its shape.
+pub const MAX_SIDE: u32 = 2560;
+
+/// Fit a custom picture inside `MAX_SIDE` on both sides. A picture that already fits is returned as it is.
+pub fn cap_side(img: RgbaImage) -> RgbaImage {
+    let (w, h) = img.dimensions();
+    let big = w.max(h);
+    if big <= MAX_SIDE || w == 0 || h == 0 {
+        return img;
+    }
+    let scale = MAX_SIDE as f64 / big as f64;
+    let nw = ((w as f64) * scale).round().max(1.0) as u32;
+    let nh = ((h as f64) * scale).round().max(1.0) as u32;
+    image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle)
+}
+
 /// The renderer wants BGRA.
 pub fn to_render_image(mut img: RgbaImage) -> Arc<RenderImage> {
     for p in img.pixels_mut() {

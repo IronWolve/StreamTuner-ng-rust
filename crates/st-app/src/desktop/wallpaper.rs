@@ -4,7 +4,7 @@
 use super::RootView;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
-use st_ui::wallpaper::{render_image_from_bytes, synthwave, to_render_image};
+use st_ui::wallpaper::{cap_side, decode, render_image_from_bytes, synthwave, to_render_image};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
@@ -226,7 +226,7 @@ impl RootView {
         let spec2 = spec.clone();
         std::thread::spawn(move || {
             let img = match (file, spec2.as_str()) {
-                (Some(p), _) => std::fs::read(&p).ok().and_then(|b| render_image_from_bytes(&b)),
+                (Some(p), _) => std::fs::read(&p).ok().and_then(|b| decode(&b).map(|img| to_render_image(cap_side(img)))),
                 (None, "synthwave") => Some(to_render_image(synthwave())),
                 (None, "vaporwave-1") => render_image_from_bytes(VAPORWAVE_1),
                 (None, "vaporwave-2") => render_image_from_bytes(VAPORWAVE_2),
