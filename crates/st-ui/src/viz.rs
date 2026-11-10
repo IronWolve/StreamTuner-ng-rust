@@ -22,6 +22,11 @@ pub fn round_half_even(x: f32) -> i32 {
     r as i32
 }
 
+/// A bar easing down towards silence is snapped to zero below this: under half a pixel on a meter up to 1,000 px wide
+/// (it is 150), so the picture does not change, but the float no longer creeps for another 1,100 ticks (40 s) in which
+/// the window would draw the same picture.
+const BAR_REST: f32 = 0.0005;
+
 /// Eased bars (left, right) and peaks, all 0..1.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct VuState {
@@ -30,19 +35,26 @@ pub struct VuState {
 }
 
 impl VuState {
-    /// One update from the four engine levels in dB. `scale` is the elapsed time in ticks (1.0 = 33 ms).
-    pub fn update(&mut self, rms_db: [f32; 2], peak_db: [f32; 2], scale: f32) {
+    /// One update from the four engine levels in dB. `scale` is the elapsed time in ticks (1.0 = 33 ms). True when a bar
+    /// or a peak moved, which is when the meter needs drawing again: the steps of a fall are all true, the step that
+    /// reaches rest is true too (it is the last picture), and a meter that stays where it is gives false.
+    pub fn update(&mut self, rms_db: [f32; 2], peak_db: [f32; 2], scale: f32) -> bool {
+        let before = *self;
         let scale = scale.clamp(0.1, 8.0);
         for c in 0..2 {
             let target = norm(rms_db[c]);
             let k = if target > self.bar[c] { 0.25 } else { 0.08 };
             let k_eff = 1.0 - (1.0 - k as f32).powf(scale);
             self.bar[c] += (target - self.bar[c]) * k_eff;
+            if target == 0.0 && self.bar[c] < BAR_REST {
+                self.bar[c] = 0.0;
+            }
             self.peak[c] = norm(peak_db[c]).max(self.peak[c] - 0.015 * scale);
         }
+        *self != before
     }
 
-    /// Playing but no levels: settle to zero.
+    /// Playing but no levels: settle to zero. True when a bar or a peak moved (as for `update`); false once at rest.
     pub fn idle(&mut self, scale: f32) -> bool {
         let scale = scale.clamp(0.1, 8.0);
         if self.bar.iter().chain(self.peak.iter()).all(|v| *v < 0.004) {

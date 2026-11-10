@@ -42,22 +42,20 @@ impl RootView {
         }
         let scale = now.duration_since(self.viz_last).as_secs_f32() * 1000.0 / TICK_MS;
         self.viz_last = now;
-        let moved = match self.app.controller.view.levels {
-            Some(l) => {
-                self.vu.update([l[0], l[1]], [l[2], l[3]], scale);
-                self.hist.step(Some(([l[0], l[1]], [l[2], l[3]])))
-            }
-            None => {
-                self.vu.idle(scale);
-                self.hist.step(None)
-            }
+        let (vu_moved, moved) = match self.app.controller.view.levels {
+            Some(l) => (self.vu.update([l[0], l[1]], [l[2], l[3]], scale), self.hist.step(Some(([l[0], l[1]], [l[2], l[3]])))),
+            None => (self.vu.idle(scale), self.hist.step(None)),
         };
         if mode != "spectrogram" {
             // the picture is not shown now; free it so a later switch back cannot show an old one
+            let mut freed = false;
             if let Some(old) = self.hist_img.take() {
                 cx.drop_image(old, Some(window));
+                freed = true;
             }
-            return true;
+            // the meter is drawn from `vu` alone, so it needs drawing again only when a bar or a peak moved (the step
+            // that reaches rest included); at rest, with the engine silent or the stream stopped, the window stays still
+            return vu_moved || freed;
         }
         // a new picture only when the history moved; the step that finishes the fade is the last one that moves,
         // so the black picture it builds is drawn, and the ticks after it build and repaint nothing
