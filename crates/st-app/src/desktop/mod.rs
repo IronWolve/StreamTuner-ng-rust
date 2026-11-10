@@ -179,7 +179,7 @@ impl RootView {
                     }))
                     .separator()
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| {
-                        let text = r3.url.clone();
+                        let text = st_core::security::tokenized_url(&r3.url);
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                         m3.update(cx, |t, cx| {
                             t.app.controller.set_status("URL copied", false, Some(3));
@@ -913,7 +913,7 @@ impl Render for RootView {
                             });
                         }));
                     }
-                    let (u, m_url) = (row.url.clone(), me.clone());
+                    let (u, m_url) = (st_core::security::tokenized_url(&row.url), me.clone());
                     menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
                         m_url.update(cx, |v, cx| {
@@ -1359,12 +1359,13 @@ fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
 fn _row_unused(_: &Row) {}
 
 /// What the status bar says when a station is clicked: `{title}  ·  {bitrate}k {codec}  ·  {url}`, the bitrate part only
-/// when it is known. The address is shown as it is saved, as in the original (the URL column and Copy URL show it
-/// redacted).
+/// when it is known. The path and an ordinary query stay. A user:password is dropped and a credential value is hidden.
+/// Copy URL still copies the working address.
 fn selected_row_text(r: &Row) -> String {
     let codec = r.format.replace("audio/", "");
     let bc = if r.bitrate > 0 { format!("{}k {}", r.bitrate, codec).trim().to_string() } else { String::new() };
-    [r.title.clone(), bc, r.url.clone()].iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  \u{b7}  ")
+    let url = st_core::security::display_url(&r.url);
+    [r.title.clone(), bc, url].iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  \u{b7}  ")
 }
 
 #[cfg(test)]

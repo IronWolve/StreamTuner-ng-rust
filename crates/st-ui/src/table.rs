@@ -1018,7 +1018,7 @@ impl StationTable {
             Col::Country => r.country.clone(),
             Col::Description => r.description.clone(),
             Col::Playing => r.playing.clone(),
-            Col::Url => r.url.clone(),
+            Col::Url => st_core::security::display_url(&r.url),
             Col::Extra(k) => {
                 let kind = self.extra.iter().find(|e| &e.key == k).map(|e| e.kind);
                 let text = extra_text(r, k, kind == Some(st_core::ExtraKind::Int));

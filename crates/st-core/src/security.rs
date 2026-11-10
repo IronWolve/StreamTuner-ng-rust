@@ -195,6 +195,39 @@ pub fn redact_text(value: &str, secrets: &[String]) -> String {
     map_urls(&replace_secrets(value, secrets, "[redacted]"), &redact_url)
 }
 
+/// The address as drawn in the table, Station Info and the click status line. The path and query stay.
+/// A `user:password` is dropped. The value of a credential-looking parameter is replaced, and the key is kept.
+/// A query that has a part with no `=` is hidden whole. Copying the address does not use this.
+pub fn display_url(value: &str) -> String {
+    let value = tokenized_url(value);
+    match urlsplit(&value) {
+        Err(_) => "[invalid URL]".to_string(),
+        Ok(url) => {
+            if url.scheme.is_empty() || url.netloc.is_empty() {
+                return value;
+            }
+            let host = url.host_without_userinfo();
+            if url.query.is_empty() {
+                return urlunsplit(&url.scheme, host, &url.path, "", &url.fragment);
+            }
+            let mut parts = Vec::new();
+            for part in url.query.split('&') {
+                let Some((key, val)) = part.split_once('=') else {
+                    return urlunsplit(&url.scheme, host, &url.path, "REDACTED", "");
+                };
+                let kl = key.to_lowercase();
+                let private = is_secret_key(key) || ["key", "auth", "sig", "signature", "jwt", "session", "ticket"].contains(&kl.as_str());
+                if private && !val.is_empty() {
+                    parts.push(format!("{key}=[redacted]"));
+                } else {
+                    parts.push(part.to_string());
+                }
+            }
+            urlunsplit(&url.scheme, host, &url.path, &parts.join("&"), &url.fragment)
+        }
+    }
+}
+
 pub fn export_url(value: &str) -> String {
     let value = tokenized_url(value);
     match urlsplit(&value) {
