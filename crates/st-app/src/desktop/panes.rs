@@ -134,7 +134,7 @@ impl RootView {
     }
 
     fn cat_scroll_to(&self, i: usize) {
-        self.cats_scroll.scroll_to_item(i);
+        self.cats_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
     }
 }
 

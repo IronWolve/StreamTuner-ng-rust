@@ -1345,6 +1345,8 @@ impl Render for StationTable {
                                     .min_w(px(0.0))
                                     .h_full()
                                     .overflow_x_scroll()
+                                    // a vertical wheel notch is for the rows (the list inside), not a sideways move of this strip
+                                    .restrict_scroll_to_axis()
                                     .track_scroll(&self.hscroll)
                                     .child(div().min_w(px(total_w)).h_full().flex().flex_col().child(header).child(list)),
                             )

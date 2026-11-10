@@ -19,6 +19,7 @@ use st_store::paths::DataDir;
 use st_theme::Theme;
 use st_ui::table::{FieldFilter, StationTable, TableEvent};
 use st_ui::{apply_theme, color, tokens};
+use std::ops::Range;
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,7 +85,7 @@ pub struct RootView {
     pub(crate) win_w: f32,
     /// Scroll positions of the Services and Categories lists.
     pub(crate) svc_scroll: ScrollHandle,
-    pub(crate) cats_scroll: ScrollHandle,
+    pub(crate) cats_scroll: UniformListScrollHandle,
     /// Keyboard focus of the two lists, and their type-ahead.
     pub(crate) svc_focus: FocusHandle,
     pub(crate) cat_focus: FocusHandle,
@@ -117,6 +118,8 @@ pub struct RootView {
     icon_repaint_at: Option<std::time::Instant>,
     sort_seen: u64,
     art_url: String,
+    /// The favourites list the table last drew its stars from (the store makes a new list for every change).
+    favs_seen: Arc<Vec<Row>>,
 }
 
 pub(crate) fn dot(status: Option<Status>) -> Hsla {
@@ -168,7 +171,7 @@ impl RootView {
                     }))
                     .item(gpui_kit::component::menu::PopupMenuItem::new(if is_fav { "Remove from Favorites" } else { "Add to Favorites" }).on_click(move |_e, _w, cx| {
                         m2.update(cx, |t, cx| {
-                            t.toggle_favorite_row(&r2);
+                            t.toggle_favorite_row(&r2, cx);
                             cx.notify();
                         })
                     }))
@@ -286,7 +289,8 @@ impl RootView {
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: ScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new() };
+        let favs_seen = app.controller.deps().bookmarks.favorites();
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, dragging: None, closing: None, retry_pending: false, shut: false, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -295,12 +299,14 @@ impl RootView {
     }
 
     /// Toggle a favourite; a newly added one without an icon gets the derived icon's URL stamped on it later.
-    pub(crate) fn toggle_favorite_row(&mut self, row: &Row) {
+    pub(crate) fn toggle_favorite_row(&mut self, row: &Row, cx: &mut Context<Self>) {
         let was = self.app.controller.is_favorite(&row.url);
         self.app.controller.toggle_favorite(row);
         if !was && row.favicon.is_empty() && self.app.controller.is_favorite(&row.url) {
             self.icons.derive_for_favorite(row, self.app.controller.deps().bookmarks.clone());
         }
+        // the table is drawn from a saved paint and paints the star from the store: tell it
+        self.table.update(cx, |_, cx| cx.notify());
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -326,6 +332,13 @@ impl RootView {
             self.apply_columns_from_settings(cx);
             changed = true;
         }
+        // the table is drawn from a saved paint: it repaints only when told, and it paints its stars from the store. A change
+        // made on a worker thread (an import) reaches no caller here, so the list the stars came from is compared
+        let favs = self.app.controller.deps().bookmarks.favorites();
+        if !Arc::ptr_eq(&favs, &self.favs_seen) {
+            self.favs_seen = favs;
+            self.table.update(cx, |_, cx| cx.notify());
+        }
         if self.app.controller.view.current_service != self.extra_cid {
             self.extra_cid = self.app.controller.view.current_service.clone();
             self.apply_hidden_extra(cx);
@@ -339,6 +352,9 @@ impl RootView {
         }
         if self.ticks % 25 == 1 {
             self.icons.refresh_mode();
+            // a row's icon depends on the icon mode, the feed's icon switch and a retry time, all read as the row is painted
+            // and none of them an event: draw the table again once a second, as the status tick used to do for it
+            self.table.update(cx, |_, cx| cx.notify());
             let host = self.app.controller.deps().host.clone();
             let wanted: Vec<(String, String)> = self.app.controller.view.services.iter().filter(|s| s.id != "bookmarks" && s.id != "local").filter_map(|s| host.meta(&s.id).map(|m| (s.id.clone(), m.homepage))).collect();
             self.icons.request_services(&wanted);
@@ -353,6 +369,10 @@ impl RootView {
             changed = true;
         }
         let drained = self.icons.drain();
+        // a picture dropped now may still be in the table's saved paint, whose space the atlas can give to another picture
+        if !drained.release.is_empty() {
+            self.table.update(cx, |_, cx| cx.notify());
+        }
         // evicted pictures: the window's texture memory keeps them until they are dropped here, on the UI thread
         for img in drained.release {
             cx.drop_image(img, Some(window));
@@ -650,39 +670,52 @@ impl Render for RootView {
                 }
             })
             .collect();
-        let categories: Vec<AnyElement> = if v.categories_loading {
-            vec![div().h(px(CATEGORY_ROW_H)).px_2().flex().items_center().text_color(t.dim).child("Loading\u{2026}").into_any_element()]
-        } else {
-            v.categories
-                .iter()
-                .enumerate()
-                .map(|(i, c)| {
-                    let sel = v.current_category.as_deref() == Some(c.as_str());
-                    let name = c.clone();
-                    div()
-                        .id(("cat", i))
-                        .h(px(CATEGORY_ROW_H))
-                        .w_full()
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .when(sel, |d| d.bg(t.on).text_color(t.on_text))
-                        .when(!sel, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
-                        .child(c.clone())
-                        .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
-                            if ev.click_count() >= 2 {
-                                this.app.controller.reload();
-                            } else {
-                                this.app.controller.select_category(&name);
-                            }
-                            cx.notify();
-                        }))
-                        .into_any_element()
-                })
-                .collect()
-        };
+        // a feed can have hundreds of categories: only the rows in view are built, as in the station table
+        let categories = uniform_list(
+            "category-rows",
+            if v.categories_loading { 1 } else { v.categories.len() },
+            cx.processor(move |this, range: Range<usize>, _window, cx| {
+                let t = tokens(cx).clone();
+                let v = &this.app.controller.view;
+                if v.categories_loading {
+                    return vec![div().h(px(CATEGORY_ROW_H)).px_2().flex().items_center().text_color(t.dim).child("Loading\u{2026}").into_any_element()];
+                }
+                range
+                    .filter_map(|i| {
+                        let c = v.categories.get(i)?;
+                        let sel = v.current_category.as_deref() == Some(c.as_str());
+                        let name = c.clone();
+                        Some(
+                            div()
+                                .id(("cat", i))
+                                .h(px(CATEGORY_ROW_H))
+                                .w_full()
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .when(sel, |d| d.bg(t.on).text_color(t.on_text))
+                                .when(!sel, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
+                                .child(c.clone())
+                                .on_click(cx.listener(move |this, ev: &ClickEvent, _w, cx| {
+                                    if ev.click_count() >= 2 {
+                                        this.app.controller.reload();
+                                    } else {
+                                        this.app.controller.select_category(&name);
+                                    }
+                                    cx.notify();
+                                }))
+                                .into_any_element(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(&self.cats_scroll)
+        .w_full()
+        .flex_1()
+        .min_h(px(0.0));
         let playing = v.playing.is_some();
         // asked once: the Favorite button needs both whether a row is selected and whether it is a favorite
         let selected = self.table.read(cx).selected_row();
@@ -708,7 +741,7 @@ impl Render for RootView {
             .child(Button::new("addstation").label("Add station\u{2026}").disabled(self.app.controller.batch_pending).on_click(cx.listener(|this, _e, w, cx| this.add_station_dialog(w, cx))))
             .child(Button::new("fav").label("\u{2605} Favorite").disabled(selected.is_none()).when(fav_state, |b| b.primary()).on_click(cx.listener(|this, _e, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
-                    this.toggle_favorite_row(&r);
+                    this.toggle_favorite_row(&r, cx);
                     cx.notify();
                 }
             })))
@@ -828,7 +861,8 @@ impl Render for RootView {
                         cx.notify();
                     }))))
             })
-            .child(div().flex_1().child(self.table.clone()));
+            // drawn from a saved paint until the table itself is notified (see `tick` and `toggle_favorite_row`)
+            .child(div().flex_1().child(self.table.clone().cached(StyleRefinement::default().size_full())));
         let panes = div()
             .flex_1()
             .w_full()
@@ -901,10 +935,10 @@ impl Render for RootView {
                                     .key_context("PaneList")
                                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.list_key(1, ev, w, cx)))
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _e: &MouseDownEvent, w, cx| w.focus(&this.cat_focus, cx)))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.cats_scroll)
+                                    .flex()
+                                    .flex_col()
                                     .pr(Scrollbar::width())
-                                    .children(categories))
+                                    .child(categories))
                             .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.cats_scroll).mode(ScrollbarMode::Always))),
                     ),
             )
@@ -989,7 +1023,7 @@ impl Render for RootView {
             }))
             .on_action(cx.listener(|this, _: &ToggleFavorite, _w, cx| {
                 if let Some(r) = this.table.read(cx).selected_row() {
-                    this.toggle_favorite_row(&r);
+                    this.toggle_favorite_row(&r, cx);
                     cx.notify();
                 }
             }))
