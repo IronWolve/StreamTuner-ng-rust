@@ -105,8 +105,7 @@ fn drop_pending_slots(st: &mut State) {
     st.cancel = CancelToken::new();
     st.epoch += 1;
     st.slots.retain(|_, s| !matches!(s, Slot::InFlight));
-    let keep: HashSet<String> = st.slots.keys().cloned().collect();
-    st.order.retain(|k| keep.contains(k));
+    st.order.retain(|k| st.slots.contains_key(k));
 }
 
 impl IconManager {
@@ -212,33 +211,56 @@ impl IconManager {
         self.st.lock().unwrap().service.get(cid).cloned()
     }
 
+    /// The service whose icon switch and logo apply to this row. A saved favourite keeps its own
+    /// source; a row without one uses the list on screen.
+    pub fn current_service(&self) -> String {
+        self.st.lock().unwrap().current_service.clone()
+    }
+
+    /// A derived picture already kept for this station.
+    fn derived_ready(st: &State, url: &str) -> Option<Arc<RenderImage>> {
+        if url.is_empty() {
+            return None;
+        }
+        match st.slots.get(&format!("d:{url}")) {
+            Some(Slot::Ready(i)) => Some(i.clone()),
+            _ => None,
+        }
+    }
+
+    /// What to draw while the row's own icon is not ready: the derived picture if we have it, else the service logo.
+    fn hold(st: &State, row: &Row, svc: Option<Arc<RenderImage>>) -> Option<Arc<RenderImage>> {
+        Self::derived_ready(st, &row.url).or(svc)
+    }
+
     /// The icon for a row: its own when cached (a fetch starts when it is not), else its service's.
     pub fn lookup(&self, row: &Row) -> Option<Arc<RenderImage>> {
         let mut st = self.st.lock().unwrap();
-        let source = row.source.clone().unwrap_or_else(|| st.current_service.clone());
-        let svc = st.service.get(&source).cloned();
+        let source = row.source.as_deref().unwrap_or(st.current_service.as_str());
+        let svc = st.service.get(source).cloned();
         if st.mode == IconMode::Off {
             return svc;
         }
         let (kind, ident) = if !row.favicon.is_empty() {
-            ('f', row.favicon.clone())
+            ('f', row.favicon.as_str())
         } else if !row.url.is_empty() && self.settings.get_bool(&format!("stream_icons_{source}"), true) {
-            ('d', row.url.clone())
+            ('d', row.url.as_str())
         } else {
             return svc;
         };
         let key = format!("{kind}:{ident}");
-        match st.slots.get(&key).cloned() {
-            Some(Slot::Ready(i)) => return Some(i),
-            Some(Slot::InFlight) | Some(Slot::Miss) => return svc,
+        match st.slots.get(&key) {
+            Some(Slot::Ready(i)) => return Some(i.clone()),
+            Some(Slot::InFlight) | Some(Slot::Miss) => return Self::hold(&st, row, svc),
             Some(Slot::Retry) => {
                 if !st.retry_at.get(&key).is_some_and(|t| Instant::now() >= *t) {
-                    return svc;
+                    return Self::hold(&st, row, svc);
                 }
             }
             None => {}
         }
         Self::begin(&mut st, &key);
+        let held = Self::hold(&st, row, svc);
         let (store, tx, cancel, epoch, small) = (self.store.clone(), self.tx.clone(), st.cancel.clone(), st.epoch, Self::small(&st));
         let row = row.clone();
         let derived = kind == 'd';
@@ -255,7 +277,7 @@ impl IconManager {
             st.retry_at.insert(key.clone(), Instant::now() + Duration::from_secs(2));
             st.retry_order.push_back(key);
         }
-        svc
+        held
     }
 
     /// Ask for the sidebar icon of each service that has a homepage and none yet.

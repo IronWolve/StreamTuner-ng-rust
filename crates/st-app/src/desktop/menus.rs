@@ -6,6 +6,7 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use std::rc::Rc;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_ui::Tokens;
@@ -53,6 +54,75 @@ pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu
         }
     }
     menu.separator().item(item("Fields\u{2026}", me, |t, w, cx| t.fields_dialog(w, cx))).item(item("Reset this feed\u{2019}s columns", me, |t, _w, cx| t.reset_columns(cx)))
+}
+
+/// Move through a theme list. `dir` is -1 or 1, and the ends wrap.
+pub(crate) fn step_theme_index(len: usize, cursor: usize, dir: isize) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    (cursor as isize + dir).rem_euclid(len as isize) as usize
+}
+
+/// One theme row. The check and the highlight follow the window, not the check state captured when the menu was built.
+fn theme_row(index: usize, label: &str, id: &str, me: &Me) -> PopupMenuItem {
+    let label = label.to_string();
+    let id_draw = id.to_string();
+    let id_click = id_draw.clone();
+    let (me_draw, me_click) = (me.clone(), me.clone());
+    PopupMenuItem::element(move |_window, cx| {
+        let (cursor, current) = {
+            let t = me_draw.read(cx);
+            (t.theme_cursor, t.theme_id.clone())
+        };
+        let on = current == id_draw;
+        let hi = cursor == index;
+        let accent = cx.theme().tokens.accent;
+        let accent_fg = cx.theme().accent_foreground;
+        let fg = cx.theme().popover_foreground;
+        let bg = cx.theme().popover;
+        // the kit paints its own highlight on the first row once the submenu takes the keyboard; this fill covers it
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .w_full()
+            .min_h(px(22.0))
+            .mx(px(-8.0))
+            .px(px(8.0))
+            .when(hi, |d| d.bg(accent).text_color(accent_fg))
+            .when(!hi, |d| d.bg(bg).text_color(fg).hover(|h| h.bg(accent).text_color(accent_fg)))
+            .child(div().w(px(14.0)).flex_none().child(if on { "\u{2713}".to_string() } else { String::new() }))
+            .child(label.clone())
+    })
+    .on_click(move |_e, _w, cx| {
+        let id = id_click.clone();
+        me_click.update(cx, |t, cx| {
+            if let Some(i) = t.theme_ids.iter().position(|x| x == &id) {
+                t.theme_cursor = i;
+            }
+            t.set_theme(&id, cx);
+        });
+    })
+}
+
+/// Up and Down in the open Theme submenu apply the theme the highlight moves to. Enter closes it.
+/// Any other key, and every other menu, is left alone.
+pub(crate) fn on_theme_key(me: &Me, ev: &KeystrokeEvent, window: &mut Window, cx: &mut App) {
+    if ev.keystroke.modifiers.modified() {
+        return;
+    }
+    let dir = match ev.keystroke.key.as_str() {
+        "up" => -1,
+        "down" => 1,
+        "enter" => 0,
+        _ => return,
+    };
+    let handled = me.update(cx, |this, cx| this.theme_key(dir, window, cx));
+    if handled {
+        cx.stop_propagation();
+    }
 }
 
 /// A palette entry: three 20x18 swatches (background, panel, text) and the name.
@@ -172,10 +242,19 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
                 sub
             });
             let mt = m2.clone();
-            menu = menu.submenu("Theme", window, cx, move |mut sub, _w, _cx| {
-                for (id, label) in &themes {
-                    let idc = id.clone();
-                    sub = sub.item(check(label, current == *id, &mt, move |t, _w, cx| t.set_theme(&idc, cx)));
+            let theme_rows = themes.clone();
+            menu = menu.submenu("Theme", window, cx, move |mut sub, _w, cx| {
+                let ids: Vec<String> = theme_rows.iter().map(|(id, _)| id.clone()).collect();
+                let cur = mt.read(cx).theme_id.clone();
+                let cursor = ids.iter().position(|id| id == &cur).unwrap_or(0);
+                let menu_ent = cx.entity();
+                mt.update(cx, |t, _| {
+                    t.theme_ids = ids;
+                    t.theme_cursor = cursor;
+                    t.theme_menu = Some(menu_ent);
+                });
+                for (i, (id, label)) in theme_rows.iter().enumerate() {
+                    sub = sub.item(theme_row(i, label, id, &mt));
                 }
                 sub
             });
@@ -357,9 +436,50 @@ impl RootView {
         bar.into_any_element()
     }
 
+    /// Up or Down applies the theme the highlight moves onto. Enter closes the menu on the theme already applied.
+    fn theme_key(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = self.theme_menu.clone() else { return false };
+        if !menu.read(cx).focus_handle(cx).is_focused(window) {
+            return false;
+        }
+        if self.theme_ids.is_empty() {
+            return false;
+        }
+        if dir == 0 {
+            let id = self.theme_ids.get(self.theme_cursor).cloned();
+            if let Some(id) = id {
+                self.set_theme(&id, cx);
+            }
+            self.close_named_menu("View", window, cx);
+            return true;
+        }
+        let next = step_theme_index(self.theme_ids.len(), self.theme_cursor, dir);
+        self.theme_cursor = next;
+        if let Some(id) = self.theme_ids.get(next).cloned() {
+            self.set_theme(&id, cx);
+        }
+        menu.update(cx, |_, cx| cx.notify());
+        true
+    }
+
+    /// Close one top menu. Used from inside an update of this view, so it does not update the view again.
+    fn close_named_menu(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(i) = self.menu_defs.iter().position(|(label, _, _)| *label == name) else { return };
+        let me = cx.entity();
+        focus_window(&me, window, cx);
+        *self.menu_slots[i].borrow_mut() = None;
+        if self.open_menu == Some(i) {
+            self.open_menu = None;
+        }
+        cx.notify();
+    }
+
     /// Alt+letter and F10: open a menu from the keyboard (built after the current update has finished).
     pub(crate) fn open_menu_later(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity();
         window.defer(cx, move |window, cx| open_menu(&me, i, window, cx));
     }
 }
+
+#[cfg(test)]
+include!("menus.tests.rs");

@@ -124,6 +124,13 @@ pub struct RootView {
     art_url: String,
     /// The favourites list the table last drew its stars from (the store makes a new list for every change).
     favs_seen: Arc<Vec<Row>>,
+    /// The open Theme submenu, the ids in its order, and the row the arrow keys are on.
+    theme_menu: Option<Entity<PopupMenu>>,
+    theme_ids: Vec<String>,
+    theme_cursor: usize,
+    /// Owns the key hook. Dropping it would unregister the hook, so the field is kept and not read.
+    #[allow(dead_code)]
+    theme_keys: Subscription,
 }
 
 pub(crate) fn dot(status: Option<Status>) -> Hsla {
@@ -295,10 +302,19 @@ impl RootView {
             t.set_header_menu(std::rc::Rc::new(move |menu, _w, cx| menus::columns_items(menu, &m, cx)));
             let ic = icons.clone();
             t.set_icon_provider(Arc::new(move |row: &Row| ic.lookup(row)));
+            // no picture yet: the service's own mark, the same stand-in the sidebar uses
+            let host = app.controller.deps().host.clone();
+            let marks = icons.clone();
+            t.set_icon_mark(Arc::new(move |row: &Row| {
+                let id = row.source.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| marks.current_service());
+                host.meta(&id).and_then(|m| m.icon_emoji)
+            }));
         });
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
         let favs_seen = app.controller.deps().bookmarks.favorites();
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen };
+        let theme_hook = me.clone();
+        let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
+        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);

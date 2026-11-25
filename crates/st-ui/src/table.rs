@@ -77,6 +77,8 @@ pub type FavFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type MenuFn = Rc<dyn Fn(PopupMenu, &Row, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 /// The icon of a row, asked for only while the row is painted; `None` shows no icon.
 pub type IconFn = Arc<dyn Fn(&Row) -> Option<Arc<RenderImage>> + Send + Sync>;
+/// A short stand-in (the service's mark) drawn when a row has no picture yet.
+pub type MarkFn = Arc<dyn Fn(&Row) -> Option<String> + Send + Sync>;
 /// Builds the right-click menu of the header (the hidden-columns menu).
 pub type HeaderMenuFn = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
@@ -415,6 +417,7 @@ pub struct StationTable {
     menu: Option<MenuFn>,
     header_menu: Option<HeaderMenuFn>,
     icons: Option<IconFn>,
+    marks: Option<MarkFn>,
 }
 
 impl EventEmitter<TableEvent> for StationTable {}
@@ -585,6 +588,7 @@ impl StationTable {
             menu: None,
             header_menu: None,
             icons: None,
+            marks: None,
         }
     }
 
@@ -594,6 +598,11 @@ impl StationTable {
 
     pub fn set_icon_provider(&mut self, f: IconFn) {
         self.icons = Some(f);
+    }
+
+    /// Shown in the title cell only while `icons` has no picture for the row.
+    pub fn set_icon_mark(&mut self, f: MarkFn) {
+        self.marks = Some(f);
     }
 
     pub fn set_header_menu(&mut self, f: HeaderMenuFn) {
@@ -803,14 +812,34 @@ impl StationTable {
     }
 
     fn search_text(r: &Row) -> String {
-        let mut s = format!("{} {} {} {} {}", r.title, r.genre, r.country, r.description, r.playing);
+        let extra_len: usize = r.extra.iter().map(|(_, v)| match v { ExtraValue::Text(t) => 1 + t.len(), _ => 0 }).sum();
+        let cap = r.title.len() + r.genre.len() + r.country.len() + r.description.len() + r.playing.len() + 4 + extra_len;
+        let mut s = String::with_capacity(cap);
+        for (i, part) in [&r.title, &r.genre, &r.country, &r.description, &r.playing].into_iter().enumerate() {
+            if i > 0 {
+                s.push(' ');
+            }
+            if part.is_ascii() {
+                let start = s.len();
+                s.push_str(part);
+                s[start..].make_ascii_lowercase();
+            } else {
+                s.extend(part.chars().flat_map(char::to_lowercase));
+            }
+        }
         for (_, v) in &r.extra {
             if let ExtraValue::Text(t) = v {
                 s.push(' ');
-                s.push_str(t);
+                if t.is_ascii() {
+                    let start = s.len();
+                    s.push_str(t);
+                    s[start..].make_ascii_lowercase();
+                } else {
+                    s.extend(t.chars().flat_map(char::to_lowercase));
+                }
             }
         }
-        s.to_lowercase()
+        s
     }
 
     pub fn set_extra_columns(&mut self, extra: Vec<ExtraColumn>, cx: &mut Context<Self>) {
@@ -923,22 +952,34 @@ impl StationTable {
         }
     }
 
-    fn raw_text(r: &Row, c: &Col) -> String {
+    fn raw_str<'a>(r: &'a Row, c: &Col) -> Option<&'a str> {
         match c {
-            Col::Title => r.title.clone(),
-            Col::Genre => r.genre.clone(),
-            Col::Format => r.format.clone(),
-            Col::Country => r.country.clone(),
-            Col::Description => r.description.clone(),
-            Col::Playing => r.playing.clone(),
-            Col::Url => r.url.clone(),
+            Col::Title => Some(&r.title),
+            Col::Genre => Some(&r.genre),
+            Col::Format => Some(&r.format),
+            Col::Country => Some(&r.country),
+            Col::Description => Some(&r.description),
+            Col::Playing => Some(&r.playing),
+            Col::Url => Some(&r.url),
+            _ => None,
+        }
+    }
+
+    fn raw_text(r: &Row, c: &Col) -> String {
+        if let Some(s) = Self::raw_str(r, c) {
+            return s.to_string();
+        }
+        match c {
             Col::Extra(k) => extra_text(r, k, false),
             _ => String::new(),
         }
     }
 
     fn key_text(r: &Row, c: &Col) -> String {
-        Self::raw_text(r, c).to_lowercase()
+        match Self::raw_str(r, c) {
+            Some(s) => s.to_lowercase(),
+            None => Self::raw_text(r, c).to_lowercase(),
+        }
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -1062,7 +1103,7 @@ impl StationTable {
         if n == 0 {
             return;
         }
-        let cur = self.selected.url().and_then(|u| self.order.iter().position(|i| self.rows[*i as usize].url == u));
+        let cur = self.selected.index(&self.rows).and_then(|idx| self.order.iter().position(|&i| i == idx as u32));
         // a first or repeated letter looks after the selected row; a longer prefix may stay on it
         let start = match cur {
             None => 0,
@@ -1084,7 +1125,7 @@ impl StationTable {
 
     /// Moves the selection by `delta` rows; false when it stayed on the row it was on.
     fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        let cur = self.selected.url().and_then(|u| self.order.iter().position(|i| self.rows[*i as usize].url == u));
+        let cur = self.selected.index(&self.rows).and_then(|idx| self.order.iter().position(|&i| i == idx as u32));
         let Some((next, moved)) = step_index(cur, self.order.len(), delta) else {
             return false;
         };
@@ -1237,6 +1278,8 @@ impl Render for StationTable {
                             .when(!selected, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
                             .children(cols2.iter().enumerate().map(|(ci, c)| {
                                 let icon = if c.col == Col::Title { this.icons.as_ref().and_then(|f| f(r)) } else { None };
+                                // the service mark stands in until the station's own picture arrives
+                                let mark = if icon.is_none() && c.col == Col::Title { this.marks.as_ref().and_then(|f| f(r)) } else { None };
                                 let cell = div()
                                     .h_full()
                                     .flex()
@@ -1255,6 +1298,7 @@ impl Render for StationTable {
                                         }),
                                     )
                                     .children(icon.map(|i| gpui_kit::img(ImageSource::Render(i)).w(px(16.0)).h(px(16.0)).flex_none().object_fit(ObjectFit::Contain)))
+                                    .children(mark.map(|s| div().w(px(16.0)).h(px(16.0)).flex_none().flex().items_center().justify_center().text_size(px(13.0)).child(s)))
                                     .child(this.cell(r, &c.col));
                                 if ci + 1 == cols2.len() { cell.flex_1().min_w(px(c.width)) } else { cell.flex_none().w(px(c.width)) }
                             }))
