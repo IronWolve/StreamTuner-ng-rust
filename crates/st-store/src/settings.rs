@@ -93,11 +93,23 @@ impl Settings {
     }
 
     pub fn get_bool(&self, key: &str, default: bool) -> bool {
-        self.get(key, &Value::Bool(default)).as_bool().unwrap_or(default)
+        if self.secrets.is_secret(key) {
+            return default;
+        }
+        self.map.lock().unwrap().get(key).and_then(Value::as_bool).unwrap_or(default)
     }
 
     pub fn get_str(&self, key: &str, default: &str) -> String {
-        self.get(key, &Value::String(default.to_string())).as_str().unwrap_or(default).to_string()
+        if self.secrets.is_secret(key) {
+            return self.secrets.get(key);
+        }
+        self.map
+            .lock()
+            .unwrap()
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or(default)
+            .to_string()
     }
 
     /// Whether the key is stored at all (not a default).

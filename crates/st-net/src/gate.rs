@@ -114,15 +114,15 @@ impl Resolver for GateResolver {
         if vetted.is_empty() {
             return Err(ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::PermissionDenied, GATE_MESSAGE)));
         }
-        let mut c = self.cache.lock().unwrap();
-        if c.len() >= 256 {
-            c.clear();
-        }
-        c.insert(key, (Instant::now(), vetted.clone()));
         let mut out = self.inner.empty();
         for a in vetted.iter().take(16) {
             out.push(*a);
         }
+        let mut c = self.cache.lock().unwrap();
+        if c.len() >= 256 {
+            c.clear();
+        }
+        c.insert(key, (Instant::now(), vetted));
         Ok(out)
     }
 }

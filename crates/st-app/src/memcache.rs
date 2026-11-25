@@ -143,14 +143,14 @@ impl MemCache {
             Stamp::At(t) => Some(t),
             Stamp::Stale => None,
         });
-        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         let mut out: Vec<Row> = Vec::new();
         for e in parts {
             for r in e.rows.iter() {
-                match index.get(&r.url) {
+                match index.get(r.url.as_str()) {
                     Some(&i) => out[i] = r.clone(),
                     None => {
-                        index.insert(r.url.clone(), out.len());
+                        index.insert(r.url.as_str(), out.len());
                         out.push(r.clone());
                     }
                 }

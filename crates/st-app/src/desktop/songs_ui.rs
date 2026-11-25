@@ -123,7 +123,19 @@ pub(crate) fn entry_matches(e: &SongEntry, words: &[String]) -> bool {
     if words.is_empty() {
         return true;
     }
-    let hay = format!("{} {} {}", e.song, e.station, e.source).to_lowercase();
+    let mut hay = String::with_capacity(e.song.len() + e.station.len() + e.source.len() + 2);
+    for (i, part) in [&e.song, &e.station, &e.source].into_iter().enumerate() {
+        if i > 0 {
+            hay.push(' ');
+        }
+        if part.is_ascii() {
+            let start = hay.len();
+            hay.push_str(part);
+            hay[start..].make_ascii_lowercase();
+        } else {
+            hay.extend(part.chars().flat_map(char::to_lowercase));
+        }
+    }
     words.iter().all(|w| hay.contains(w.as_str()))
 }
 

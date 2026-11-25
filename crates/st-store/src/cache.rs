@@ -55,11 +55,15 @@ impl DiskCache {
     }
 
     pub fn path(&self, cid: &str, cat: &str) -> Result<PathBuf> {
+        use std::fmt::Write as _;
         if !valid_id(cid) {
             return Err(StoreError::msg("Invalid cache identifier"));
         }
         let h = Sha1::digest(cat.as_bytes());
-        let hex: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        let mut hex = String::with_capacity(16);
+        for b in h.iter().take(8) {
+            let _ = write!(hex, "{b:02x}");
+        }
         Ok(self.dir.join(format!("{cid}__{hex}.json")))
     }
 
@@ -90,9 +94,8 @@ impl DiskCache {
         if text.len() as u64 > self.max_bytes {
             return Err(StoreError::msg(format!("JSON file exceeds the supported {}-byte limit", self.max_bytes)));
         }
-        let target = path.clone();
         atomic_write(&path, text.as_bytes(), false, &mut || {
-            if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
             }
             Ok(())

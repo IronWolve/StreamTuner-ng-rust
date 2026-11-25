@@ -39,13 +39,13 @@ fn unescape(s: &str) -> String {
     decode_html_entities(s).into_owned()
 }
 
-fn attrs(tag: &str) -> HashMap<String, String> {
+fn attrs(tag: &str) -> HashMap<&str, &str> {
     static ATTR: OnceLock<Regex> = OnceLock::new();
     let re = ATTR.get_or_init(|| Regex::new(r#"(\w+)="([^"]*)""#).unwrap());
-    re.captures_iter(tag).map(|c| (c[1].to_string(), c[2].to_string())).collect()
+    re.captures_iter(tag).filter_map(|c| Some((c.get(1)?.as_str(), c.get(2)?.as_str()))).collect()
 }
 
-fn outlines(xml: &str, kind: &str) -> Vec<HashMap<String, String>> {
+fn outlines<'a>(xml: &'a str, kind: &str) -> Vec<HashMap<&'a str, &'a str>> {
     static ANY: OnceLock<Regex> = OnceLock::new();
     let re = ANY.get_or_init(|| Regex::new(r#"<outline\b[^>]*>"#).unwrap());
     let needle = format!("type=\"{kind}\"");
@@ -104,8 +104,8 @@ impl TuneIn {
         let mut names: Vec<String> = ["Local Radio", ALL_MUSIC, "Talk", "Sports"].iter().map(|s| s.to_string()).collect();
         let xml = ctx.http.get_text(&format!("{}Browse.ashx?c=music", self.base), &ctx.request()).map_err(|e| ProviderError::from_net(e, "tunein::update_categories"))?;
         for a in outlines(&xml, "link") {
-            let text = unescape(a.get("text").map_or("", String::as_str));
-            let url = unescape(a.get("URL").map_or("", String::as_str));
+            let text = unescape(a.get("text").copied().unwrap_or(""));
+            let url = unescape(a.get("URL").copied().unwrap_or(""));
             if !text.is_empty() && !url.is_empty() {
                 catmap.insert(text.clone(), url);
                 names.push(text);
@@ -137,27 +137,27 @@ impl TuneIn {
         };
         c.answered |= is_directory_answer(&xml);
         for a in outlines(&xml, "audio") {
-            let u = unescape(a.get("URL").map_or("", String::as_str));
+            let u = unescape(a.get("URL").copied().unwrap_or(""));
             if !u.contains("Tune.ashx") || c.seen.contains(&u) {
                 continue;
             }
             c.seen.insert(u.clone());
-            let fmt = a.get("formats").map_or("", String::as_str).split(',').next().unwrap_or("");
+            let fmt = a.get("formats").copied().unwrap_or("").split(',').next().unwrap_or("");
             let mime = match fmt {
                 "mp3" => "audio/mpeg",
                 "aac" => "audio/aac",
                 "ogg" => "audio/ogg",
                 _ => "audio/mpeg",
             };
-            let mut r = Row::make(&unescape(a.get("text").map_or("", String::as_str)), &u);
-            r.description = unescape(a.get("subtext").map_or("", String::as_str));
-            if let Some(b) = a.get("bitrate").filter(|b| !b.is_empty()) {
-                r.bitrate = to_count(Some(&serde_json::Value::String(b.clone())));
+            let mut r = Row::make(&unescape(a.get("text").copied().unwrap_or("")), &u);
+            r.description = unescape(a.get("subtext").copied().unwrap_or(""));
+            if let Some(&b) = a.get("bitrate").filter(|b| !b.is_empty()) {
+                r.bitrate = to_count(Some(&serde_json::Value::String(b.to_string())));
             }
             r.format = mime.into();
-            r.favicon = unescape(a.get("image").map_or("", String::as_str));
+            r.favicon = unescape(a.get("image").copied().unwrap_or(""));
             r.listformat = "tunein".into();
-            r.playing = unescape(a.get("playing").map_or("", String::as_str));
+            r.playing = unescape(a.get("playing").copied().unwrap_or(""));
             if let Some(rel) = a.get("reliability").and_then(|s| s.trim().parse::<i64>().ok()) {
                 r.extra.push(("reliability".into(), ExtraValue::Int(rel)));
             }
@@ -166,8 +166,8 @@ impl TuneIn {
         let links = outlines(&xml, "link");
         // 1) pagination: the station list's "More Stations" (not "More Shows")
         for a in &links {
-            if a.get("key").map(String::as_str) == Some("nextStations") {
-                self.crawl(ctx, &unescape(a.get("URL").map_or("", String::as_str)), c, subgenres)?;
+            if a.get("key").copied() == Some("nextStations") {
+                self.crawl(ctx, &unescape(a.get("URL").copied().unwrap_or("")), c, subgenres)?;
                 break;
             }
         }
@@ -179,7 +179,7 @@ impl TuneIn {
                 if c.budget <= 0 {
                     break;
                 }
-                let u = unescape(a.get("URL").map_or("", String::as_str));
+                let u = unescape(a.get("URL").copied().unwrap_or(""));
                 if u.contains("Browse.ashx") && sub.is_match(&u) && !u.contains("filter=p") {
                     self.crawl(ctx, &u, c, false)?;
                 }

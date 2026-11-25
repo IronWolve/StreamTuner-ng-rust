@@ -128,8 +128,9 @@ fn sweep_stale_temps(dir: &Path) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let Some(cutoff) = SystemTime::now().checked_sub(Duration::from_secs(STALE_TEMP_SECONDS)) else { return };
     for ent in rd.flatten() {
-        let Some(name) = ent.file_name().to_str().map(str::to_string) else { continue };
-        if !is_own_temp_name(&name) {
+        let fname = ent.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if !is_own_temp_name(name) {
             continue;
         }
         let path = ent.path();

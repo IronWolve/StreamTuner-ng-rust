@@ -7,5 +7,5 @@ rust-version.workspace = true
 
 [dependencies]
 st-core = { path = "../st-core" }
-libloading = "0.8"
+libloading = "0.9"
 regex = "1"

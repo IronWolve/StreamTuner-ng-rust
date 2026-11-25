@@ -26,6 +26,9 @@ pub fn cut(s: &str, n: usize) -> String {
 
 /// Replace every `[\x00-\x1f\x7f]` with a space.
 pub fn control_to_space(s: &str) -> String {
+    if !s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return s.to_string();
+    }
     s.chars()
         .map(|c| if (c as u32) < 0x20 || c as u32 == 0x7f { ' ' } else { c })
         .collect()
@@ -105,7 +108,7 @@ pub fn float_repr(x: f64) -> String {
 /// `f"{n:,}"` for a non-negative integer.
 pub fn thousands(n: u64) -> String {
     let s = n.to_string();
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (i, c) in s.chars().enumerate() {
         if i > 0 && (s.len() - i) % 3 == 0 {
             out.push(',');

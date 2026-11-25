@@ -17,14 +17,13 @@ st-providers = { path = "../st-providers" }
 st-player = { path = "../st-player" }
 st-theme = { path = "../st-theme" }
 serde_json = { version = "1", features = ["preserve_order"] }
-indexmap = "2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }
-sha1 = "0.10"
+sha1 = "0.11"
 url = "2"
 regex = "1"
 notify-rust = "4"
 st-ui = { path = "../st-ui", optional = true }
-gpui-kit = { version = "=0.9.0", default-features = false, features = ["component", "assets"], optional = true }
+gpui-kit = { version = "0.11", default-features = false, features = ["component", "assets"], optional = true }
 
 [build-dependencies]
 st-core = { path = "../st-core" }
@@ -40,12 +39,12 @@ path = "src/main.rs"
 required-features = ["desktop"]
 
 [target.'cfg(windows)'.dependencies]
-tray-icon = "0.21"
-global-hotkey = "0.9"
+tray-icon = "0.26"
+global-hotkey = "0.10"
 raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
 
 # Linux: the tray talks the status-notifier protocol and the media keys arrive as a media-player service, both over D-Bus
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3.7", default-features = false, features = ["async-io", "blocking"] }
-zbus = "5"
+zbus = "6"

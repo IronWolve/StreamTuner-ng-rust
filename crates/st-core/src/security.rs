@@ -36,6 +36,28 @@ pub fn valid_id(value: &str) -> bool {
 
 /// Case-insensitive search for `password|passwd|secret|token|authorization|credential|listen.?key|api.?key`.
 pub fn is_secret_key(value: &str) -> bool {
+    if value.is_ascii() {
+        let b = value.as_bytes();
+        for w in [&b"password"[..], b"passwd", b"secret", b"token", b"authorization", b"credential"] {
+            if b.windows(w.len()).any(|win| win.eq_ignore_ascii_case(w)) {
+                return true;
+            }
+        }
+        for stem in [&b"listen"[..], b"api"] {
+            let n = stem.len();
+            for i in 0..b.len() {
+                if b[i..].len() >= n + 3 && b[i..i + n].eq_ignore_ascii_case(stem) {
+                    let rest = &b[i + n..];
+                    if rest[..3].eq_ignore_ascii_case(b"key")
+                        || (rest.len() >= 4 && rest[0] != b'\n' && rest[1..4].eq_ignore_ascii_case(b"key"))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
     let s = value.to_lowercase();
     for w in ["password", "passwd", "secret", "token", "authorization", "credential"] {
         if s.contains(w) {
@@ -43,17 +65,16 @@ pub fn is_secret_key(value: &str) -> bool {
         }
     }
     let chars: Vec<char> = s.chars().collect();
-    for stem in ["listen", "api"] {
-        let st: Vec<char> = stem.chars().collect();
-        let key: Vec<char> = "key".chars().collect();
+    const KEY: &[char] = &['k', 'e', 'y'];
+    for st in [&['l', 'i', 's', 't', 'e', 'n'][..], &['a', 'p', 'i'][..]] {
         for i in 0..chars.len() {
-            if chars[i..].starts_with(&st) {
+            if chars[i..].starts_with(st) {
                 let j = i + st.len();
-                if chars[j..].starts_with(&key) {
+                if chars[j..].starts_with(KEY) {
                     return true;
                 }
                 // `.?` matches exactly one character that is not a newline.
-                if j < chars.len() && chars[j] != '\n' && chars[j + 1..].starts_with(&key) {
+                if j < chars.len() && chars[j] != '\n' && chars[j + 1..].starts_with(KEY) {
                     return true;
                 }
             }
@@ -219,18 +240,28 @@ fn replace_secrets(text: &str, secrets: &[String], marker: &str) -> String {
 
 /// `re.sub(r'(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+', f, text, flags=re.I)`.
 fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    const SCHEMES: &[&[char]] = &[
+        &['h', 't', 't', 'p', 's'],
+        &['h', 't', 't', 'p'],
+        &['i', 'c', 'y'],
+        &['m', 'm', 's', 'h'],
+        &['a', 'u', 'd', 'i', 'o', 'a', 'd', 'd', 'i', 'c', 't'],
+    ];
+    const SEP: &[char] = &[':', '/', '/'];
     let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let lower: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let lower: Vec<char> = chars.iter().map(|&(_, c)| c.to_ascii_lowercase()).collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    let starts = |at: usize, word: &str| -> bool {
-        let w: Vec<char> = word.chars().collect();
-        lower.len() >= at + w.len() && lower[at..at + w.len()] == w[..]
+    let starts = |at: usize, word: &[char]| -> bool {
+        lower.get(at..at + word.len()) == Some(word)
     };
     while i < chars.len() {
         let mut matched = 0usize;
-        for scheme in ["https", "http", "icy", "mmsh", "audioaddict"] {
-            if starts(i, scheme) && starts(i + scheme.len(), "://") {
+        for scheme in SCHEMES {
+            if starts(i, scheme) && starts(i + scheme.len(), SEP) {
                 matched = scheme.len() + 3;
                 break;
             }

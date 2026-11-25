@@ -163,6 +163,7 @@ fn keep_aside(root: &Path) {
 /// cannot be read as a list is damaged: it is moved aside (see `set_aside`) and the history starts empty, so the next
 /// save can never replace it. An entry that cannot be read inside a good list is skipped.
 pub fn load(root: &Path) -> Vec<SongEntry> {
+    written().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     let raw = match std::fs::read_to_string(root.join(FILE)) {
         Ok(raw) => raw,
         Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),

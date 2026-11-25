@@ -11,4 +11,4 @@ ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] 
 url = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 encoding_rs = "0.8"
-chardetng = "0.1"
+chardetng = "1"

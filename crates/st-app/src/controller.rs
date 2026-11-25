@@ -386,7 +386,9 @@ fn call_asking_again(host: &PluginHost, call: &Call, cancel: &CancelToken) -> st
     let mut tries = 0u32;
     loop {
         let r = host.call(call);
-        let busy = r.status == Status::Timeout && r.message == st_host::messages::STILL_RUNNING;
+        let busy = r.status == Status::Timeout
+            && (r.message == st_host::messages::STILL_RUNNING
+                || (call.background && r.message == st_host::messages::BACKGROUND_ALREADY));
         if !busy || tries >= BUSY_RETRIES || cancel.is_cancelled() || !host.is_enabled(&call.cid) {
             return r;
         }
@@ -1467,7 +1469,7 @@ impl Controller {
                 call.timeout = LOAD_TIMEOUT;
                 call.background = true;
                 call.cancel = Some(cancel.clone());
-                let r = host.call(&call);
+                let r = call_asking_again(&host, &call, &cancel);
                 if cancel.is_cancelled() {
                     return done(None, Vec::new(), false, "Refresh cancelled");
                 }
@@ -1493,7 +1495,7 @@ impl Controller {
                 call.timeout = LOAD_TIMEOUT;
                 call.background = true;
                 call.cancel = Some(cancel.clone());
-                let r = host.call(&call);
+                let r = call_asking_again(&host, &call, &cancel);
                 if cancel.is_cancelled() {
                     return done(cats, Vec::new(), false, "Refresh cancelled");
                 }

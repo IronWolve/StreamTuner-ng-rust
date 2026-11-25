@@ -42,8 +42,13 @@ impl IconMode {
 
 /// `sha1(url as UTF-8)` hex, first 16 characters.
 pub fn hash16(s: &str) -> String {
+    use std::fmt::Write as _;
     let d = Sha1::digest(s.as_bytes());
-    d.iter().take(8).map(|b| format!("{b:02x}")).collect()
+    let mut hex = String::with_capacity(16);
+    for b in d.iter().take(8) {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 fn is_svg(data: &[u8]) -> bool {
@@ -153,9 +158,9 @@ pub fn rank_linked_icons(homepage: &str, html: &str) -> Vec<String> {
         if !re_rel_icon().is_match(tag) {
             continue;
         }
-        let Some(href) = re_href().captures(tag).map(|c| c[1].to_string()) else { continue };
-        let Some(u) = join(homepage, &href) else { continue };
-        if tag.to_ascii_lowercase().contains("apple-touch-icon") {
+        let Some(href) = re_href().captures(tag).and_then(|c| c.get(1)).map(|m| m.as_str()) else { continue };
+        let Some(u) = join(homepage, href) else { continue };
+        if tag.as_bytes().windows(16).any(|w| w.eq_ignore_ascii_case(b"apple-touch-icon")) {
             apple.push(u);
         } else {
             let n = re_sizes().captures(tag).and_then(|c| c[1].parse().ok()).unwrap_or(0);

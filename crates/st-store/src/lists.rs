@@ -229,8 +229,20 @@ impl Bookmarks {
         if !g.fav_urls.contains(url) {
             return Ok(());
         }
-        let next: Vec<Row> = g.favorites.iter().filter(|r| r.url != url).cloned().collect();
-        let gone: u64 = g.favorites.iter().filter(|r| r.url == url).map(row_budget).sum();
+        let mut gone = 0u64;
+        let next: Vec<Row> = g
+            .favorites
+            .iter()
+            .filter(|r| {
+                if r.url == url {
+                    gone += row_budget(r);
+                    false
+                } else {
+                    true
+                }
+            })
+            .cloned()
+            .collect();
         let budget = g.fav_budget.saturating_sub(gone);
         let next = Arc::new(next);
         self.save(&next, budget, &g.history)?;

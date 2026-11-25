@@ -17,8 +17,12 @@ pub fn clean_icy_title(title: &str) -> String {
         return String::new();
     }
     let title = strip_ws(title);
+    if !title.contains("=\"") {
+        let cleaned = title.trim_matches(|c: char| c == ' ' || c == ',' || c == '-');
+        return if cleaned.is_empty() { title.to_string() } else { cleaned.to_string() };
+    }
     let kv_re = KV.get_or_init(|| Regex::new(r#"(\w+)="([^"]*)""#).unwrap());
-    let kv: HashMap<&str, &str> = kv_re.captures_iter(title).map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str())).collect();
+    let kv: HashMap<&str, &str> = kv_re.captures_iter(title).filter_map(|c| Some((c.get(1)?.as_str(), c.get(2)?.as_str()))).collect();
     let nonempty = |k: &str| kv.get(k).is_some_and(|v| !v.is_empty());
     if nonempty("title") || nonempty("artist") {
         let artist = strip_ws(kv.get("artist").copied().unwrap_or(""));

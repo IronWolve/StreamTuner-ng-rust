@@ -10,9 +10,8 @@ use super::{MediaKey, Playback, UiEvent};
 use st_core::identity::{APP_ID, APP_NAME};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use zbus::blocking::{connection::Builder, Connection};
-use zbus::interface;
-use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::connection::Builder;
+use zbus::{Connection, ObjectPath, OwnedVariant, Variant, interface};
 
 const PATH: &str = "/org/mpris/MediaPlayer2";
 const NO_TRACK: &str = "/org/mpris/MediaPlayer2/TrackList/NoTrack";
@@ -47,30 +46,30 @@ pub(super) fn status(pb: &Playback) -> &'static str {
     if pb.playing { "Playing" } else { "Stopped" }
 }
 
-fn owned(v: Value<'_>) -> Option<OwnedValue> {
-    OwnedValue::try_from(v).ok()
+fn owned(v: Variant<'_>) -> Option<OwnedVariant> {
+    OwnedVariant::try_from(v).ok()
 }
 
-fn metadata(s: &Shared) -> HashMap<String, OwnedValue> {
+fn metadata(s: &Shared) -> HashMap<String, OwnedVariant> {
     let mut m = HashMap::new();
     if !s.pb.playing {
-        if let Some(v) = ObjectPath::try_from(NO_TRACK).ok().and_then(|p| owned(Value::ObjectPath(p))) {
+        if let Some(v) = ObjectPath::try_from(NO_TRACK).ok().and_then(|p| owned(Variant::ObjectPath(p))) {
             m.insert("mpris:trackid".to_string(), v);
         }
         return m;
     }
     let (title, artists, album) = fields(&s.pb);
-    if let Some(v) = ObjectPath::try_from(format!("/org/mpris/MediaPlayer2/Track/{}", s.serial)).ok().and_then(|p| owned(Value::ObjectPath(p))) {
+    if let Some(v) = ObjectPath::try_from(format!("/org/mpris/MediaPlayer2/Track/{}", s.serial)).ok().and_then(|p| owned(Variant::ObjectPath(p))) {
         m.insert("mpris:trackid".to_string(), v);
     }
     if !title.is_empty() {
-        m.extend(owned(Value::from(title)).map(|v| ("xesam:title".to_string(), v)));
+        m.extend(owned(Variant::from(title)).map(|v| ("xesam:title".to_string(), v)));
     }
     if !artists.is_empty() {
-        m.extend(owned(Value::from(artists)).map(|v| ("xesam:artist".to_string(), v)));
+        m.extend(owned(Variant::from(artists)).map(|v| ("xesam:artist".to_string(), v)));
     }
     if !album.is_empty() {
-        m.extend(owned(Value::from(album)).map(|v| ("xesam:album".to_string(), v)));
+        m.extend(owned(Variant::from(album)).map(|v| ("xesam:album".to_string(), v)));
     }
     m
 }
@@ -185,7 +184,7 @@ impl Player {
     }
 
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
         metadata(&lock(&self.state))
     }
 
@@ -247,11 +246,13 @@ impl Service {
     pub fn start(inbox: Inbox) -> Option<Service> {
         let state = State::default();
         for name in [format!("org.mpris.MediaPlayer2.{APP_ID}"), format!("org.mpris.MediaPlayer2.{APP_ID}.instance{}", std::process::id())] {
-            let built = Builder::session()
-                .and_then(|b| b.name(name.as_str()))
-                .and_then(|b| b.serve_at(PATH, Root { inbox: inbox.clone() }))
-                .and_then(|b| b.serve_at(PATH, Player { inbox: inbox.clone(), state: state.clone() }))
-                .and_then(|b| b.build());
+            let built = zbus::block_on(
+                Builder::session()
+                    .name(name.as_str())
+                    .serve_at(PATH, Root { inbox: inbox.clone() })
+                    .serve_at(PATH, Player { inbox: inbox.clone(), state: state.clone() })
+                    .build(),
+            );
             if let Ok(conn) = built {
                 return Some(Service { conn, state });
             }
@@ -273,10 +274,10 @@ impl Service {
             }
             s.pb = pb.clone();
         }
-        let Ok(iface) = self.conn.object_server().interface::<_, Player>(PATH) else { return };
-        let guard = iface.get();
-        let emitter = iface.signal_emitter();
         zbus::block_on(async {
+            let Ok(iface) = self.conn.object_server().interface::<_, Player>(PATH).await else { return };
+            let guard = iface.get().await;
+            let emitter = iface.signal_emitter();
             let _ = guard.playback_status_changed(emitter).await;
             let _ = guard.metadata_changed(emitter).await;
         });

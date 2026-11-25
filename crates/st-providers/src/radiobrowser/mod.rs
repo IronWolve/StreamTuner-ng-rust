@@ -203,19 +203,17 @@ impl RadioBrowser {
     }
 
     fn map(data: &[Value]) -> Vec<Row> {
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(data.len());
         for s in data {
             let Some(o) = s.as_object() else { continue };
-            let text = |k: &str| match o.get(k) {
-                Some(Value::String(t)) => t.clone(),
-                _ => String::new(),
-            };
+            let str_ref = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
+            let text = |k: &str| str_ref(k).to_string();
             let codec = match o.get("codec") {
                 Some(Value::String(c)) => c.to_lowercase(),
                 _ => String::new(),
             };
-            let url = o.get("url_resolved").filter(|x| py_truthy(x)).or_else(|| o.get("url")).map(|v| if let Value::String(s) = v { s.clone() } else { String::new() }).unwrap_or_default();
-            let mut r = Row::make(&text("name"), &url);
+            let url = o.get("url_resolved").filter(|x| py_truthy(x)).or_else(|| o.get("url")).and_then(Value::as_str).unwrap_or("");
+            let mut r = Row::make(str_ref("name"), url);
             r.homepage = text("homepage");
             r.favicon = text("favicon");
             r.genre = text("tags");

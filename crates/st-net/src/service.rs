@@ -227,8 +227,9 @@ impl HttpService {
     fn agent(&self, key: &str) -> ureq::Agent {
         let mut s = self.sessions.lock().unwrap();
         if let Some(pos) = s.order.iter().position(|k| k == key) {
-            let k = s.order.remove(pos).unwrap();
-            s.order.push_back(k);
+            if let Some(k) = s.order.remove(pos) {
+                s.order.push_back(k);
+            }
         } else {
             s.order.push_back(key.to_string());
             s.agents.push((key.to_string(), build_agent(self.allow_all)));
@@ -307,20 +308,26 @@ impl HttpService {
             let mut resp = result.map_err(fail)?;
             let status = resp.status().as_u16();
             let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
-            let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308) && location.is_some();
-            if opts.follow_redirects && is_redirect {
+            if opts.follow_redirects
+                && matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = location.as_deref()
+            {
                 if attempt == MAX_REDIRECTS {
                     return Err(NetError::TooManyRedirects);
                 }
                 let base = url::Url::parse(&url).map_err(|_| NetError::Value("Invalid HTTP URL".into()))?;
-                let target = base.join(&location.unwrap()).map_err(|_| NetError::Value("Invalid HTTP URL".into()))?.to_string();
+                let target = base.join(loc).map_err(|_| NetError::Value("Invalid HTTP URL".into()))?.to_string();
                 let from = urlsplit(&url).ok();
                 let to = urlsplit(&target).ok();
                 if from.as_ref().is_some_and(|f| f.scheme == "https") && to.as_ref().is_none_or(|t| t.scheme != "https") {
                     return Err(NetError::Value("HTTPS redirect downgrade blocked".into()));
                 }
-                if from.as_ref().map(|f| f.netloc.clone()) != to.as_ref().map(|t| t.netloc.clone()) {
-                    headers.retain(|(k, _)| !["authorization", "cookie", "proxy-authorization"].contains(&k.to_lowercase().as_str()));
+                if from.as_ref().map(|f| f.netloc.as_str()) != to.as_ref().map(|t| t.netloc.as_str()) {
+                    headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("authorization")
+                            && !k.eq_ignore_ascii_case("cookie")
+                            && !k.eq_ignore_ascii_case("proxy-authorization")
+                    });
                 }
                 params.clear();
                 if status == 303 || (matches!(status, 301 | 302) && method == Method::Post) {
@@ -431,8 +438,8 @@ pub fn decode_text(body: &[u8], content_type: Option<&str>) -> String {
     if let Ok(s) = std::str::from_utf8(body) {
         return s.to_string();
     }
-    let mut det = chardetng::EncodingDetector::new();
+    let mut det = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
     det.feed(body, true);
-    let enc = det.guess(None, true);
+    let enc = det.guess(None, chardetng::Utf8Detection::Allow);
     enc.decode_without_bom_handling(body).0.into_owned()
 }

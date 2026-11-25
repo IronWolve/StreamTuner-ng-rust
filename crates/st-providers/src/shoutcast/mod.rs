@@ -121,15 +121,13 @@ impl Shoutcast {
         let Value::Array(list) = data else {
             return Err(ProviderError::new("ValueError", "Shoutcast returned an invalid station page", "shoutcast::map"));
         };
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(list.len());
         for s in list {
             let Some(o) = s.as_object() else { continue };
             let Some(id) = o.get("ID").filter(|v| !v.is_null()) else { continue };
-            let text = |k: &str| match o.get(k) {
-                Some(Value::String(t)) => t.clone(),
-                _ => String::new(),
-            };
-            let mut r = Row::make(&text("Name"), &format!("{TUNEIN}{}", py_str(id)));
+            let str_ref = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
+            let text = |k: &str| str_ref(k).to_string();
+            let mut r = Row::make(str_ref("Name"), &format!("{TUNEIN}{}", py_str(id)));
             r.genre = text("Genre");
             r.playing = text("CurrentTrack");
             r.homepage = text("IceUrl");

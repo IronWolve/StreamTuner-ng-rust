@@ -168,12 +168,13 @@ impl IHeart {
     }
 
     fn map(hits: &[Value]) -> ProviderResult<Vec<Row>> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(hits.len());
+        let empty_map = serde_json::Map::new();
         for s in hits {
             let Some(o) = s.as_object() else { return Err(err("AttributeError", "hit has no attribute 'get'")) };
             let st = match o.get("streams").filter(|x| py_truthy(x)) {
-                None => serde_json::Map::new(),
-                Some(Value::Object(m)) => m.clone(),
+                None => &empty_map,
+                Some(Value::Object(m)) => m,
                 Some(_) => return Err(err("AttributeError", "streams has no attribute 'get'")),
             };
             let url = ["secure_shoutcast_stream", "secure_hls_stream", "shoutcast_stream", "hls_stream"]
@@ -185,11 +186,11 @@ impl IHeart {
                 continue;
             }
             let mk = match o.get("markets").filter(|x| py_truthy(x)) {
-                None => serde_json::Map::new(),
+                None => &empty_map,
                 Some(Value::Array(a)) => match a.first() {
-                    Some(Value::Object(m)) => m.clone(),
+                    Some(Value::Object(m)) => m,
                     Some(_) => return Err(err("AttributeError", "market has no attribute 'get'")),
-                    None => serde_json::Map::new(),
+                    None => &empty_map,
                 },
                 Some(_) => return Err(err("KeyError", "0")),
             };

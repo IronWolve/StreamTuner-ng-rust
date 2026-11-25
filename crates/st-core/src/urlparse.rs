@@ -70,7 +70,11 @@ fn check_netloc(netloc: &str) -> Result<(), UrlError> {
 pub fn urlsplit(input: &str) -> Result<SplitUrl, UrlError> {
     // lstrip of C0 controls and space, then drop tab, CR and LF everywhere.
     let trimmed = input.trim_start_matches(|c: char| (c as u32) <= 0x20);
-    let mut url: String = trimmed.chars().filter(|c| !matches!(c, '\t' | '\r' | '\n')).collect();
+    let mut url: String = if trimmed.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+        trimmed.chars().filter(|c| !matches!(c, '\t' | '\r' | '\n')).collect()
+    } else {
+        trimmed.to_string()
+    };
     let mut scheme = String::new();
     if let Some(i) = url.find(':') {
         let first = url.chars().next();
@@ -140,19 +144,16 @@ pub fn urlunsplit(scheme: &str, netloc: &str, path: &str, query: &str, fragment:
 
 impl SplitUrl {
     /// `(hostname-as-written, port-string)` from `_hostinfo`.
-    fn hostinfo(&self) -> (String, Option<String>) {
+    fn hostinfo(&self) -> (&str, Option<&str>) {
         let hostinfo = self.netloc.rsplit_once('@').map_or(self.netloc.as_str(), |(_, h)| h);
         let (host, port) = if let Some((_, bracketed)) = hostinfo.split_once('[') {
             let (h, after) = bracketed.split_once(']').unwrap_or((bracketed, ""));
             let p = after.split_once(':').map_or("", |(_, p)| p);
-            (h.to_string(), p.to_string())
+            (h, p)
         } else {
-            match hostinfo.split_once(':') {
-                Some((h, p)) => (h.to_string(), p.to_string()),
-                None => (hostinfo.to_string(), String::new()),
-            }
+            hostinfo.split_once(':').unwrap_or((hostinfo, ""))
         };
-        (host, if port.is_empty() { None } else { Some(port) })
+        (host, (!port.is_empty()).then_some(port))
     }
 
     /// `.hostname`: lower-cased host, `None` when empty (a `%zone` keeps its case).
@@ -172,7 +173,7 @@ impl SplitUrl {
         match self.hostinfo().1 {
             None => Ok(None),
             Some(p) => {
-                if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+                if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
                     let n: u64 = p.parse().unwrap_or(u64::MAX);
                     if n > 65535 {
                         Err(UrlError("Port out of range 0-65535"))
@@ -203,12 +204,13 @@ fn is_unreserved(b: u8) -> bool {
 
 /// `quote(s, safe='')`.
 pub fn quote(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if is_unreserved(b) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -216,12 +218,13 @@ pub fn quote(s: &str) -> String {
 
 /// `quote(s, safe=...)` with an explicit safe set (the original's default safe set is `/`).
 pub fn quote_safe(s: &str, safe: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if is_unreserved(b) || (b < 128 && safe.contains(b as char)) {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -229,6 +232,7 @@ pub fn quote_safe(s: &str, safe: &str) -> String {
 
 /// `quote_plus(s)` (safe = '').
 pub fn quote_plus(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if is_unreserved(b) {
@@ -236,7 +240,7 @@ pub fn quote_plus(s: &str) -> String {
         } else if b == b' ' {
             out.push('+');
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
