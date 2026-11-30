@@ -195,6 +195,7 @@
 !/crates/st-ui/src/lib.rs
 !/crates/st-ui/src/menuicons.rs
 !/crates/st-ui/src/table.rs
+!/crates/st-ui/src/table/arrange.rs
 !/crates/st-ui/src/table/columns.rs
 !/crates/st-ui/src/table/filtering.rs
 !/crates/st-ui/src/table/find.rs

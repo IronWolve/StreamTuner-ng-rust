@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
+mod arrange;
 mod columns;
 mod filtering;
 mod find;
