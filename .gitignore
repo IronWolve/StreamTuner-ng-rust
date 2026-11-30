@@ -56,6 +56,7 @@
 !/crates/st-app/src/cli.rs
 !/crates/st-app/src/controller.rs
 !/crates/st-app/src/controller/browse.rs
+!/crates/st-app/src/controller/category.rs
 !/crates/st-app/src/controller/closing.rs
 !/crates/st-app/src/controller/events.rs
 !/crates/st-app/src/controller/favorites.rs

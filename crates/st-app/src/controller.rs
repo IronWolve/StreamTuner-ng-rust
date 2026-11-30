@@ -8,6 +8,7 @@ use crate::memcache::{MemCache, Stamp, row_cost};
 use crate::pool::Pool;
 
 mod browse;
+mod category;
 mod closing;
 mod events;
 mod favorites;
