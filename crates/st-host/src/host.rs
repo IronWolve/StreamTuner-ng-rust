@@ -219,7 +219,8 @@ impl PluginHost {
     }
 
     pub fn meta(&self, cid: &str) -> Option<crate::provider::ProviderMeta> {
-        self.inner.lock().unwrap().providers.get(cid).map(|e| e.provider.meta())
+        let provider = self.inner.lock().unwrap().providers.get(cid).map(|e| e.provider.clone())?;
+        catch_unwind(AssertUnwindSafe(|| provider.meta())).ok()
     }
 
     pub fn health(&self, cid: &str) -> Health {
@@ -231,11 +232,17 @@ impl PluginHost {
     }
 
     pub fn is_enabled(&self, cid: &str) -> bool {
-        let g = self.inner.lock().unwrap();
-        match g.state.get(cid).and_then(|s| s.enabled) {
-            Some(v) => v,
-            None => g.providers.get(cid).is_some_and(|e| !e.default_off && e.provider.default_enabled()),
-        }
+        let provider = {
+            let g = self.inner.lock().unwrap();
+            if let Some(v) = g.state.get(cid).and_then(|s| s.enabled) {
+                return v;
+            }
+            match g.providers.get(cid) {
+                Some(e) if !e.default_off => e.provider.clone(),
+                _ => return false,
+            }
+        };
+        catch_unwind(AssertUnwindSafe(|| provider.default_enabled())).unwrap_or(false)
     }
 
     pub fn is_visible(&self, cid: &str) -> bool {
@@ -349,33 +356,44 @@ impl PluginHost {
             && !g.health.get(cid).is_some_and(|h| h.auto_disabled);
         let trip = {
             let h = g.health.entry(cid.to_string()).or_default();
-            h.status = Some(result.status);
-            h.message = result.message.clone();
-            if matches!(result.status, Status::Error | Status::Timeout) {
-                if counts && !manually_off {
-                    h.consecutive_errors += 1;
+            if manually_off || h.auto_disabled {
+                if manually_off {
+                    h.status = Some(Status::Disabled);
                 }
-                h.error_count += 1;
-                Self::log(h, &result.message);
-                if counts && !manually_off && h.consecutive_errors >= AUTO_DISABLE_THRESHOLD && !h.auto_disabled {
-                    h.auto_disabled = true;
-                    h.message = msg::auto_disabled(h.consecutive_errors, &result.message);
-                    true
-                } else {
-                    false
-                }
-            } else {
-                h.consecutive_errors = 0;
-                h.ok_count += 1;
-                if result.message.contains("rejected from") {
+                if matches!(result.status, Status::Error | Status::Timeout) {
+                    h.error_count += 1;
                     Self::log(h, &result.message);
                 }
-                if result.status == Status::Partial {
-                    for e in result.errors.iter().take(5) {
-                        Self::log(h, &format!("partial: {e}"));
-                    }
-                }
                 false
+            } else {
+                h.status = Some(result.status);
+                h.message = result.message.clone();
+                if matches!(result.status, Status::Error | Status::Timeout) {
+                    if counts {
+                        h.consecutive_errors += 1;
+                    }
+                    h.error_count += 1;
+                    Self::log(h, &result.message);
+                    if counts && h.consecutive_errors >= AUTO_DISABLE_THRESHOLD {
+                        h.auto_disabled = true;
+                        h.message = msg::auto_disabled(h.consecutive_errors, &result.message);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    h.consecutive_errors = 0;
+                    h.ok_count += 1;
+                    if result.message.contains("rejected from") {
+                        Self::log(h, &result.message);
+                    }
+                    if result.status == Status::Partial {
+                        for e in result.errors.iter().take(5) {
+                            Self::log(h, &format!("partial: {e}"));
+                        }
+                    }
+                    false
+                }
             }
         };
         if trip {
@@ -394,15 +412,25 @@ impl PluginHost {
     /// Run one provider call behind the guard. Never panics, never blocks past the deadline.
     pub fn call(&self, req: &Call) -> CallResult<CallData> {
         let cid = req.cid.as_str();
-        let (provider, test_only) = {
+        let provider = {
             let g = self.inner.lock().unwrap();
             match g.providers.get(cid) {
                 None => return Self::fail(Status::Error, &format!("{}{cid}", msg::NO_SUCH_PLUGIN)),
-                Some(e) => (e.provider.clone(), e.provider.meta().test_only),
+                Some(e) => e.provider.clone(),
+            }
+        };
+        let test_only = match catch_unwind(AssertUnwindSafe(|| provider.meta())) {
+            Ok(meta) => meta.test_only,
+            Err(p) => {
+                let text: String = self.redact(&panic_text(p, &format!("{cid}::meta"))).chars().take(2048).collect();
+                return self.record(req, Self::fail(Status::Error, &text));
             }
         };
         if !test_only && !self.is_enabled(cid) {
             return Self::fail(Status::Disabled, msg::DISABLED);
+        }
+        if req.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return self.record(req, Self::fail(Status::Cancelled, msg::CANCELLED));
         }
         let background_slot = req.background && !req.playback;
         // Capacity: one background call per provider (so a click keeps a slot), then per-provider cap 2 regular + 1
@@ -576,15 +604,20 @@ impl PluginHost {
                         Self::log(h, note);
                     }
                 }
+                let secrets = if rejected.is_empty() && errors.is_empty() {
+                    Vec::new()
+                } else {
+                    (self.secrets)()
+                };
                 let note: String = if rejected.is_empty() {
                     String::new()
                 } else {
-                    self.redact(&msg::rejected(rejected.len(), cid, &rejected[0])).chars().take(512).collect()
+                    redact_text(&msg::rejected(rejected.len(), cid, &rejected[0]), &secrets).chars().take(512).collect()
                 };
                 let safe_errors: Vec<String> = errors
                     .iter()
                     .take(50)
-                    .map(|e| self.redact(&st_core::compat::cut(e, 2048)).chars().take(512).collect())
+                    .map(|e| redact_text(&st_core::compat::cut(e, 2048), &secrets).chars().take(512).collect())
                     .collect();
                 let mut r;
                 if !safe_errors.is_empty() || !complete {

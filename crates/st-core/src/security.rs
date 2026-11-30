@@ -3,8 +3,9 @@
 //! behaviour, including the edge cases the acceptance tests pin.
 
 use crate::compat::{self, cut};
-use crate::urlparse::{parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit};
+use crate::urlparse::{parse_qsl, quote, quote_plus, unquote, urlencode, urlsplit, urlunsplit};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 pub const NETWORK_SCHEMES: [&str; 4] = ["http", "https", "icy", "mmsh"];
 pub const AUDIOADDICT_DOMAINS: [&str; 6] =
@@ -145,7 +146,7 @@ fn plain_address(value: &str, web: bool) -> bool {
 
 /// The URL splitter's rules plus the checks of `valid_url`; the flags mirror the keyword arguments.
 pub fn valid_url(value: &str, token: bool, web: bool, local: bool) -> bool {
-    if value.is_empty() || value.chars().count() > MAX_URL {
+    if value.is_empty() || (value.len() > MAX_URL && value.chars().count() > MAX_URL) {
         return false;
     }
     if plain_address(value, web) {
@@ -228,20 +229,59 @@ pub fn redact_url(value: &str) -> String {
     }
 }
 
+fn quote_lower(s: &str, plus: bool) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'~') {
+            out.push(b as char);
+        } else if plus && b == b' ' {
+            out.push('+');
+        } else {
+            let _ = write!(out, "%{b:02x}");
+        }
+    }
+    out
+}
+
 fn replace_secrets(text: &str, secrets: &[String], marker: &str) -> String {
+    if secrets.iter().all(String::is_empty) {
+        return text.to_string();
+    }
     let mut text = text.to_string();
     for s in secrets {
-        if !s.is_empty() {
-            text = text.replace(s.as_str(), marker).replace(&quote(s), marker);
+        if s.is_empty() {
+            continue;
+        }
+        text = text.replace(s.as_str(), marker);
+        if s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'~')) {
+            continue;
+        }
+        let q = quote(s);
+        if q != *s {
+            text = text.replace(&q, marker);
+        }
+        let qp = quote_plus(s);
+        if qp != *s && qp != q {
+            text = text.replace(&qp, marker);
+        }
+        let ql = quote_lower(s, false);
+        if ql != *s && ql != q && ql != qp {
+            text = text.replace(&ql, marker);
+        }
+        let qpl = quote_lower(s, true);
+        if qpl != *s && qpl != q && qpl != qp && qpl != ql {
+            text = text.replace(&qpl, marker);
         }
     }
     text
 }
 
-/// Replace every address matching `(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+` (any letter case) by `f` of it.
-fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
+/// Transform every address matching `(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+` (any letter case) via `on_url`
+/// and every surrounding plain-text span via `on_text`.
+fn map_text_urls(text: &str, on_text: &dyn Fn(&str) -> String, on_url: &dyn Fn(&str) -> String) -> String {
     if !text.contains("://") {
-        return text.to_string();
+        return on_text(text);
     }
     const SCHEMES: &[&[char]] = &[
         &['h', 't', 't', 'p', 's'],
@@ -255,6 +295,7 @@ fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
     let lower: Vec<char> = chars.iter().map(|&(_, c)| c.to_ascii_lowercase()).collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
+    let mut plain_start = 0usize;
     let starts = |at: usize, word: &[char]| -> bool {
         lower.get(at..at + word.len()) == Some(word)
     };
@@ -274,15 +315,26 @@ fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
             if j > i + matched {
                 let start = chars[i].0;
                 let end = if j < chars.len() { chars[j].0 } else { text.len() };
-                out.push_str(&f(&text[start..end]));
+                if start > plain_start {
+                    out.push_str(&on_text(&text[plain_start..start]));
+                }
+                out.push_str(&on_url(&text[start..end]));
+                plain_start = end;
                 i = j;
                 continue;
             }
         }
-        out.push(chars[i].1);
         i += 1;
     }
+    if plain_start < text.len() {
+        out.push_str(&on_text(&text[plain_start..]));
+    }
     out
+}
+
+/// Replace every address matching `(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+` (any letter case) by `f` of it.
+fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
+    map_text_urls(text, &|s| s.to_string(), f)
 }
 
 fn is_url_stop(c: char) -> bool {
@@ -290,7 +342,7 @@ fn is_url_stop(c: char) -> bool {
 }
 
 pub fn redact_text(value: &str, secrets: &[String]) -> String {
-    map_urls(&replace_secrets(value, secrets, "[redacted]"), &redact_url)
+    replace_secrets(&map_urls(value, &redact_url), secrets, "[redacted]")
 }
 
 /// The address as drawn in the table, Station Info and the click status line. The path and query stay.
@@ -319,34 +371,69 @@ pub fn copy_url(value: &str) -> String {
     value.to_string()
 }
 
-pub fn display_url(value: &str) -> String {
+fn is_clean_display_url(value: &str) -> bool {
+    let rest = if let Some(r) = value.strip_prefix("https://") {
+        r
+    } else if let Some(r) = value.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') {
+        return false;
+    }
+    if contains_prem(value.as_bytes()) {
+        return false;
+    }
+    value.bytes().all(|b| {
+        b > 0x20 && b < 0x7f && !matches!(b, b'@' | b'?' | b'#' | b'\\' | b'[' | b']')
+    })
+}
+
+pub fn display_url_cow<'a>(value: &'a str) -> Cow<'a, str> {
+    if value.is_empty() || is_clean_display_url(value) {
+        return Cow::Borrowed(value);
+    }
     let value = copy_url(value);
-    match urlsplit(&value) {
+    let out = match urlsplit(&value) {
         Err(_) => "[invalid URL]".to_string(),
         Ok(url) => {
             if url.scheme.is_empty() || url.netloc.is_empty() {
-                return value;
-            }
-            let host = url.host_without_userinfo();
-            if url.query.is_empty() {
-                return urlunsplit(&url.scheme, host, &url.path, "", &url.fragment);
-            }
-            let mut parts = Vec::new();
-            for part in url.query.split('&') {
-                let Some((key, val)) = part.split_once('=') else {
-                    return urlunsplit(&url.scheme, host, &url.path, "REDACTED", "");
-                };
-                let decoded = unquote(&key.replace('+', " "));
-                let private = private_parameter(&decoded);
-                if private && !val.is_empty() {
-                    parts.push(format!("{key}=[redacted]"));
+                value
+            } else {
+                let host = url.host_without_userinfo();
+                if url.query.is_empty() {
+                    urlunsplit(&url.scheme, host, &url.path, "", &url.fragment)
                 } else {
-                    parts.push(part.to_string());
+                    let mut parts = Vec::new();
+                    let mut bare = false;
+                    for part in url.query.split('&') {
+                        let Some((key, val)) = part.split_once('=') else {
+                            bare = true;
+                            break;
+                        };
+                        let decoded = unquote(&key.replace('+', " "));
+                        let private = private_parameter(&decoded);
+                        if private && !val.is_empty() {
+                            parts.push(format!("{key}=[redacted]"));
+                        } else {
+                            parts.push(part.to_string());
+                        }
+                    }
+                    if bare {
+                        urlunsplit(&url.scheme, host, &url.path, "REDACTED", "")
+                    } else {
+                        urlunsplit(&url.scheme, host, &url.path, &parts.join("&"), &url.fragment)
+                    }
                 }
             }
-            urlunsplit(&url.scheme, host, &url.path, &parts.join("&"), &url.fragment)
         }
-    }
+    };
+    Cow::Owned(out)
+}
+
+pub fn display_url(value: &str) -> String {
+    display_url_cow(value).into_owned()
 }
 
 pub fn export_url(value: &str) -> String {
@@ -372,8 +459,44 @@ pub fn export_url(value: &str) -> String {
     }
 }
 
+fn export_url_with_secrets(value: &str, secrets: &[String]) -> String {
+    let value = tokenized_url(value);
+    match urlsplit(&value) {
+        Err(_) => "[invalid URL]".to_string(),
+        Ok(url) => {
+            if url.scheme.is_empty() || url.netloc.is_empty() {
+                return replace_secrets(&value, secrets, "[redacted]");
+            }
+            let host = replace_secrets(url.host_without_userinfo(), secrets, "[redacted]");
+            let path = replace_secrets(&url.path, secrets, "[redacted]");
+            if !url.query.is_empty() && url.query.split('&').any(|p| !p.contains('=')) {
+                return urlunsplit(&url.scheme, &host, &path, "REDACTED", "");
+            }
+            let mut pairs = Vec::new();
+            for (k, v) in parse_qsl(&url.query) {
+                let private = private_parameter(&k);
+                let nk = replace_secrets(&k, secrets, "[redacted]");
+                let nv = if private || v.is_empty() {
+                    "[redacted]".to_string()
+                } else {
+                    replace_secrets(&v, secrets, "[redacted]")
+                };
+                pairs.push((nk, nv));
+            }
+            urlunsplit(&url.scheme, &host, &path, &urlencode(&pairs), "")
+        }
+    }
+}
+
 pub fn export_text(value: &str, secrets: &[String]) -> String {
-    map_urls(&replace_secrets(value, secrets, "[redacted]"), &export_url)
+    if secrets.iter().all(String::is_empty) {
+        return map_urls(value, &export_url);
+    }
+    map_text_urls(
+        value,
+        &|plain| replace_secrets(plain, secrets, "[redacted]"),
+        &|url| export_url_with_secrets(url, secrets),
+    )
 }
 
 pub fn csv_cell(value: &str, secrets: &[String]) -> String {
@@ -414,14 +537,13 @@ pub fn valid_extra_key(key: &str) -> bool {
     b[0].is_ascii_lowercase() && b[1..].iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
-/// `reject_reason` for a row refused by the host (short, credential-free).
-pub fn reject_reason(candidate: &Value) -> String {
-    let Some(obj) = candidate.as_object() else { return "row is not a dict".into() };
-    let url = match obj.get("url") {
-        Some(Value::String(s)) if !compat::strip(s).is_empty() => compat::strip(s).to_string(),
-        _ => return "missing url".into(),
-    };
-    let scheme = urlsplit(&url).map(|u| u.scheme).unwrap_or_default();
+/// `reject_reason` for a known URL string (short, credential-free).
+pub fn reject_reason_url(url: &str) -> String {
+    let stripped = compat::strip(url);
+    if stripped.is_empty() {
+        return "missing url".into();
+    }
+    let scheme = urlsplit(stripped).map(|u| u.scheme).unwrap_or_default();
     if !scheme.is_empty() && !NETWORK_SCHEMES.contains(&scheme.as_str()) {
         let mut m = format!("unsupported URL scheme '{}'", cut(&scheme, 20));
         if scheme == "file" {
@@ -430,4 +552,13 @@ pub fn reject_reason(candidate: &Value) -> String {
         return m;
     }
     "invalid url".into()
+}
+
+/// `reject_reason` for a row refused by the host (short, credential-free).
+pub fn reject_reason(candidate: &Value) -> String {
+    let Some(obj) = candidate.as_object() else { return "row is not a dict".into() };
+    match obj.get("url") {
+        Some(Value::String(s)) => reject_reason_url(s),
+        _ => "missing url".into(),
+    }
 }

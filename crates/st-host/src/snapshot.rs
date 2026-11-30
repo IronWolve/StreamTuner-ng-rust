@@ -4,7 +4,7 @@
 
 use crate::provider::{CallContext, ProviderError, ProviderResult};
 use std::collections::HashMap;
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The fills under way: who is loading each key of a generation, and whether that is a background call.
@@ -14,21 +14,21 @@ struct Loading {
     by_key: HashMap<(String, u64), (u64, bool)>,
 }
 
-pub struct Snapshots<T: Clone> {
-    inner: Mutex<(u64, HashMap<String, (u64, T)>)>,
+pub struct Snapshots<T> {
+    inner: Mutex<(u64, HashMap<String, (u64, Arc<T>)>)>,
     active: Mutex<Loading>,
     changed: Condvar,
 }
 
-struct Load<'a, T: Clone> {
+struct Load<'a, T> {
     snapshots: &'a Snapshots<T>,
     key: (String, u64),
     id: u64,
 }
 
-impl<T: Clone> Drop for Load<'_, T> {
+impl<T> Drop for Load<'_, T> {
     fn drop(&mut self) {
-        let mut active = self.snapshots.active.lock().unwrap();
+        let mut active = self.snapshots.active.lock().unwrap_or_else(|e| e.into_inner());
         // a foreground call may have taken the key over; its entry is not ours to remove
         if active.by_key.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
             active.by_key.remove(&self.key);
@@ -38,20 +38,26 @@ impl<T: Clone> Drop for Load<'_, T> {
     }
 }
 
-impl<T: Clone> Default for Snapshots<T> {
+impl<T> Default for Snapshots<T> {
     fn default() -> Self {
         Snapshots { inner: Mutex::new((0, HashMap::new())), active: Mutex::default(), changed: Condvar::new() }
     }
 }
 
-impl<T: Clone> Snapshots<T> {
+impl<T> Snapshots<T> {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Join a fill of this snapshot generation or become its loader. A call the user is waiting for does not join a
-    /// background fill, which is narrow and runs at a low priority: it loads the list itself, and later calls join it.
-    pub fn get_or_load(&self, key: &str, ctx: &CallContext, fetch: impl FnOnce() -> ProviderResult<T>) -> ProviderResult<T> {
+    /// Join a fill of this snapshot generation or become its loader, returning a shared `Arc<T>` without cloning `T`.
+    /// A call the user is waiting for does not join a background fill, which is narrow and runs at a low priority:
+    /// it loads the list itself, and later calls join it.
+    pub fn get_or_load_arc(
+        &self,
+        key: &str,
+        ctx: &CallContext,
+        fetch: impl FnOnce() -> ProviderResult<T>,
+    ) -> ProviderResult<Arc<T>> {
         let load = {
             let mut active = self.active.lock().unwrap();
             loop {
@@ -62,7 +68,7 @@ impl<T: Clone> Snapshots<T> {
                 let generation = {
                     let state = self.inner.lock().unwrap();
                     if let Some((_, value)) = state.1.get(key).filter(|(revision, _)| *revision == state.0) {
-                        return Ok(value.clone());
+                        return Ok(Arc::clone(value));
                     }
                     state.0
                 };
@@ -78,39 +84,66 @@ impl<T: Clone> Snapshots<T> {
             }
         };
         match fetch() {
-            Ok(value) => Ok(self.publish(key, load.key.1, value)),
+            Ok(value) => Ok(self.publish_arc(key, load.key.1, value)),
             // another fill of the same generation (a foreground one beside this) may have succeeded meanwhile
-            Err(e) => match self.read(key) {
-                (_, Some(value), true) => Ok(value),
-                _ => Err(e),
+            Err(e) => match self.read_arc(key) {
+                Some(value) => Ok(value),
+                None => Err(e),
             },
         }
     }
 
+    /// Current-generation value for `key`, if cached (shared handle, no deep clone).
+    pub fn read_arc(&self, key: &str) -> Option<Arc<T>> {
+        let g = self.inner.lock().unwrap();
+        g.1.get(key).filter(|(v, _)| *v == g.0).map(|(_, val)| Arc::clone(val))
+    }
+
+    fn publish_arc(&self, key: &str, generation: u64, value: T) -> Arc<T> {
+        let arc = Arc::new(value);
+        let mut g = self.inner.lock().unwrap();
+        if generation == g.0 {
+            g.1.insert(key.to_string(), (generation, Arc::clone(&arc)));
+            return arc;
+        }
+        match g.1.get(key) {
+            Some((v, newer)) if *v == g.0 => Arc::clone(newer),
+            _ => arc,
+        }
+    }
+
+    /// Advance the generation without discarding last-good values, waking any waiters immediately.
+    pub fn invalidate(&self) {
+        {
+            self.inner.lock().unwrap().0 += 1;
+        }
+        let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        drop(_active);
+        self.changed.notify_all();
+    }
+}
+
+impl<T: Clone> Snapshots<T> {
+    /// Join a fill of this snapshot generation or become its loader. Deep clones happen outside the lock.
+    pub fn get_or_load(&self, key: &str, ctx: &CallContext, fetch: impl FnOnce() -> ProviderResult<T>) -> ProviderResult<T> {
+        self.get_or_load_arc(key, ctx, fetch).map(|arc| (*arc).clone())
+    }
+
     /// `(generation, value if any, whether the value belongs to the current generation)`.
     pub fn read(&self, key: &str) -> (u64, Option<T>, bool) {
-        let g = self.inner.lock().unwrap();
-        match g.1.get(key) {
-            Some((v, val)) => (g.0, Some(val.clone()), *v == g.0),
-            None => (g.0, None, false),
-        }
+        let (generation, found, current) = {
+            let g = self.inner.lock().unwrap();
+            match g.1.get(key) {
+                Some((v, val)) => (g.0, Some(Arc::clone(val)), *v == g.0),
+                None => (g.0, None, false),
+            }
+        };
+        (generation, found.map(|arc| (*arc).clone()), current)
     }
 
     /// Publish into the generation that started the load; returns the value callers should use.
     pub fn publish(&self, key: &str, generation: u64, value: T) -> T {
-        let mut g = self.inner.lock().unwrap();
-        if generation == g.0 {
-            g.1.insert(key.to_string(), (generation, value.clone()));
-            return value;
-        }
-        match g.1.get(key) {
-            Some((v, newer)) if *v == g.0 => newer.clone(),
-            _ => value,
-        }
-    }
-
-    /// Advance the generation without discarding last-good values.
-    pub fn invalidate(&self) {
-        self.inner.lock().unwrap().0 += 1;
+        let arc = self.publish_arc(key, generation, value);
+        Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone())
     }
 }

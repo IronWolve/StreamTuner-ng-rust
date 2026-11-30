@@ -5,6 +5,7 @@
 use libloading::Library;
 use std::ffi::{c_char, c_double, c_int, c_ulong, c_void, CStr, CString};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 #[allow(dead_code)]
 pub const FORMAT_STRING: c_int = 1;
@@ -79,9 +80,27 @@ impl Value {
 
 type Handle = *mut c_void;
 
+/// Thread-safe handle to wake a blocked event wait; cleared under its mutex before the engine handle is destroyed.
+pub struct Wakeup {
+    handle: Handle,
+    wakeup: unsafe extern "C" fn(Handle),
+}
+
+// Invoked only while holding the mutex that the adapter clears before destroying the handle.
+unsafe impl Send for Wakeup {}
+
+impl Wakeup {
+    pub fn wake(&self) {
+        if !self.handle.is_null() {
+            unsafe { (self.wakeup)(self.handle) };
+        }
+    }
+}
+
 pub struct EngineLib {
     _lib: Library,
     handle: Handle,
+    wakeup_slot: Option<Arc<Mutex<Option<Wakeup>>>>,
     create: unsafe extern "C" fn() -> Handle,
     initialize: unsafe extern "C" fn(Handle) -> c_int,
     terminate_destroy: unsafe extern "C" fn(Handle),
@@ -92,7 +111,6 @@ pub struct EngineLib {
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
     command_ret: unsafe extern "C" fn(Handle, *const *const c_char, *mut Node) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, c_double) -> *mut Event,
-    #[allow(dead_code)]
     wakeup: unsafe extern "C" fn(Handle),
     free: unsafe extern "C" fn(*mut c_void),
     free_node_contents: unsafe extern "C" fn(*mut Node),
@@ -188,6 +206,7 @@ impl EngineLib {
             free_node_contents: sym!("mpv_free_node_contents", unsafe extern "C" fn(*mut Node)),
             error_string: sym!("mpv_error_string", unsafe extern "C" fn(c_int) -> *const c_char),
             handle: std::ptr::null_mut(),
+            wakeup_slot: None,
             _lib: lib,
         };
         let mut m = m;
@@ -253,6 +272,94 @@ impl EngineLib {
         }
     }
 
+    /// Read the meter filter metadata in place with zero heap allocations.
+    pub fn get_vumeter_levels(&self) -> Option<[f32; 4]> {
+        unsafe {
+            let mut node: Node = std::mem::zeroed();
+            if (self.get_property)(
+                self.handle,
+                c"af-metadata/vumeter".as_ptr(),
+                FORMAT_NODE,
+                &mut node as *mut Node as *mut c_void,
+            ) < 0
+            {
+                return None;
+            }
+            let levels = Self::vumeter_levels_from_node(&node);
+            (self.free_node_contents)(&mut node);
+            levels
+        }
+    }
+
+    unsafe fn parse_level_node(n: &Node) -> f32 {
+        let f = match n.format {
+            1 | 2 => {
+                if n.u.string.is_null() {
+                    None
+                } else {
+                    CStr::from_ptr(n.u.string).to_str().ok().and_then(|s| s.trim().parse::<f64>().ok())
+                }
+            }
+            4 => Some(n.u.int64 as f64),
+            5 => Some(n.u.double_),
+            _ => None,
+        };
+        match f {
+            Some(x) if x.is_finite() => x as f32,
+            _ => -100.0,
+        }
+    }
+
+    pub(crate) unsafe fn vumeter_levels_from_node(n: &Node) -> Option<[f32; 4]> {
+        if n.format != 8 || n.u.list.is_null() {
+            return None;
+        }
+        let l = &*n.u.list;
+        let count = l.num.max(0) as usize;
+        if count > 0 && (l.values.is_null() || l.keys.is_null()) {
+            return None;
+        }
+        let (mut ch1_rms, mut ch2_rms, mut ch1_peak, mut ch2_peak, mut ov_rms, mut ov_peak) =
+            (None, None, None, None, None, None);
+        for i in 0..count {
+            let kp = *l.keys.add(i);
+            if kp.is_null() {
+                continue;
+            }
+            let key = CStr::from_ptr(kp).to_bytes();
+            let slot = match key {
+                b"lavfi.astats.1.RMS_level" => &mut ch1_rms,
+                b"lavfi.astats.2.RMS_level" => &mut ch2_rms,
+                b"lavfi.astats.1.Peak_level" => &mut ch1_peak,
+                b"lavfi.astats.2.Peak_level" => &mut ch2_peak,
+                b"lavfi.astats.Overall.RMS_level" => &mut ov_rms,
+                b"lavfi.astats.Overall.Peak_level" => &mut ov_peak,
+                _ => continue,
+            };
+            if slot.is_none() {
+                *slot = Some(Self::parse_level_node(&*l.values.add(i)));
+            }
+        }
+        let has_1 = ch1_rms.is_some();
+        let has_2 = ch2_rms.is_some();
+        let (mut left, mut right, mut lp, mut rp) = (
+            ch1_rms.unwrap_or(-100.0),
+            ch2_rms.unwrap_or(-100.0),
+            ch1_peak.unwrap_or(-100.0),
+            ch2_peak.unwrap_or(-100.0),
+        );
+        if !has_1 && !has_2 {
+            left = ov_rms.unwrap_or(-100.0);
+            right = left;
+            lp = ov_peak.unwrap_or(-100.0);
+            rp = lp;
+        } else if !has_2 {
+            right = left;
+            rp = lp;
+        }
+        Some([left, right, lp, rp])
+    }
+
     unsafe fn copy_node(n: &Node, depth: usize) -> Value {
         if depth > 8 {
             return Value::None;
@@ -268,7 +375,14 @@ impl EngineLib {
                     return Value::None;
                 }
                 let l = &*list;
-                let items: Vec<Value> = (0..l.num.max(0) as usize).map(|i| Self::copy_node(&*l.values.add(i), depth + 1)).collect();
+                let count = l.num.max(0) as usize;
+                if count == 0 {
+                    return if n.format == 7 { Value::Array(Vec::new()) } else { Value::Map(Vec::new()) };
+                }
+                if l.values.is_null() || (n.format == 8 && l.keys.is_null()) {
+                    return Value::None;
+                }
+                let items: Vec<Value> = (0..count).map(|i| Self::copy_node(&*l.values.add(i), depth + 1)).collect();
                 if n.format == 7 {
                     Value::Array(items)
                 } else {
@@ -277,7 +391,8 @@ impl EngineLib {
                             .into_iter()
                             .enumerate()
                             .map(|(i, v)| {
-                                let k = CStr::from_ptr(*l.keys.add(i)).to_string_lossy().into_owned();
+                                let kp = *l.keys.add(i);
+                                let k = if kp.is_null() { String::new() } else { CStr::from_ptr(kp).to_string_lossy().into_owned() };
                                 (k, v)
                             })
                             .collect(),
@@ -327,7 +442,7 @@ impl EngineLib {
                     } else if end.reason == END_ERROR {
                         Ev::EndError { code: end.error, message: self.error_string(end.error), entry: end.playlist_entry_id }
                     } else {
-                        Ev::EndOther
+                        Ev::EndOther(end.playlist_entry_id)
                     }
                 }
                 EV_FILE_LOADED => Ev::FileLoaded,
@@ -336,13 +451,19 @@ impl EngineLib {
         }
     }
 
-    #[allow(dead_code)]
-    pub fn wakeup(&self) {
-        unsafe { (self.wakeup)(self.handle) }
+    /// Publish a wakeup handle into `slot` so callers can interrupt `wait`; cleared before `destroy` runs.
+    pub fn bind_wakeup(&mut self, slot: Arc<Mutex<Option<Wakeup>>>) {
+        if !self.handle.is_null() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(Wakeup { handle: self.handle, wakeup: self.wakeup });
+            self.wakeup_slot = Some(slot);
+        }
     }
 
-    /// Destroy the handle; idempotent (the handle is nulled).
+    /// Destroy the handle; idempotent (clears any wakeup handle first, then nulls the engine handle).
     pub fn destroy(&mut self) {
+        if let Some(slot) = self.wakeup_slot.take() {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         if !self.handle.is_null() {
             unsafe { (self.terminate_destroy)(self.handle) };
             self.handle = std::ptr::null_mut();
@@ -365,7 +486,7 @@ pub enum Ev {
     StartFile(i64),
     Playlist { entry: i64, first: i64, count: i32 },
     EndError { code: i32, message: String, entry: i64 },
-    EndOther,
+    EndOther(i64),
     /// A file, or a playlist entry, has been opened and is about to play.
     FileLoaded,
     Other,

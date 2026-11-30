@@ -69,5 +69,9 @@ pub trait Player: Send + Sync {
     /// Seconds of a stream to collect before it starts playing (0 to 30; 0 starts at once).
     fn set_buffer_secs(&self, _secs: u32) {}
     fn snapshot(&self) -> Snapshot;
+    /// Current meter levels without cloning the rest of the snapshot.
+    fn levels(&self) -> Option<[f32; 4]> {
+        self.snapshot().levels
+    }
     fn shutdown(&self);
 }

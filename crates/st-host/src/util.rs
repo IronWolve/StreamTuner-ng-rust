@@ -3,9 +3,23 @@
 use crate::provider::{CallContext, ProviderError};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// The most things a background call fetches at once, whatever width the provider asks for.
 pub const BACKGROUND_WIDTH: usize = 3;
+
+struct StopOnPanic<'a> {
+    stop: &'a AtomicBool,
+    armed: bool,
+}
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+}
 
 /// Ordered concurrent map (width <= 32, or `BACKGROUND_WIDTH` in a background call): results come back in item order;
 /// the first error (in item order) stops pending items from starting and is returned. Cancellation and the deadline
@@ -16,7 +30,10 @@ where
     T: Send,
     F: Fn(&I) -> Result<T, ProviderError> + Sync,
 {
-    let width = width.clamp(1, if ctx.background { BACKGROUND_WIDTH } else { 32 }).min(items.len().max(1));
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let width = width.clamp(1, if ctx.background { BACKGROUND_WIDTH } else { 32 }).min(items.len());
     let next = AtomicUsize::new(0);
     let stop = AtomicBool::new(false);
     let slots: Vec<Mutex<Option<Result<T, ProviderError>>>> = (0..items.len()).map(|_| Mutex::new(None)).collect();
@@ -33,8 +50,13 @@ where
                     }
                     let r = if ctx.cancel.is_cancelled() {
                         Err(ProviderError { text: "request cancelled".into(), origin: None })
+                    } else if Instant::now() >= ctx.deadline {
+                        Err(ProviderError { text: "request timed out".into(), origin: None })
                     } else {
-                        f(&items[i])
+                        let mut guard = StopOnPanic { stop: &stop, armed: true };
+                        let out = f(&items[i]);
+                        guard.armed = false;
+                        out
                     };
                     if r.is_err() {
                         stop.store(true, Ordering::SeqCst);

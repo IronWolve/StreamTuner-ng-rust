@@ -162,6 +162,68 @@ pub fn to_count(v: Option<&Value>) -> u32 {
     v.and_then(lenient_int).map_or(0, |i| i.clamp(0, I31) as u32)
 }
 
+fn clean_extra_text_owned(mut s: String, lim: usize) -> String {
+    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        s = compat::control_to_space(&s);
+    }
+    if s.len() > lim {
+        if let Some((i, _)) = s.char_indices().nth(lim) {
+            s.truncate(i);
+        }
+    }
+    let (start, len) = {
+        let stripped = compat::strip(&s);
+        (stripped.as_ptr() as usize - s.as_ptr() as usize, stripped.len())
+    };
+    if len == 0 {
+        s.clear();
+    } else if len < s.len() {
+        s.truncate(start + len);
+        if start > 0 {
+            s.drain(..start);
+        }
+    }
+    s
+}
+
+/// Typed equivalent of `coerce_extra(&value.to_value(), kind)` operating in-place on `Text` without JSON round-trips.
+pub(crate) fn coerce_extra_owned(value: ExtraValue, kind: Option<ExtraKind>) -> Option<ExtraValue> {
+    match kind {
+        Some(ExtraKind::Int) => match value {
+            ExtraValue::Int(i) => Some(ExtraValue::Int((i as i128).clamp(-I53, I53) as i64)),
+            ExtraValue::Float(f) => f.is_finite().then(|| ExtraValue::Int((f.trunc() as i128).clamp(-I53, I53) as i64)),
+            ExtraValue::Text(s) => compat::int_from_str(&s).map(|i| ExtraValue::Int(i.clamp(-I53, I53) as i64)),
+        },
+        Some(ExtraKind::Float) => {
+            let f = match value {
+                ExtraValue::Int(i) => Some(i as f64),
+                ExtraValue::Float(f) => Some(f),
+                ExtraValue::Text(s) => compat::float_from_str(&s),
+            }?;
+            f.is_finite().then_some(ExtraValue::Float(f))
+        }
+        Some(k @ (ExtraKind::Text | ExtraKind::Date)) => {
+            let lim = if k == ExtraKind::Date { 32 } else { MAX_EXTRA_TEXT };
+            let s = match value {
+                ExtraValue::Text(s) => clean_extra_text_owned(s, lim),
+                ExtraValue::Int(i) => i.to_string(),
+                ExtraValue::Float(f) => {
+                    if !f.is_finite() {
+                        return None;
+                    }
+                    clean_extra_text_owned(compat::float_repr(f), lim)
+                }
+            };
+            Some(ExtraValue::Text(s))
+        }
+        None => match value {
+            ExtraValue::Text(s) => Some(ExtraValue::Text(clean_extra_text_owned(s, MAX_EXTRA_TEXT))),
+            ExtraValue::Int(i) => Some(ExtraValue::Int((i as i128).clamp(-I53, I53) as i64)),
+            ExtraValue::Float(f) => f.is_finite().then_some(ExtraValue::Float(f)),
+        },
+    }
+}
+
 pub(crate) fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<ExtraValue> {
     // bool counts as int
     let as_int_bool;

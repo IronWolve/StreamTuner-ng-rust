@@ -2,7 +2,7 @@
 //! call, receives the events and publishes owned snapshots. The UI never calls the engine.
 
 use crate::icy::clean_icy_title;
-use crate::binding::{Ev, EngineLib, Value};
+use crate::binding::{EngineLib, Ev, Value, Wakeup};
 use crate::{EngineState, Player, Snapshot};
 use st_core::compat::strip;
 use st_core::security::{redact_text, valid_url};
@@ -107,7 +107,7 @@ fn apply_event(snap: &mut Snapshot, generation: u64, ev: &Ev) {
 }
 
 enum Cmd {
-    Play { url: String, generation: u64 },
+    Play { url: String, generation: u64, epoch: u64 },
     Stop,
     Volume(i64),
     Mute(bool),
@@ -155,11 +155,15 @@ impl Commands {
 struct StreamIdentity {
     expected: Vec<std::ops::RangeInclusive<i64>>,
     active: Option<i64>,
+    adopt_next: bool,
 }
 
 impl StreamIdentity {
     fn new(entry: Option<i64>) -> Self {
-        Self { expected: entry.into_iter().map(|entry| entry..=entry).collect(), active: None }
+        match entry {
+            Some(entry) => Self { expected: vec![entry..=entry], active: None, adopt_next: false },
+            None => Self { expected: Vec::new(), active: None, adopt_next: true },
+        }
     }
 
     fn contains(&self, id: i64) -> bool {
@@ -167,7 +171,13 @@ impl StreamIdentity {
     }
 
     fn start(&mut self, entry: i64) {
-        self.active = self.contains(entry).then_some(entry);
+        if self.adopt_next {
+            self.adopt_next = false;
+            self.expected.push(entry..=entry);
+            self.active = Some(entry);
+        } else {
+            self.active = self.contains(entry).then_some(entry);
+        }
     }
 
     fn expand(&mut self, entry: i64, first: i64, count: i32) {
@@ -181,17 +191,21 @@ impl StreamIdentity {
 
 struct Shared {
     snap: Snapshot,
+    epoch: u64,
 }
 
 /// The real player: the engine library on its adapter thread.
 pub struct EnginePlayer {
     commands: Arc<Mutex<Commands>>,
     shared: Arc<Mutex<Shared>>,
+    wakeup: Arc<Mutex<Option<Wakeup>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl Drop for EnginePlayer {
     fn drop(&mut self) {
-        self.commands.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.commands.lock().unwrap_or_else(|e| e.into_inner()).close();
+        self.wake();
     }
 }
 
@@ -233,13 +247,22 @@ impl EnginePlayer {
     /// thread and the state is `Starting` until then. Never fails: a missing or broken engine ends in `Failed`, with
     /// `available() == false`, the reason in `error()` and every call a safe no-op.
     pub fn new(cfg: EngineConfig) -> EnginePlayer {
-        let shared = Arc::new(Mutex::new(Shared { snap: Snapshot { volume: 70, state: EngineState::Starting, ..Snapshot::default() } }));
+        let shared = Arc::new(Mutex::new(Shared {
+            snap: Snapshot { volume: 70, state: EngineState::Starting, ..Snapshot::default() },
+            epoch: 0,
+        }));
         let commands = Arc::new(Mutex::new(Commands::default()));
-        let (queue, sh) = (commands.clone(), shared.clone());
-        if let Err(e) = std::thread::Builder::new().name("audio-engine".into()).spawn(move || adapter(cfg, queue, sh)) {
-            fail(&shared, e.to_string());
-        }
-        EnginePlayer { commands, shared }
+        let wakeup = Arc::new(Mutex::new(None));
+        let (queue, sh, wake) = (commands.clone(), shared.clone(), wakeup.clone());
+        let worker = match std::thread::Builder::new().name("audio-engine".into()).spawn(move || adapter(cfg, queue, sh, wake)) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                fail(&shared, e.to_string());
+                commands.lock().unwrap_or_else(|e| e.into_inner()).close();
+                None
+            }
+        };
+        EnginePlayer { commands, shared, wakeup, worker: Mutex::new(worker) }
     }
 
     /// Wait until the engine is up: true when it is `Ready`, false when it failed or `timeout` passed first. Only the
@@ -247,7 +270,7 @@ impl EnginePlayer {
     pub fn wait_ready(&self, timeout: Duration) -> bool {
         let end = Instant::now() + timeout;
         loop {
-            match self.shared.lock().unwrap().snap.state {
+            match self.shared.lock().unwrap_or_else(|e| e.into_inner()).snap.state {
                 EngineState::Ready => return true,
                 EngineState::Failed => return false,
                 EngineState::Starting => {}
@@ -259,8 +282,19 @@ impl EnginePlayer {
         }
     }
 
+    fn wake(&self) {
+        let guard = self.wakeup.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(w) = guard.as_ref() {
+            w.wake();
+        }
+    }
+
     fn send(&self, c: Cmd) -> bool {
-        self.commands.lock().unwrap().push(c)
+        let queued = self.commands.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+        if queued {
+            self.wake();
+        }
+        queued
     }
 }
 
@@ -279,12 +313,13 @@ impl Player for EnginePlayer {
             self.shared.lock().unwrap().snap.error = "Unsupported or invalid network stream URL".into();
             return false;
         }
-        {
+        let epoch = {
             let mut g = self.shared.lock().unwrap();
             // while the engine starts the station is queued (true); once it has failed there is nothing to play it
             if g.snap.state == EngineState::Failed {
                 return false;
             }
+            g.epoch = g.epoch.wrapping_add(1).max(1);
             g.snap.error.clear();
             g.snap.generation = generation;
             g.snap.heard = false;
@@ -296,18 +331,25 @@ impl Player for EnginePlayer {
             g.snap.codec.clear();
             g.snap.buffer_percent = None;
             g.snap.levels = None;
-        }
-        self.send(Cmd::Play { url: url.to_string(), generation })
+            g.epoch
+        };
+        self.send(Cmd::Play { url: url.to_string(), generation, epoch })
     }
 
     fn stop(&self) {
         {
             let mut g = self.shared.lock().unwrap();
+            g.epoch = g.epoch.wrapping_add(1).max(1);
             g.snap.playing = false;
             g.snap.accepted = false;
             g.snap.retained_playback = false;
             g.snap.heard = false;
             g.snap.icy_title.clear();
+            g.snap.levels = None;
+            g.snap.bitrate_kbps = 0;
+            g.snap.codec.clear();
+            g.snap.buffer_percent = None;
+            g.snap.error.clear();
         }
         self.send(Cmd::Stop);
     }
@@ -343,12 +385,23 @@ impl Player for EnginePlayer {
         self.shared.lock().unwrap().snap.clone()
     }
 
+    fn levels(&self) -> Option<[f32; 4]> {
+        self.shared.lock().unwrap().snap.levels
+    }
+
     fn shutdown(&self) {
         let (ack_tx, ack_rx) = channel();
-        if self.send(Cmd::Shutdown(ack_tx)) {
-            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
+        let acked = if self.send(Cmd::Shutdown(ack_tx)) {
+            ack_rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        } else {
+            false
+        };
+        if acked {
+            if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = handle.join();
+            }
         }
-        let mut g = self.shared.lock().unwrap();
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         g.snap.state = EngineState::Failed;
         g.snap.playing = false;
     }
@@ -356,25 +409,116 @@ impl Player for EnginePlayer {
 
 /// The engine did not come up: publish why, and drop any station that was queued while it started.
 fn fail(shared: &Mutex<Shared>, why: String) {
-    let mut g = shared.lock().unwrap();
+    let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
     g.snap.state = EngineState::Failed;
     g.snap.engine_error = why;
     g.snap.playing = false;
 }
 
-fn is_requested(shared: &Mutex<Shared>, generation: u64) -> bool {
-    let g = shared.lock().unwrap();
-    g.snap.playing && g.snap.generation == generation
+fn is_requested(shared: &Mutex<Shared>, generation: u64, epoch: u64) -> bool {
+    let g = shared.lock().unwrap_or_else(|e| e.into_inner());
+    g.snap.playing && g.snap.generation == generation && g.epoch == epoch
+}
+
+/// Marks the engine failed and closes the queue if the adapter thread unwinds unexpectedly.
+struct AdapterGuard {
+    shared: Arc<Mutex<Shared>>,
+    queue: Arc<Mutex<Commands>>,
+    armed: bool,
+}
+
+impl AdapterGuard {
+    fn new(shared: Arc<Mutex<Shared>>, queue: Arc<Mutex<Commands>>) -> Self {
+        Self { shared, queue, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AdapterGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            fail(&self.shared, "Audio engine stopped".into());
+            self.queue.lock().unwrap_or_else(|e| e.into_inner()).close();
+        }
+    }
+}
+
+fn handle_event(
+    ev: &Ev,
+    stream: &mut StreamIdentity,
+    start: &mut Start,
+    observed_idle: &mut bool,
+    shared: &Mutex<Shared>,
+    generation: u64,
+    active_epoch: u64,
+) {
+    match ev {
+        Ev::StartFile(entry) => {
+            stream.start(*entry);
+            start.loaded = false;
+            if stream.active.is_some() {
+                *observed_idle = false;
+            }
+        }
+        Ev::Playlist { entry, first, count } => stream.expand(*entry, *first, *count),
+        Ev::FileLoaded if stream.active.is_some() => {
+            start.file_loaded();
+            *observed_idle = false;
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.epoch == active_epoch {
+                apply_event(&mut sh.snap, generation, ev);
+                if sh.snap.generation == generation {
+                    sh.snap.accepted = true;
+                }
+            }
+        }
+        Ev::EndError { entry, .. } if stream.contains(*entry) => {
+            let entry = *entry;
+            let ended_active = stream.active == Some(entry) || stream.active.is_none();
+            if ended_active {
+                stream.active = None;
+                start.loaded = false;
+                *observed_idle = false;
+            }
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.epoch == active_epoch {
+                apply_event(&mut sh.snap, generation, ev);
+                if ended_active && sh.snap.generation == generation {
+                    sh.snap.levels = None;
+                }
+            }
+        }
+        Ev::EndOther(entry) if stream.active == Some(*entry) || (stream.active.is_none() && stream.contains(*entry)) => {
+            stream.active = None;
+            start.loaded = false;
+            *observed_idle = false;
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.epoch == active_epoch && sh.snap.generation == generation {
+                sh.snap.levels = None;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Loads and initialises the engine first, then serves the commands in the order they were sent, so a volume or filter
 /// choice made while it was starting still applies (after the adapter's own `volume 70`).
-fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Shared>>) {
+fn adapter(
+    cfg: EngineConfig,
+    queue: Arc<Mutex<Commands>>,
+    shared: Arc<Mutex<Shared>>,
+    wakeup: Arc<Mutex<Option<Wakeup>>>,
+) {
+    let mut guard = AdapterGuard::new(shared.clone(), queue.clone());
     let mut lib = match EngineLib::load(cfg.library.clone()) {
         Ok(m) => m,
         Err(e) => {
             fail(&shared, e);
-            queue.lock().unwrap().close();
+            queue.lock().unwrap_or_else(|e| e.into_inner()).close();
+            guard.disarm();
             return;
         }
     };
@@ -417,19 +561,39 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
         Ok(())
     })();
     if let Err(e) = init {
-        lib.destroy();
+        drop(lib);
         fail(&shared, e.lines().next().unwrap_or("engine init failed").to_string());
-        queue.lock().unwrap().close();
+        queue.lock().unwrap_or_else(|e| e.into_inner()).close();
+        guard.disarm();
         return;
     }
-    shared.lock().unwrap().snap.state = EngineState::Ready;
+    {
+        let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            let ack = std::mem::take(&mut q.jobs).into_iter().find_map(|c| match c {
+                Cmd::Shutdown(ack) => Some(ack),
+                _ => None,
+            });
+            drop(q);
+            guard.disarm();
+            drop(lib);
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
+            return;
+        }
+    }
+    lib.bind_wakeup(wakeup);
+    shared.lock().unwrap_or_else(|e| e.into_inner()).snap.state = EngineState::Ready;
 
     let (mut normalize, mut meter) = (false, false);
     let mut generation: u64 = 0;
+    let mut active_epoch: u64 = 0;
     let mut preroll = cfg.buffer_secs.min(MAX_BUFFER_SECS);
     let mut start = Start::default();
-    let mut last_poll = Instant::now() - Duration::from_secs(1);
-    let mut last_levels = last_poll;
+    let mut last_poll: Option<Instant> = None;
+    let mut last_levels: Option<Instant> = None;
+    let mut observed_idle = true;
     let mut stream = StreamIdentity::default();
     let apply_filters = |lib: &EngineLib, normalize: bool, meter: bool| {
         let mut parts: Vec<&str> = Vec::new();
@@ -444,47 +608,63 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
     loop {
         // A stalled native call leaves a bounded set of latest settings and playback intents.
         let (commands, closed) = {
-            let mut queue = queue.lock().unwrap();
+            let mut queue = queue.lock().unwrap_or_else(|e| e.into_inner());
             (std::mem::take(&mut queue.jobs), queue.closed)
         };
-        if closed && commands.is_empty() {
-            lib.destroy();
+        if closed {
+            guard.disarm();
+            let ack = commands.into_iter().find_map(|c| match c {
+                Cmd::Shutdown(ack) => Some(ack),
+                _ => None,
+            });
+            drop(lib);
+            if let Some(ack) = ack {
+                let _ = ack.send(());
+            }
             return;
         }
         for command in commands {
             match command {
-                Cmd::Play { url, generation: g } => {
-                    if !is_requested(&shared, g) {
+                Cmd::Play { url, generation: g, epoch } => {
+                    if !is_requested(&shared, g, epoch) {
                         continue;
                     }
                     let _ = lib.set_property("cache-pause-wait", &start_wait(preroll).to_string());
-                    let muted = shared.lock().unwrap().snap.muted;
+                    let muted = shared.lock().unwrap_or_else(|e| e.into_inner()).snap.muted;
                     let _ = lib.set_property("mute", if muted { "yes" } else { "no" });
-                    if !is_requested(&shared, g) {
+                    if !is_requested(&shared, g, epoch) {
                         continue;
                     }
                     match lib.load_file(&url) {
                         Ok(entry) => {
                             generation = g;
+                            active_epoch = epoch;
                             stream = StreamIdentity::new(entry);
                             start.begin(preroll);
+                            observed_idle = false;
                         }
                         Err(e) => {
                             let retained = stream.active.is_some() && lib.get_string("idle-active").is_some_and(|s| s == "no");
-                            let mut sh = shared.lock().unwrap();
-                            if sh.snap.generation == g {
+                            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            if sh.epoch == epoch && sh.snap.generation == g {
                                 sh.snap.error = redact_text(&e, &[]);
                                 sh.snap.retained_playback = retained;
                                 sh.snap.playing = retained;
                                 generation = g;
+                                active_epoch = epoch;
+                            }
+                            if !retained && !start.loaded && stream.active.is_none() {
+                                observed_idle = true;
                             }
                         }
                     }
                 }
                 Cmd::Stop => {
                     let _ = lib.command(&["stop"]);
+                    active_epoch = 0;
                     stream = StreamIdentity::default();
                     start = Start::default();
+                    observed_idle = true;
                 }
                 Cmd::Volume(v) => {
                     let _ = lib.set_property("volume", &v.to_string());
@@ -510,58 +690,54 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
                     meter = on;
                     apply_filters(&lib, normalize, meter);
                     if !on {
-                        shared.lock().unwrap().snap.levels = None;
+                        shared.lock().unwrap_or_else(|e| e.into_inner()).snap.levels = None;
                     }
                 }
                 Cmd::Shutdown(ack) => {
-                    lib.destroy();
+                    guard.disarm();
+                    drop(lib);
                     let _ = ack.send(());
                     return;
                 }
             }
         }
-        // one event wait (short: the metering cadence is 33 ms)
-        let ev = lib.wait(if meter { 0.02 } else { 0.05 });
-        match ev {
-            Ev::Shutdown => {
-                lib.destroy();
-                fail(&shared, "Audio engine stopped".into());
-                queue.lock().unwrap().close();
-                return;
-            }
-            Ev::StartFile(entry) => {
-                stream.start(entry);
-                start.loaded = false;
-            }
-            Ev::Playlist { entry, first, count } => stream.expand(entry, first, count),
-            Ev::FileLoaded if stream.active.is_some() => {
-                start.file_loaded();
-                let mut shared = shared.lock().unwrap();
-                apply_event(&mut shared.snap, generation, &ev);
-                if shared.snap.generation == generation {
-                    shared.snap.accepted = true;
-                }
-            }
-            Ev::EndError { entry, .. } if stream.contains(entry) => {
-                apply_event(&mut shared.lock().unwrap().snap, generation, &ev);
-            }
-            _ => {}
+        // Longer wait when idle (commands wake the wait immediately via `Wakeup`).
+        let idle_now = !start.loaded && stream.active.is_none() && (active_epoch == 0 || observed_idle);
+        let wait_secs = if idle_now {
+            0.5
+        } else if meter && start.loaded {
+            0.02
+        } else {
+            0.05
+        };
+        let ev = lib.wait(wait_secs);
+        if matches!(ev, Ev::Shutdown) {
+            drop(lib);
+            fail(&shared, "Audio engine stopped".into());
+            queue.lock().unwrap_or_else(|e| e.into_inner()).close();
+            guard.disarm();
+            return;
         }
-        if meter && start.loaded && last_levels.elapsed() >= Duration::from_millis(30) {
-            last_levels = Instant::now();
-            let levels = lib.get_node("af-metadata/vumeter").as_ref().and_then(levels_from);
-            let mut sh = shared.lock().unwrap();
-            if sh.snap.generation == generation {
+        handle_event(&ev, &mut stream, &mut start, &mut observed_idle, &shared, generation, active_epoch);
+        if meter && start.loaded && last_levels.is_none_or(|t| t.elapsed() >= Duration::from_millis(30)) {
+            last_levels = Some(Instant::now());
+            let levels = lib.get_vumeter_levels();
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if sh.epoch == active_epoch && sh.snap.generation == generation {
                 sh.snap.levels = levels;
             }
         }
-        // Status and ICY work is independent of the faster meter cadence.
-        if last_poll.elapsed() >= Duration::from_millis(200) {
-            last_poll = Instant::now();
+        // Status and ICY work is independent of the faster meter cadence; skip once idle is observed.
+        let idle_now = !start.loaded && stream.active.is_none() && (active_epoch == 0 || observed_idle);
+        if !idle_now && last_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(200)) {
+            last_poll = Some(Instant::now());
             let idle = lib.get_string("idle-active").is_some_and(|s| s == "yes");
             if !start.loaded {
-                let mut sh = shared.lock().unwrap();
-                if sh.snap.generation == generation && !sh.snap.retained_playback {
+                if idle && stream.active.is_none() {
+                    observed_idle = true;
+                }
+                let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if sh.epoch == active_epoch && sh.snap.generation == generation && !sh.snap.retained_playback {
                     sh.snap.playing = !idle;
                 }
                 continue;
@@ -583,9 +759,9 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
             let bitrate = lib.get_string("audio-bitrate").and_then(|s| strip(&s).parse::<f64>().ok()).filter(|b| b.is_finite() && *b > 0.0).map_or(0, |b| (b / 1000.0).round() as u32);
             let codec = lib.get_string("audio-codec-name").unwrap_or_default();
             let buffer = lib.get_string("cache-buffering-state").and_then(|s| strip(&s).parse::<f64>().ok()).map(|b| b.clamp(0.0, 100.0) as u8);
-            let mut sh = shared.lock().unwrap();
-            // a reply is accepted only for the current playback generation
-            if sh.snap.generation == generation {
+            let mut sh = shared.lock().unwrap_or_else(|e| e.into_inner());
+            // a reply is accepted only for the current playback generation and epoch
+            if sh.epoch == active_epoch && sh.snap.generation == generation {
                 sh.snap.playing = !idle;
                 // core-idle is false only while the core is actually advancing, which is the sound having started
                 if !idle && core_idle == Some(false) {
