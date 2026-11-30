@@ -78,13 +78,9 @@ impl Secrets {
         self.protection
     }
 
-    /// A key is a secret if its name matches the secret pattern or a provider declared it.
+    /// A key is a secret if its name matches the secret pattern or the store already holds it.
     pub fn is_secret(&self, key: &str) -> bool {
         is_secret_key(key) || self.state.lock().unwrap().declared.contains(key)
-    }
-
-    pub fn register(&self, key: &str) {
-        self.state.lock().unwrap().declared.insert(key.to_string());
     }
 
     pub fn get(&self, key: &str) -> String {

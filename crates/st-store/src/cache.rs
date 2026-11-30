@@ -184,7 +184,7 @@ impl DiskCache {
     /// Every list saved on disk as `(feed id, category)`, read from each file's header without loading its stations (the
     /// categories file of a feed is left out). For "Reload all".
     pub fn entries(&self) -> Vec<(String, String)> {
-        self.files(None)
+        self.files()
             .into_iter()
             .filter_map(|p| {
                 let file = fs::File::open(&p).ok()?;
@@ -195,7 +195,7 @@ impl DiskCache {
     }
 
     /// Cache files this app generated: `<valid id>__<16 lowercase hex>.json`, regular, not symlinks.
-    fn files(&self, cid: Option<&str>) -> Vec<PathBuf> {
+    fn files(&self) -> Vec<PathBuf> {
         let Ok(rd) = fs::read_dir(&self.dir) else { return Vec::new() };
         rd.filter_map(|e| e.ok())
             .filter(|e| e.file_type().is_ok_and(|t| t.is_file() && !t.is_symlink()))
@@ -206,14 +206,13 @@ impl DiskCache {
                 valid_id(id)
                     && digest.len() == 16
                     && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    && cid.is_none_or(|c| c == id)
             })
             .collect()
     }
 
     fn trim(&self, protect: Option<&Path>) {
         let mut sized: Vec<(SystemTime, PathBuf, u64)> = self
-            .files(None)
+            .files()
             .into_iter()
             .filter_map(|p| fs::metadata(&p).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), p, m.len())))
             .collect();
@@ -292,18 +291,9 @@ impl DiskCache {
     pub fn clear_disk(&self) -> usize {
         let mut revision = self.revision.lock().unwrap();
         *revision += 1;
-        self.files(None).into_iter().filter(|p| fs::remove_file(p).is_ok()).count()
+        self.files().into_iter().filter(|p| fs::remove_file(p).is_ok()).count()
     }
 
-    pub fn delete(&self, cid: &str, cat: &str) {
-        if let Ok(p) = self.path(cid, cat) {
-            let _ = fs::remove_file(p);
-        }
-    }
-
-    pub fn clear_channel(&self, cid: &str) -> usize {
-        self.files(Some(cid)).into_iter().filter(|p| fs::remove_file(p).is_ok()).count()
-    }
 }
 
 /// `(cid, cat)` of a cache file, skipping its stations without building them. Reading stops as soon as both are found:
