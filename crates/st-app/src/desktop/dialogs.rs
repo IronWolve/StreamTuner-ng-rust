@@ -186,9 +186,10 @@ impl RootView {
             let batch_text = cx.new(|cx| TextareaState::new(window, cx).placeholder("https://radio.example/live.mp3\nhttps://another.example/stream"));
             let problem = cx.new(|_| Problem { text: String::new() });
             let body = cx.new(|_| AddStationBody { root, name: name_in.clone(), url: url_in.clone(), batch_text, batch: false, problem });
-            {
+            // Add is the default button: Enter in either field adds
+            for field in [&url_in, &name_in] {
                 let body2 = body.clone();
-                window.subscribe(&url_in, cx, move |_i, ev: &InputEvent, window, cx| {
+                window.subscribe(field, cx, move |_i, ev: &InputEvent, window, cx| {
                     if let InputEvent::PressEnter { .. } = ev {
                         body2.update(cx, |b, cx| b.submit(window, cx));
                     }
