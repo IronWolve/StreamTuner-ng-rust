@@ -5,7 +5,8 @@
 //! the stream is `streaming.live365.com/<id>` (played directly, ICY). The `listen` page server-renders a small *featured*
 //! set; each featured stream is probed with a header-only request (`Icy-MetaData: 1`, 4 s, 12 in parallel) for richer
 //! metadata. Replicated quirk: the probe has **no HTTP status check**, so a 4xx/5xx still yields a row built from the
-//! response headers (`title = icy-name or <id>`, `bitrate` only when all digits); a failed probe skips the station.
+//! response headers (`title = icy-name or <id>`, `bitrate` only when all digits); a failed probe skips the station, and a
+//! featured set in which every probe failed is an error.
 //! Endpoints: `https://live365.com/sitemap-main.xml` (25 s), `https://live365.com/listen` (15 s).
 
 use regex::Regex;
@@ -78,8 +79,7 @@ impl Live365 {
         o.timeout = Duration::from_secs(4);
         o.header_only = true;
         let resp = match ctx.http.request(&url, &o) {
-            Ok(r) if (200..300).contains(&r.status) => r,
-            Ok(_) => return Ok(None),
+            Ok(r) => r, // whatever the status: the headers make the row
             Err(NetError::Cancelled) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
             Err(NetError::Deadline) => return Err(ProviderError { text: "timed out".into(), origin: None }),
             Err(_) => return Ok(None), // a dead or blocked stream is just skipped
@@ -111,6 +111,7 @@ impl Live365 {
         }
         let mut rows: Vec<Row> = fan_out(ctx, &ids, 12, |sid| self.probe(ctx, sid))?.into_iter().flatten().collect();
         if rows.is_empty() {
+            // not one probe got a reply: a failed load, so the saved list is not replaced by an empty one
             return Err(ProviderError::new("OSError", "No featured streams responded", "live365::featured"));
         }
         rows.sort_by_key(|r| r.title.to_lowercase());
