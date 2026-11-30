@@ -101,6 +101,9 @@ impl FieldsView {
             }
         })
         .detach();
+        // the counts of a long list arrive after the filters are typed: draw them when the table has them
+        let table = root.read(cx).table.clone();
+        cx.observe(&table, |_, _, cx| cx.notify()).detach();
         FieldsView { root, cid, fields, scroll: ScrollHandle::new(), live: false, filter_revision: 0 }
     }
 
@@ -306,14 +309,11 @@ impl RootView {
         let any = !active.is_empty();
         self.table.update(cx, |t, cx| t.set_field_filters(active, cx));
         if any {
-            let (shown, total) = self.table.read(cx).counts();
-            let msg = if shown == 0 {
-                "No stations match the field filters \u{2014} right-click the feed, Fields\u{2026}, to change them".to_string()
-            } else {
-                format!("{} of {} stations match the field filters", thousands(shown as u64), thousands(total as u64))
-            };
-            self.app.controller.set_status(&msg, false, None);
+            self.match_report = Some(super::MatchReport::Fields);
+        } else if self.match_report == Some(super::MatchReport::Fields) {
+            self.match_report = None;
         }
+        self.report_matches(cx);
     }
 
     pub(crate) fn has_field_filters(&self, cid: &str) -> bool {

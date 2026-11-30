@@ -70,6 +70,8 @@ pub enum TableEvent {
     Space,
     /// Delete: remove the selected station from Local or from Favorites.
     Delete,
+    /// A list or a query that was prepared away from the screen is now shown: `counts` speaks of it.
+    Narrowed,
 }
 
 pub type FavFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -396,28 +398,221 @@ fn place_after_removal(old: usize, shown: usize) -> Option<usize> {
     if shown == 0 { None } else { Some(old.min(shown - 1)) }
 }
 
+/// A list this long or longer is indexed and put in order on a background thread.
 const BACKGROUND_ROWS: usize = 8_192;
 
-pub struct StationTable {
-    rows: Arc<Vec<Row>>,
-    playing_rows: PlayingRows,
+/// What is worked out once from a set of rows: the search text of each, the address index that takes live titles and
+/// which columns have a value.
+#[derive(Default)]
+struct Index {
     haystack: Arc<Vec<String>>,
-    order: Vec<u32>,
-    order_rev: u64,
-    order_job_active: bool,
-    order_waiting: bool,
-    pending_titles: Vec<(String, String)>,
-    select_after_prepare: Option<usize>,
-    /// Which columns the rows have values in (the automatic column set shows only those).
+    playing: PlayingRows,
     populated: Populated,
+}
+
+impl Index {
+    fn of(rows: &[Row]) -> Index {
+        let mut playing = PlayingRows::default();
+        playing.append(rows, 0);
+        Index { haystack: Arc::new(rows.iter().map(StationTable::search_text).collect()), playing, populated: Populated::of(rows) }
+    }
+}
+
+/// How the list is narrowed and ordered.
+#[derive(Debug, Clone, Default)]
+struct Narrow {
+    /// The search box, case-folded.
+    filter: String,
+    /// The Fields box's filters, prepared for matching.
+    fields: Vec<(Col, FieldFilter)>,
+    sort: Option<(Col, bool)>,
+    /// The feed's own columns that hold numbers (they sort as numbers).
+    numeric_extra: Vec<Col>,
+}
+
+impl Narrow {
+    fn query(&self) -> Query<'_> {
+        let sort = self.sort.as_ref().map(|(col, desc)| (col, *desc, builtin_kind(col) == FieldKind::Number || self.numeric_extra.contains(col)));
+        Query { filter: &self.filter, fields: &self.fields, sort }
+    }
+}
+
+/// The work a background thread does for a long list.
+struct Job {
+    revision: u64,
+    rows: Arc<Vec<Row>>,
+    /// The search text of the rows, when they are already indexed.
+    text: Option<Arc<Vec<String>>>,
+    titles: std::collections::HashMap<usize, String>,
+    narrow: Narrow,
+}
+
+struct Done {
+    revision: u64,
+    rows: Arc<Vec<Row>>,
+    index: Option<Index>,
+    order: Vec<u32>,
+}
+
+impl Job {
+    fn run(self) -> Done {
+        let (index, order) = match &self.text {
+            Some(text) => (None, projected_order(&self.rows, text, &self.narrow.query(), &self.titles)),
+            None => {
+                let index = Index::of(&self.rows);
+                let order = projected_order(&self.rows, &index.haystack, &self.narrow.query(), &self.titles);
+                (Some(index), order)
+            }
+        };
+        Done { revision: self.revision, rows: self.rows, index, order }
+    }
+}
+
+/// A long list that is not on screen yet.
+struct Incoming {
+    rows: Arc<Vec<Row>>,
+    index: Option<Index>,
+}
+
+/// The data of the table, apart from the window. `rows`, `index` and `order` always belong together and are what is on
+/// screen; a long list is prepared beside them and swapped in whole, so the screen never shows a half-made one.
+#[derive(Default)]
+struct ListModel {
+    rows: Arc<Vec<Row>>,
+    index: Index,
+    order: Vec<u32>,
+    /// The column flags of the last list that had rows: an empty list keeps its columns.
+    kept: Populated,
+    incoming: Option<Incoming>,
+    narrow: Narrow,
+    selected: Selection,
+    revision: u64,
+    job_active: bool,
+    /// `order` or the rows on screen are behind what was last asked for.
+    waiting: bool,
+    pending_titles: Vec<(String, String)>,
+    /// A row's place to select once the list that was asked for is shown.
+    select_after: Option<usize>,
+}
+
+impl ListModel {
+    fn set_rows(&mut self, rows: Arc<Vec<Row>>) {
+        self.pending_titles.clear();
+        self.select_after = None;
+        if rows.len() < BACKGROUND_ROWS {
+            self.incoming = None;
+            let index = Index::of(&rows);
+            self.install(rows, index);
+        } else {
+            self.incoming = Some(Incoming { rows, index: None });
+        }
+        self.rebuild();
+    }
+
+    fn install(&mut self, rows: Arc<Vec<Row>>, index: Index) {
+        if rows.is_empty() && !self.rows.is_empty() {
+            self.kept = self.index.populated.clone();
+        }
+        // an order of the old rows must never address the new ones
+        self.order.clear();
+        self.rows = rows;
+        self.index = index;
+        self.selected.rows_replaced(&self.rows);
+    }
+
+    /// Keep the existing index when an addition arrives after it was prepared.
+    fn append_rows(&mut self, rows: Arc<Vec<Row>>, base: usize) {
+        if self.incoming.is_some() || base != self.rows.len() || self.index.haystack.len() != base || rows.len() < base || self.job_active {
+            return self.set_rows(rows);
+        }
+        Arc::make_mut(&mut self.index.haystack).extend(rows[base..].iter().map(StationTable::search_text));
+        self.index.playing.append(&rows[base..], base);
+        self.index.populated.add(&rows[base..]);
+        self.index.populated.playing = self.index.playing.nonempty != 0;
+        self.selected.rows_appended(&rows, base);
+        self.rows = rows;
+        self.rebuild();
+    }
+
+    /// Does this column have a value, as far as the choice of columns goes?
+    fn has(&self, c: &Col) -> bool {
+        if self.rows.is_empty() { self.kept.has(c) } else { self.index.populated.has(c) }
+    }
+
+    fn rebuild(&mut self) {
+        self.revision += 1;
+        self.waiting = self.incoming.is_some() || self.rows.len() >= BACKGROUND_ROWS;
+        if !self.waiting {
+            self.order = projected_order(&self.rows, &self.index.haystack, &self.narrow.query(), &self.index.playing.titles);
+        }
+    }
+
+    /// The next background work, if some is wanted and none is running.
+    fn take_job(&mut self) -> Option<Job> {
+        if self.job_active || !self.waiting {
+            return None;
+        }
+        self.job_active = true;
+        let (rows, text, titles) = match &self.incoming {
+            Some(next) => (next.rows.clone(), next.index.as_ref().map(|i| i.haystack.clone()), std::collections::HashMap::new()),
+            None => (self.rows.clone(), Some(self.index.haystack.clone()), self.index.playing.titles.clone()),
+        };
+        Some(Job { revision: self.revision, rows, text, titles, narrow: self.narrow.clone() })
+    }
+
+    /// Take a finished job in. True when what was last asked for is now shown.
+    fn finish(&mut self, done: Done) -> bool {
+        self.job_active = false;
+        let for_next = self.incoming.as_ref().is_some_and(|n| Arc::ptr_eq(&n.rows, &done.rows));
+        if done.revision != self.revision {
+            // only the search or the sort moved on: the index of the same rows is still good
+            if let (true, Some(index), Some(next)) = (for_next, done.index, self.incoming.as_mut()) {
+                next.index = Some(index);
+            }
+            return false;
+        }
+        self.waiting = false;
+        if for_next {
+            if let Some(index) = done.index.or_else(|| self.incoming.take().and_then(|n| n.index)) {
+                self.incoming = None;
+                self.install(done.rows, index);
+            }
+        }
+        self.order = done.order;
+        let titles = std::mem::take(&mut self.pending_titles);
+        self.patch_playing(&titles);
+        !self.waiting
+    }
+
+    /// New Now Playing texts for rows, by address; kept back while a job is still to come.
+    fn patch_playing(&mut self, patches: &[(String, String)]) -> Patched {
+        if patches.is_empty() {
+            return Patched::Nothing;
+        }
+        if self.waiting {
+            for (url, title) in patches {
+                if let Some((_, old)) = self.pending_titles.iter_mut().find(|(saved, _)| saved == url) {
+                    old.clone_from(title);
+                } else {
+                    self.pending_titles.push((url.clone(), title.clone()));
+                }
+            }
+            return Patched::Nothing;
+        }
+        let query = self.narrow.query();
+        let index = &mut self.index;
+        let out = index.playing.patch(&self.rows, Arc::make_mut(&mut index.haystack).as_mut_slice(), &mut self.order, &mut index.populated, &query, patches);
+        if out == Patched::Order {
+            self.rebuild();
+        }
+        out
+    }
+}
+
+pub struct StationTable {
+    list: ListModel,
     columns: Vec<ColumnDef>,
     extra: Vec<ExtraColumn>,
-    sort: Option<(Col, bool)>,
-    filter: String,
-    /// The Fields box's filters for the feed on screen.
-    field_filters: Vec<(Col, FieldFilter)>,
-    prepared_fields: Vec<(Col, FieldFilter)>,
-    selected: Selection,
     scroll: UniformListScrollHandle,
     /// Horizontal scrolling of the header and the rows together, for when the columns are wider than the pane.
     hscroll: ScrollHandle,
@@ -642,23 +837,9 @@ fn extra_text(r: &Row, key: &str, numeric_int: bool) -> String {
 impl StationTable {
     pub fn new(is_fav: FavFn, cx: &mut Context<Self>) -> StationTable {
         StationTable {
-            rows: Arc::new(Vec::new()),
-            playing_rows: PlayingRows::default(),
-            haystack: Arc::default(),
-            order: Vec::new(),
-            order_rev: 0,
-            order_job_active: false,
-            order_waiting: false,
-            pending_titles: Vec::new(),
-            select_after_prepare: None,
-            populated: Populated::default(),
+            list: ListModel::default(),
             columns: builtin_columns(),
             extra: Vec::new(),
-            sort: None,
-            filter: String::new(),
-            field_filters: Vec::new(),
-            prepared_fields: Vec::new(),
-            selected: Selection::default(),
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
             width_hint: Vec::new(),
@@ -932,6 +1113,7 @@ impl StationTable {
             self.columns.push(ColumnDef { col: Col::Extra(e.key.clone()), label: e.label.clone(), width, numeric: matches!(e.kind, st_core::ExtraKind::Int | st_core::ExtraKind::Float) });
         }
         self.apply_order();
+        self.list.narrow.numeric_extra = self.columns.iter().filter(|c| c.numeric && matches!(c.col, Col::Extra(_))).map(|c| c.col.clone()).collect();
         cx.notify();
     }
 
@@ -942,64 +1124,36 @@ impl StationTable {
     }
 
     pub fn set_rows(&mut self, rows: Arc<Vec<Row>>, cx: &mut Context<Self>) {
-        self.rows = rows;
-        self.order.clear();
-        self.haystack = Arc::default();
-        self.playing_rows = PlayingRows::default();
-        self.populated = Populated::default();
-        self.pending_titles.clear();
-        self.select_after_prepare = None;
-        if self.rows.len() < BACKGROUND_ROWS {
-            let (text, playing, populated) = Self::index(&self.rows);
-            self.haystack = text;
-            self.playing_rows = playing;
-            self.populated = populated;
-            self.selected.rows_replaced(&self.rows);
-        }
-        self.rebuild(cx);
+        self.list.set_rows(rows);
+        self.start_job(cx);
     }
 
     /// Keep the existing index when an addition arrives after it was prepared.
     pub fn append_rows(&mut self, rows: Arc<Vec<Row>>, base: usize, cx: &mut Context<Self>) {
-        if base != self.rows.len() || self.haystack.len() != base || rows.len() < base || self.order_job_active {
-            return self.set_rows(rows, cx);
-        }
-        Arc::make_mut(&mut self.haystack).extend(rows[base..].iter().map(Self::search_text));
-        self.playing_rows.append(&rows[base..], base);
-        self.populated.add(&rows[base..]);
-        self.populated.playing = self.playing_rows.nonempty != 0;
-        self.selected.rows_appended(&rows, base);
-        self.rows = rows;
-        self.rebuild(cx);
-    }
-
-    fn index(rows: &[Row]) -> (Arc<Vec<String>>, PlayingRows, Populated) {
-        let text = rows.iter().map(Self::search_text).collect();
-        let mut playing = PlayingRows::default();
-        playing.append(rows, 0);
-        (Arc::new(text), playing, Populated::of(rows))
+        self.list.append_rows(rows, base);
+        self.start_job(cx);
     }
 
     pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.filter = st_core::compat::case_fold(text.trim());
+        self.list.narrow.filter = st_core::compat::case_fold(text.trim());
         self.rebuild(cx);
     }
 
     /// Replace the Fields box's filters (empty ones are dropped).
     pub fn set_field_filters(&mut self, filters: Vec<(Col, FieldFilter)>, cx: &mut Context<Self>) {
-        self.field_filters = filters.into_iter().filter(|(_, f)| !f.is_empty()).collect();
-        self.prepared_fields = self.field_filters.iter().cloned().map(|(col, f)| (col, prepare_filter(f))).collect();
+        self.list.narrow.fields = filters.into_iter().filter(|(_, f)| !f.is_empty()).map(|(col, f)| (col, prepare_filter(f))).collect();
         self.rebuild(cx);
     }
 
-    pub fn field_filters(&self) -> &[(Col, FieldFilter)] {
-        &self.field_filters
+    /// True while a list, a search or a sort is still being prepared: `counts` is behind until `Narrowed`.
+    pub fn settling(&self) -> bool {
+        self.list.waiting
     }
 
     /// The most common values of a text field among the loaded stations, with their counts (for the pick list).
     pub fn value_counts(&self, col: &Col, limit: usize) -> Vec<(String, usize)> {
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for r in self.rows.iter() {
+        for r in self.list.rows.iter() {
             let v = Self::raw_text(r, col);
             if !v.is_empty() {
                 *counts.entry(v).or_insert(0) += 1;
@@ -1012,7 +1166,7 @@ impl StationTable {
     }
 
     pub fn set_sort(&mut self, sort: Option<(Col, bool)>, cx: &mut Context<Self>) {
-        self.sort = sort;
+        self.list.narrow.sort = sort;
         self.rebuild(cx);
     }
 
@@ -1082,145 +1236,94 @@ impl StationTable {
         }
     }
 
-    fn sort_query(&self) -> Option<(&Col, bool, bool)> {
-        self.sort.as_ref().map(|(col, desc)| (col, *desc, self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric)))
-    }
-
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.order_rev += 1;
-        if self.rows.len() >= BACKGROUND_ROWS {
-            self.order_waiting = true;
-            self.start_order(cx);
-        } else {
-            self.order_waiting = false;
-            let query = Query { filter: &self.filter, fields: &self.prepared_fields, sort: self.sort_query() };
-            self.order = projected_order(&self.rows, &self.haystack, &query, &self.playing_rows.titles);
-        }
-        cx.notify();
+        self.list.rebuild();
+        self.start_job(cx);
     }
 
-    fn start_order(&mut self, cx: &mut Context<Self>) {
-        if self.order_job_active || !self.order_waiting {
-            return;
-        }
-        self.order_job_active = true;
-        let revision = self.order_rev;
-        let rows = self.rows.clone();
-        let indexed = self.haystack.len() == rows.len();
-        let text = self.haystack.clone();
-        let titles = self.playing_rows.titles.clone();
-        let filter = self.filter.clone();
-        let fields = self.prepared_fields.clone();
-        let sort = self.sort_query().map(|(col, desc, numeric)| (col.clone(), desc, numeric));
+    /// Start the background work the list asks for, if any, and repaint.
+    fn start_job(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let Some(job) = self.list.take_job() else { return };
         cx.spawn(async move |this, cx| {
-            let (index, order) = cx.background_executor().spawn(async move {
-                let index = (!indexed).then(|| Self::index(&rows));
-                let text = index.as_ref().map_or(&text, |(new, _, _)| new);
-                let q = Query { filter: &filter, fields: &fields, sort: sort.as_ref().map(|(col, d, n)| (col, *d, *n)) };
-                let order = projected_order(&rows, text, &q, &titles);
-                (index, order)
-            }).await;
+            let done = cx.background_executor().spawn(async move { job.run() }).await;
             let _ = this.update(cx, |this, cx| {
-                this.order_job_active = false;
-                if this.order_rev == revision {
-                    this.order_waiting = false;
-                    if let Some((text, playing, populated)) = index {
-                        this.haystack = text;
-                        this.playing_rows = playing;
-                        this.populated = populated;
-                        this.selected.rows_replaced(&this.rows);
-                    }
-                    this.order = order;
-                    let titles = std::mem::take(&mut this.pending_titles);
-                    this.set_rows_playing(&titles, cx);
-                    if let Some(place) = this.select_after_prepare.take() {
+                if this.list.finish(done) {
+                    if let Some(place) = this.list.select_after.take() {
                         this.select_displayed_index(place, cx);
                     }
-                    cx.notify();
+                    cx.emit(TableEvent::Narrowed);
                 }
-                this.start_order(cx);
+                this.start_job(cx);
             });
-        }).detach();
+        })
+        .detach();
     }
 
     /// New Now Playing texts for rows, by address: `(url, text)`, the last text for an address wins. Only the rows that
     /// carry another text are touched: their search text is made again and, when the list is sorted by Now Playing,
     /// each is moved to its new place. Nothing else is rebuilt, so a song change on a long list costs next to nothing.
     pub fn set_rows_playing(&mut self, patches: &[(String, String)], cx: &mut Context<Self>) {
-        if patches.is_empty() {
-            return;
-        }
-        if self.order_waiting {
-            for (url, title) in patches {
-                if let Some((_, old)) = self.pending_titles.iter_mut().find(|(saved, _)| saved == url) {
-                    old.clone_from(title);
-                } else {
-                    self.pending_titles.push((url.clone(), title.clone()));
-                }
-            }
-            return;
-        }
-        let sort = self.sort.as_ref().map(|(col, desc)| (col, *desc, self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric)));
-        let query = Query { filter: &self.filter, fields: &self.prepared_fields, sort };
-        match self.playing_rows.patch(&self.rows, Arc::make_mut(&mut self.haystack).as_mut_slice(), &mut self.order, &mut self.populated, &query, patches) {
+        match self.list.patch_playing(patches) {
             Patched::Nothing => {}
             Patched::Cells => cx.notify(),
-            Patched::Order => self.rebuild(cx),
+            Patched::Order => self.start_job(cx),
         }
     }
 
     /// `(displayed rows, all rows)`.
     pub fn counts(&self) -> (usize, usize) {
-        (self.order.len(), self.rows.len())
+        (self.list.order.len(), self.list.rows.len())
     }
 
     pub fn displayed(&self) -> usize {
-        self.order.len()
+        self.list.order.len()
     }
 
     pub fn total(&self) -> usize {
-        self.rows.len()
+        self.list.rows.len()
     }
 
     /// The selected station, or None when there is none or the list as shown does not hold it.
     pub fn selected_row(&self) -> Option<Row> {
-        let query = Query { filter: &self.filter, fields: &self.prepared_fields, sort: None };
-        let at = shown_selection(&self.selected, &self.rows, &self.haystack, &self.playing_rows, &query)?;
-        Some(self.playing_rows.get(&self.rows, at).into_owned())
+        let list = &self.list;
+        let at = shown_selection(&list.selected, &list.rows, &list.index.haystack, &list.index.playing, &list.narrow.query())?;
+        Some(list.index.playing.get(&list.rows, at).into_owned())
     }
 
     pub fn select_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
-        self.selected.set(url, &self.rows);
+        self.list.select_after = None;
+        self.list.selected.set(url, &self.list.rows);
         cx.emit(TableEvent::Selected(self.selected_row()));
         cx.notify();
     }
 
     /// The selected address, even when that row has just left the list.
     pub fn selected_url(&self) -> Option<&str> {
-        self.selected.url()
+        self.list.selected.url()
     }
 
     /// Where this address sits in the list as shown, after the sort and the filter.
     pub fn displayed_index(&self, url: &str) -> Option<usize> {
-        self.order.iter().position(|&i| self.rows.get(i as usize).is_some_and(|r| r.url == url))
+        self.list.order.iter().position(|&i| self.list.rows.get(i as usize).is_some_and(|r| r.url == url))
     }
 
     /// Select the station that took the place of a removed row, or the last one when that place is gone.
     pub fn select_displayed_index(&mut self, old_place: usize, cx: &mut Context<Self>) {
-        if self.order_waiting && self.order.is_empty() {
-            self.select_after_prepare = Some(old_place);
+        if self.list.waiting {
+            self.list.select_after = Some(old_place);
             return;
         }
-        let Some(i) = place_after_removal(old_place, self.order.len()) else {
+        let Some(i) = place_after_removal(old_place, self.list.order.len()) else {
             self.select_url(None, cx);
             return;
         };
-        let url = self.rows.get(self.order[i] as usize).map(|r| r.url.clone());
+        let url = self.list.rows.get(self.list.order[i] as usize).map(|r| r.url.clone());
         self.select_url(url, cx);
     }
 
     fn visible(&self) -> Vec<ColumnDef> {
-        visible_columns(&self.columns, self.feed_cols.as_deref(), &self.visible_cols, &self.hidden_extra, &self.extra, self.offered.as_deref(), &|c| self.populated.has(c))
+        visible_columns(&self.columns, self.feed_cols.as_deref(), &self.visible_cols, &self.hidden_extra, &self.extra, self.offered.as_deref(), &|c| self.list.has(c))
     }
 
     fn cell(&self, r: &Row, c: &Col) -> String {
@@ -1274,11 +1377,11 @@ impl StationTable {
         let n_typed = self.typed.chars().count();
         let repeated = n_typed > 1 && self.typed.chars().all(|c| Some(c) == first);
         let prefix: String = if repeated { first.into_iter().collect() } else { self.typed.clone() };
-        let n = self.order.len();
+        let n = self.list.order.len();
         if n == 0 {
             return;
         }
-        let cur = self.selected.index(&self.rows).and_then(|idx| self.order.iter().position(|&i| i == idx as u32));
+        let cur = self.selected_place();
         // a first or repeated letter looks after the selected row; a longer prefix may stay on it
         let start = match cur {
             None => 0,
@@ -1286,12 +1389,18 @@ impl StationTable {
             Some(i) => i,
         };
         let col = self.find_col.clone();
-        let hit = (0..n).map(|k| (start + k) % n).find(|vi| Self::match_text(&self.playing_rows.get(&self.rows, self.order[*vi] as usize), &col).starts_with(&prefix));
+        let hit = (0..n).map(|k| (start + k) % n).find(|vi| Self::match_text(&self.list.index.playing.get(&self.list.rows, self.list.order[*vi] as usize), &col).starts_with(&prefix));
         if let Some(vi) = hit {
-            let url = self.rows[self.order[vi] as usize].url.clone();
+            let url = self.list.rows[self.list.order[vi] as usize].url.clone();
             self.select_url(Some(url), cx);
             self.scroll.scroll_to_item(vi, ScrollStrategy::Nearest);
         }
+    }
+
+    /// Where the selected row is in the list as shown.
+    fn selected_place(&self) -> Option<usize> {
+        let idx = self.list.selected.index(&self.list.rows)?;
+        self.list.order.iter().position(|&i| i == idx as u32)
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1300,11 +1409,10 @@ impl StationTable {
 
     /// Moves the selection by `delta` rows; false when it stayed on the row it was on.
     fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) -> bool {
-        let cur = self.selected.index(&self.rows).and_then(|idx| self.order.iter().position(|&i| i == idx as u32));
-        let Some((next, moved)) = step_index(cur, self.order.len(), delta) else {
+        let Some((next, moved)) = step_index(self.selected_place(), self.list.order.len(), delta) else {
             return false;
         };
-        let url = self.rows[self.order[next] as usize].url.clone();
+        let url = self.list.rows[self.list.order[next] as usize].url.clone();
         self.select_url(Some(url), cx);
         self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         moved
@@ -1317,7 +1425,7 @@ impl Render for StationTable {
         let focused = self.focus.is_focused(window);
         let cols = self.visible();
         let total_w: f32 = cols.iter().map(|c| c.width).sum();
-        let sort = self.sort.clone();
+        let sort = self.list.narrow.sort.clone();
         let last = cols.len().saturating_sub(1);
         let header_menu = self.header_menu.clone();
         // while a header is carried: which column it is, where it would land and the label that follows the mouse
@@ -1410,7 +1518,7 @@ impl Render for StationTable {
                         }
                         this.find_col = col.clone();
                         w.focus(&this.focus, cx);
-                        let next = match &this.sort {
+                        let next = match &this.list.narrow.sort {
                             Some((s, desc)) if *s == col => Some((col.clone(), !*desc)),
                             _ => Some((col.clone(), false)),
                         };
@@ -1426,18 +1534,20 @@ impl Render for StationTable {
             Some(f) => header.context_menu(move |menu, window, cx| f(menu, window, cx)).into_any_element(),
             None => header.into_any_element(),
         };
-        let count = self.order.len();
+        let count = self.list.order.len();
         let cols2 = cols.clone();
         let list = uniform_list(
             "station-rows",
             count,
             cx.processor(move |this, range: Range<usize>, _window, cx| {
                 let t = tokens(cx).clone();
+                // the list can have been swapped for a shorter one since the count was taken
                 range
+                    .filter(|vi| *vi < this.list.order.len())
                     .map(|vi| {
-                        let effective = this.playing_rows.get(&this.rows, this.order[vi] as usize);
+                        let effective = this.list.index.playing.get(&this.list.rows, this.list.order[vi] as usize);
                         let r = effective.as_ref();
-                        let selected = this.selected.url() == Some(r.url.as_str());
+                        let selected = this.list.selected.url() == Some(r.url.as_str());
                         let url = r.url.clone();
                         let row_for_click = r.clone();
                         let row_for_ctx = r.clone();

@@ -74,6 +74,8 @@ pub struct RootView {
     pub(crate) categories_w: f32,
     pub(crate) search_scope: Scope,
     pub(crate) filter_seq: u64,
+    /// A search or field filter whose counts the status line has yet to say.
+    pub(crate) match_report: Option<MatchReport>,
     /// The Fields box's filters by feed (column key, filter); they last for the session.
     pub(crate) field_filters: std::collections::HashMap<String, Vec<(String, FieldFilter)>>,
     pub(crate) font_px: f32,
@@ -331,7 +333,7 @@ impl RootView {
         let favs_seen = app.controller.deps().bookmarks.favorites();
         let theme_hook = me.clone();
         let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
-        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
+        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -581,6 +583,10 @@ impl RootView {
             TableEvent::Context(_, _) | TableEvent::Selected(_) => cx.notify(),
             TableEvent::Space => self.space_pressed(true, cx),
             TableEvent::Delete => self.delete_selected(cx),
+            TableEvent::Narrowed => {
+                self.report_matches(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -619,12 +625,20 @@ impl RootView {
         self.filter_seq += 1;
         let text = self.search.read(cx).value().to_string();
         self.table.update(cx, |t, cx| t.set_filter(&text, cx));
-        if !text.trim().is_empty() {
-            let (shown, total) = self.table.read(cx).counts();
-            let msg = if shown == 0 { "No matches in this list \u{2014} clear the filter or search this source".to_string() } else { format!("{} of {} stations", st_core::compat::thousands(shown as u64), st_core::compat::thousands(total as u64)) };
-            self.app.controller.set_status(&msg, false, None);
-        }
+        self.match_report = (!text.trim().is_empty()).then_some(MatchReport::Search);
+        self.report_matches(cx);
         cx.notify();
+    }
+
+    /// Say how many stations the last search or field filter left. A long list is narrowed away from the screen: the
+    /// counts are then read when the table says it has them (`TableEvent::Narrowed`).
+    pub(crate) fn report_matches(&mut self, cx: &mut Context<Self>) {
+        if self.table.read(cx).settling() {
+            return;
+        }
+        let Some(report) = self.match_report.take() else { return };
+        let (shown, total) = self.table.read(cx).counts();
+        self.app.controller.set_status(&match_message(report, shown, total), false, None);
     }
 
     /// Enter or the Search button: a server scope asks the provider; the loaded-list scope already filters as you type.
@@ -658,6 +672,7 @@ impl RootView {
             self.apply_filter(cx);
         } else {
             self.table.update(cx, |t, cx| t.set_filter("", cx));
+            self.match_report = None;
         }
         cx.notify();
     }
@@ -667,6 +682,7 @@ impl RootView {
         self.search.update(cx, |s, cx| s.set_value("", window, cx));
         if self.search_scope == Scope::Loaded {
             self.table.update(cx, |t, cx| t.set_filter("", cx));
+            self.match_report = None;
             self.filter_seq += 1;
         } else {
             self.app.controller.back_to_category();
@@ -1454,6 +1470,23 @@ fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
 
 #[allow(dead_code)]
 fn _row_unused(_: &Row) {}
+
+/// Which narrowing the status line still has to report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchReport {
+    Search,
+    Fields,
+}
+
+fn match_message(report: MatchReport, shown: usize, total: usize) -> String {
+    let (n, of) = (st_core::compat::thousands(shown as u64), st_core::compat::thousands(total as u64));
+    match report {
+        MatchReport::Search if shown == 0 => "No matches in this list \u{2014} clear the filter or search this source".to_string(),
+        MatchReport::Search => format!("{n} of {of} stations"),
+        MatchReport::Fields if shown == 0 => "No stations match the field filters \u{2014} right-click the feed, Fields\u{2026}, to change them".to_string(),
+        MatchReport::Fields => format!("{n} of {of} stations match the field filters"),
+    }
+}
 
 /// What the status bar says when a station is clicked: `{title}  ·  {bitrate}k {codec}  ·  {url}`, the bitrate part only
 /// when it is known. The path and an ordinary query stay. A user:password is dropped and a credential value is hidden.
