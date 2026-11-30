@@ -190,6 +190,18 @@ fn build_agent(allow_all: bool) -> ureq::Agent {
     ureq::Agent::with_parts(config, DefaultConnector::default(), GateResolver::new(allow_all))
 }
 
+/// The limits of one exchange: `$each` per wait, `$whole` from start to the last byte (the builder type has no public name).
+macro_rules! limited {
+    ($config:expr, $each:expr, $whole:expr) => {
+        $config
+            .timeout_global(Some($whole))
+            .timeout_resolve(Some($each))
+            .timeout_connect(Some($each))
+            .timeout_per_read(Some($each))
+            .timeout_per_write(Some($each))
+    };
+}
+
 fn kind_of(e: &ureq::Error) -> (&'static str, Option<NetError>) {
     use ureq::Error as E;
     match e {
@@ -256,6 +268,10 @@ impl HttpService {
         let _busy = Busy::enter(self);
         let agent = self.agent(opts.provider.as_deref().unwrap_or("-"));
         let started = Instant::now();
+        // `timeout` limits each wait (connecting, one read); the whole transfer gets twice that, ten seconds at least,
+        // and never more than the caller's deadline leaves. A body that keeps arriving is not cut off at `timeout`.
+        let total = Duration::from_secs(10).max(opts.timeout * 2);
+        let elapsed_limit = opts.deadline.map_or(total, |d| total.min(d.saturating_duration_since(started)));
         let mut url = url.to_string();
         let mut method = opts.method;
         let mut headers = opts.headers.clone();
@@ -276,10 +292,11 @@ impl HttpService {
                 full.push(if full.contains('?') { '&' } else { '?' });
                 full.push_str(&q);
             }
-            let mut timeout = opts.timeout;
-            if let Some(d) = opts.deadline {
-                timeout = timeout.min(d.saturating_duration_since(Instant::now()));
+            let remaining = elapsed_limit.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(NetError::Request(format!("Timeout fetching {}", redact_url(&url))));
             }
+            let timeout = opts.timeout.min(remaining);
             let fail = |e: ureq::Error| -> NetError {
                 let (kind, special) = kind_of(&e);
                 special.unwrap_or_else(|| NetError::Request(format!("{kind} fetching {}", redact_url(&url))))
@@ -290,14 +307,14 @@ impl HttpService {
                     for (k, v) in &headers {
                         r = r.header(k, v);
                     }
-                    r.config().timeout_global(Some(timeout)).build().call()
+                    limited!(r.config(), timeout, remaining).build().call()
                 }
                 Method::Post => {
                     let mut r = agent.post(&full);
                     for (k, v) in &headers {
                         r = r.header(k, v);
                     }
-                    let r = r.config().timeout_global(Some(timeout)).build();
+                    let r = limited!(r.config(), timeout, remaining).build();
                     if let Some(f) = &form {
                         let pairs: Vec<(&str, &str)> = f.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
                         r.send_form(pairs)
@@ -371,13 +388,6 @@ impl HttpService {
                 .iter()
                 .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
                 .collect();
-            let elapsed_limit = {
-                let base = Duration::from_secs(10).max(opts.timeout * 2);
-                match opts.deadline {
-                    Some(d) => base.min(d.saturating_duration_since(started)),
-                    None => base,
-                }
-            };
             let deflate = resp.headers().get("content-encoding").and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("deflate"));
             let raw = resp.body_mut().as_reader();
@@ -393,6 +403,8 @@ impl HttpService {
                 let n = reader.read(&mut buf).map_err(|e| {
                     if e.to_string().contains(GATE_MESSAGE) {
                         NetError::Os(GATE_MESSAGE.into())
+                    } else if started.elapsed() >= elapsed_limit {
+                        NetError::Request(format!("Timeout fetching {}", redact_url(&url)))
                     } else {
                         NetError::Request(format!("ConnectionError fetching {}", redact_url(&url)))
                     }

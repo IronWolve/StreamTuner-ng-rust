@@ -5,7 +5,7 @@
 
 use st_net::{CancelToken, HttpService, RequestOptions, StopWhen, STREAM_UA};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A larger block interval is not a title stream.
 const MAX_METAINT: usize = 256 * 1024;
@@ -137,6 +137,8 @@ pub(crate) fn stream_title_cancellable(http: &HttpService, url: &str, cancel: Op
     }
     let mut o = RequestOptions { cancel: cancel.cloned(), ..RequestOptions::default() };
     o.timeout = Duration::from_secs(8);
+    // a stream never ends by itself: the whole read is bounded, not just each wait
+    o.deadline = Some(Instant::now() + Duration::from_secs(8));
     o.max_bytes = 400_000;
     o.headers = vec![("User-Agent".into(), STREAM_UA.into()), ("Icy-MetaData".into(), "1".into())];
     o.stop_when = Some(StopWhen(Arc::new(enough)));
