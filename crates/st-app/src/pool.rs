@@ -68,7 +68,8 @@ impl Pool {
             waiting.push_back(job);
         }
         g.len += 1;
-        if !initial && g.idle == 0 && g.threads < self.max_threads.load(Ordering::SeqCst) {
+        // A worker that has been woken still counts as idle until it has the lock again, so compare with what waits.
+        if !initial && g.len > g.idle && g.threads < self.max_threads.load(Ordering::SeqCst) {
             self.spawn_locked(&mut g);
         }
         cv.notify_one();
