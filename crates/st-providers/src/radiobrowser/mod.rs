@@ -172,14 +172,14 @@ impl RadioBrowser {
             match endpoint {
                 "tags" => row.get("name").is_some(),
                 "countries" => row.get("iso_3166_1").is_some(),
-                _ => ["url", "url_resolved"].iter().any(|key| row.get(*key).and_then(Value::as_str)
-                    .is_some_and(|url| st_core::security::valid_url(url, false, false, false))),
+                // shape only: the host rejects unusable addresses row by row, and such a page may still have a next one
+                _ => ["url", "url_resolved"].iter().any(|key| row.get(*key).is_some()),
             }
         }));
         if valid {
             return Ok(value);
         }
-        if endpoint.starts_with("stations/") {
+        if endpoint == "stations" || endpoint.starts_with("stations/") {
             return Err(ProviderError::new("ValueError", "RadioBrowser returned an invalid station page", "radiobrowser::page"));
         }
         Err(ProviderError::new("ValueError", "Invalid directory response", "radiobrowser::get"))
@@ -323,12 +323,8 @@ impl Provider for RadioBrowser {
             ("limit".into(), "80".into()),
         ];
         let tags = self.get(ctx, "tags", params, None)?;
-        let list = match tags {
-            Value::Array(a) => a,
-            Value::Object(m) => {
-                if m.is_empty() { Vec::new() } else { return Err(ProviderError::new("AttributeError", "'str' object has no attribute 'get'", origin)) }
-            }
-            _ => return Err(ProviderError::new("TypeError", "tags is not iterable", origin)),
+        let Value::Array(list) = tags else {
+            return Err(ProviderError::new("TypeError", "tags is not iterable", origin));
         };
         let mut names: Vec<String> = Vec::new();
         for t in &list {
