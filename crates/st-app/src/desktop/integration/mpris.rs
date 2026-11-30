@@ -242,12 +242,14 @@ pub(super) struct Service {
 
 impl Service {
     /// Claim the player name. A second copy of the app (another data folder) gets a name of its own, as the
-    /// specification asks. `None` when there is no session bus: the media keys are then simply absent.
+    /// specification asks: a name that is taken is neither taken over nor given up when someone else asks. `None` when there is no session bus: the media keys are then simply absent.
     pub fn start(inbox: Inbox) -> Option<Service> {
         let state = State::default();
         for name in [format!("org.mpris.MediaPlayer2.{APP_ID}"), format!("org.mpris.MediaPlayer2.{APP_ID}.instance{}", std::process::id())] {
             let built = zbus::block_on(
                 Builder::session()
+                    .replace_existing_names(false)
+                    .allow_name_replacements(false)
                     .name(name.as_str())
                     .serve_at(PATH, Root { inbox: inbox.clone() })
                     .serve_at(PATH, Player { inbox: inbox.clone(), state: state.clone() })
