@@ -202,8 +202,14 @@ impl Render for StationTable {
                                     .children(icon.map(|i| gpui_kit::img(ImageSource::Render(i)).w(px(16.0)).h(px(16.0)).flex_none().object_fit(ObjectFit::Contain)))
                                     .children(mark.map(|s| div().w(px(16.0)).h(px(16.0)).flex_none().flex().items_center().justify_center().text_size(px(13.0)).child(s)))
                                     .child(div().flex_1().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text.clone()))
-                                    .tooltip(move |window, cx| clipped_tip(&text, room, window, cx));
+                                    .when(this.menu_row != Some(vi), |d| d.tooltip(move |window, cx| clipped_tip(&text, room, window, cx)));
                                 if ci + 1 == cols2.len() { cell.flex_1().min_w(px(c.width)) } else { cell.flex_none().w(px(c.width)) }
+                            }))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
+                                if !*hovered && this.menu_row == Some(vi) {
+                                    this.menu_row = None;
+                                    cx.notify();
+                                }
                             }))
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 window.focus(&this.focus, cx);
@@ -218,6 +224,8 @@ impl Render for StationTable {
                                 MouseButton::Right,
                                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                                     window.focus(&this.focus, cx);
+                                    this.menu_row = Some(vi);
+                                    cx.notify();
                                     this.select_url(Some(row_for_ctx.url.clone()), cx);
                                     cx.emit(TableEvent::Context(row_for_ctx.clone(), ev.position));
                                 }),

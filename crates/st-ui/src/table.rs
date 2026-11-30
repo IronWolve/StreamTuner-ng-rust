@@ -97,6 +97,9 @@ pub struct StationTable {
     suppress_click: bool,
     /// Where the mouse is (window x) while a header drag is on.
     drag_x: f32,
+    /// The displayed row whose right-click menu was opened: its cells offer no tooltip until the pointer leaves the row,
+    /// so a tooltip never covers the menu.
+    menu_row: Option<usize>,
     /// The saved order of the columns (all keys); columns that are created later take their place from it.
     order_hint: Vec<String>,
     menu: Option<MenuFn>,
@@ -129,6 +132,7 @@ impl StationTable {
             reorder: None,
             suppress_click: false,
             drag_x: 0.0,
+            menu_row: None,
             order_hint: Vec::new(),
             menu: None,
             header_menu: None,
