@@ -303,14 +303,16 @@ pub struct CsvImport {
     pub invalid: usize,
 }
 
-/// Parse a Favorites CSV (plan 6.6): needs a `url` column, at most 100,000 data rows (blank lines count), 256 columns
+/// Parse a Favorites CSV (plan 6.6): UTF-8, needs a `url` column, at most 100,000 data rows (blank lines count), 256 columns
 /// and 64 KiB in a kept cell.
 pub fn import_csv(bytes: &[u8]) -> std::result::Result<CsvImport, String> {
     if bytes.len() as u64 > MAX_IMPORT_BYTES {
         return Err("CSV exceeds the import size limit".into());
     }
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    // other encodings are refused whole: replacement characters would be saved for good, as a later import does not
+    // overwrite a saved station
+    let text = std::str::from_utf8(bytes).map_err(|_| "The CSV is not UTF-8; nothing was imported. Save it as UTF-8 and import it again.".to_string())?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let bounds = CsvBounds { fields: MAX_CSV_FIELDS, cell: MAX_CSV_CELL };
     let stop = |s: CsvStop| {
         match s {
