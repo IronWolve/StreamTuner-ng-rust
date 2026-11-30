@@ -789,7 +789,7 @@ impl RootView {
 
     /// A pane's heading; the pane that has the keyboard shows an accent line under it.
     fn pane_header(t: &st_ui::Tokens, text: &str, focused: bool) -> impl IntoElement {
-        div().h(px(PANE_HEADER_H)).w_full().px_2().flex().items_center().bg(t.panel2).text_color(t.text).font_weight(FontWeight::BOLD).border_b_2().border_color(if focused { t.accent } else { t.panel2 }).child(text.to_string())
+        div().h(px(PANE_HEADER_H)).w_full().px_2().flex().items_center().bg(t.panel2).text_color(t.text).font_weight(FontWeight::BOLD).border_b_2().border_color(if focused { t.focus } else { t.panel2 }).child(text.to_string())
     }
 
     fn service_row(&self, i: usize, s: &ServiceEntry, selected: bool, t: &st_ui::Tokens, cx: &mut Context<Self>) -> impl IntoElement {

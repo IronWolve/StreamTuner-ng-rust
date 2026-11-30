@@ -741,7 +741,7 @@ impl Render for SongHistoryView {
             .relative()
             .bg(t.panel)
             .border_1()
-            .border_color(if focused { t.accent } else { t.panel2 })
+            .border_color(if focused { t.focus } else { t.panel2 })
             .child(header)
             .child(div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().child(list)).child(div().flex_none().w(Scrollbar::width()).h_full()))
             .child(div().absolute().top(px(HEADER_H)).right_0().bottom_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always).viewport_from_layout()))

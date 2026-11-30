@@ -1875,7 +1875,7 @@ impl Render for StationTable {
             .flex_col()
             .bg(t.panel)
             .border_1()
-            .border_color(if focused { t.accent } else { t.panel2 })
+            .border_color(if focused { t.focus } else { t.panel2 })
             .relative()
             // a drag of a header or of a header's edge follows the mouse over the whole window, not just over the table
             .child(

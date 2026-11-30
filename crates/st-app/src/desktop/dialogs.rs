@@ -232,7 +232,7 @@ impl RootView {
                         .child(div().w_full().text_center().text_color(t.dim).child("Audio by libmpv \u{b7} built in Rust"))
                         .child(div().w_full().text_center().text_color(t.dim).child("Stations from RadioBrowser"))
                         .child(div().w_full().mt_2().flex().flex_row().justify_center().gap_1().child("Ported & reimagined by").child(div().font_weight(FontWeight::BOLD).child("IronWolve")))
-                        .child(div().w_full().flex().flex_row().justify_center().child(div().id("about-link").text_color(t.lit).hover(|h| h.underline()).cursor_pointer().child("github.com/IronWolve/StreamTuner-ng").on_click(|_, _w, cx| cx.open_url("https://github.com/IronWolve/StreamTuner-ng"))))
+                        .child(div().w_full().flex().flex_row().justify_center().child(div().id("about-link").text_color(t.link).hover(|h| h.underline()).cursor_pointer().child("github.com/IronWolve/StreamTuner-ng").on_click(|_, _w, cx| cx.open_url("https://github.com/IronWolve/StreamTuner-ng"))))
                         .into_any_element(),
                     footer: Some(buttons(vec![close_button("ab-close").into_any_element()])),
                 }
