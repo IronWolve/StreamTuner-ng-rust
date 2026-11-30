@@ -100,7 +100,13 @@ impl TuneIn {
         catmap.insert("Talk".to_string(), format!("{}Browse.ashx?c=talk", self.base));
         catmap.insert("Sports".to_string(), format!("{}Browse.ashx?c=sports", self.base));
         let mut names: Vec<String> = ["Local Radio", ALL_MUSIC, "Talk", "Sports"].iter().map(|s| s.to_string()).collect();
-        let xml = ctx.http.get_text(&format!("{}Browse.ashx?c=music", self.base), &ctx.request()).map_err(|e| ProviderError::from_net(e, "tunein::update_categories"))?;
+        let origin = "tunein::update_categories";
+        let xml = ctx.http.get_text(&format!("{}Browse.ashx?c=music", self.base), &ctx.request()).map_err(|e| ProviderError::from_net(e, origin))?;
+        // a page that is not the directory's own, or one with no genre at all, must not stand for the directory: nothing is
+        // kept, so the saved categories and lists stay and the next call asks again
+        if !is_directory_answer(&xml) {
+            return Err(ProviderError::new("ValueError", "TuneIn directory page failed", origin));
+        }
         for a in outlines(&xml, "link") {
             let text = unescape(a.get("text").copied().unwrap_or(""));
             let url = unescape(a.get("URL").copied().unwrap_or(""));
@@ -108,6 +114,9 @@ impl TuneIn {
                 catmap.insert(text.clone(), url);
                 names.push(text);
             }
+        }
+        if names.len() == 4 {
+            return Err(ProviderError::new("ValueError", "TuneIn lists no music genres", origin));
         }
         Ok(self.snap.publish("routing", generation, Routing { catmap, names }))
     }
