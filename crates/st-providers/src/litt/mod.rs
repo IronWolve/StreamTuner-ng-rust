@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy};
-use st_core::Row;
+use st_core::{ExtraColumn, ExtraKind, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use std::time::Duration;
 
@@ -56,7 +56,16 @@ impl Litt {
             }
             let text = |k: &str| o.get(k).filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
             let mut r = Row::make(&pick("name", "short_name"), &url);
-            r.homepage = "https://littlive.com/".into();
+            let site = text("web_url");
+            r.homepage = if site.starts_with("http://") || site.starts_with("https://") { site } else { "https://littlive.com/".into() };
+            r.push_extra("curator", o.get("curator_name"));
+            match o.get("tags") {
+                Some(Value::Array(tags)) => {
+                    let named: Vec<String> = tags.iter().filter(|t| t.is_string() || t.is_i64() || t.is_u64()).map(py_str).collect();
+                    r.push_extra_text("tags", named.join(", "));
+                }
+                other => r.push_extra("tags", other),
+            }
             r.genre = { let g = text("genre"); if g.is_empty() { "Other".into() } else { g } };
             r.description = text("description");
             r.favicon = pick("medium_logo_url", "square_logo_url");
@@ -84,6 +93,7 @@ impl Provider for Litt {
         m.icon_emoji = Some("\u{1F525}".into());
         m.category_pins = vec![ALL.into()];
         m.all_category = Some(ALL.into());
+        m.extra_columns = vec![ExtraColumn::new("Curator", "curator", ExtraKind::Text, true), ExtraColumn::new("Tags", "tags", ExtraKind::Text, true)];
         m
     }
 

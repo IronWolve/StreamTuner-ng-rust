@@ -226,6 +226,12 @@ impl IHeart {
             if let Some(n) = o.get("cume").and_then(Value::as_i64).filter(|n| *n > 0) {
                 r.extra.push(("audience".into(), ExtraValue::Int(n)));
             }
+            r.push_extra("call_letters", o.get("callLetters"));
+            r.push_extra("station_format", o.get("format"));
+            r.push_extra("owner", o.get("provider"));
+            let genres: Vec<String> = o.get("genres").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.get("name").filter(|n| py_truthy(n)).map(py_str)).collect();
+            r.push_extra_text("genres", genres.join(", "));
+            r.push_extra("site", o.get("website"));
             out.push(r);
         }
         Ok(out)
@@ -255,6 +261,11 @@ impl Provider for IHeart {
             ExtraColumn { label: "Band".into(), key: "band".into(), kind: ExtraKind::Text, shown: false },
             ExtraColumn { label: "Audience".into(), key: "audience".into(), kind: ExtraKind::Int, shown: true },
             ExtraColumn { label: "Tagline".into(), key: "tagline".into(), kind: ExtraKind::Text, shown: false },
+            ExtraColumn::new("Call letters", "call_letters", ExtraKind::Text, true),
+            ExtraColumn::new("Station format", "station_format", ExtraKind::Text, false),
+            ExtraColumn::new("Owner", "owner", ExtraKind::Text, false),
+            ExtraColumn::new("Genres", "genres", ExtraKind::Text, false),
+            ExtraColumn::new("Station site", "site", ExtraKind::Text, false),
         ];
         m
     }

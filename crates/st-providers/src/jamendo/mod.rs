@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy};
-use st_core::Row;
+use st_core::{ExtraColumn, ExtraKind, Row};
 use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use st_net::NetError;
 use std::time::Duration;
@@ -50,6 +50,7 @@ impl Provider for Jamendo {
         m.homepage = "https://www.jamendo.com/".into();
         m.priority = Priority::Standard;
         m.icon_emoji = Some("\u{1F3B5}".into());
+        m.extra_columns = vec![ExtraColumn::new("Radio ID", "radio_id", ExtraKind::Int, false), ExtraColumn::new("Type", "kind", ExtraKind::Text, false)];
         m
     }
 
@@ -110,6 +111,8 @@ impl Provider for Jamendo {
             r.favicon = first_text(rd, "image").or_else(|| first_text(res, "image")).unwrap_or_default();
             r.format = "audio/mpeg".into();
             r.listformat = "url".into();
+            r.push_extra("radio_id", rd.get("id"));
+            r.push_extra("kind", rd.get("type"));
             rows.push(r);
         }
         if !radios.is_empty() && rows.is_empty() && q.is_none() {

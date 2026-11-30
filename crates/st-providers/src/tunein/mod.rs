@@ -170,6 +170,8 @@ impl TuneIn {
             if let Some(rel) = a.get("reliability").and_then(|s| s.trim().parse::<i64>().ok()) {
                 r.extra.push(("reliability".into(), ExtraValue::Int(rel)));
             }
+            r.push_extra_text("formats", unescape(a.get("formats").copied().unwrap_or("")));
+            r.push_extra_text("tunein_id", unescape(a.get("guide_id").copied().unwrap_or("")));
             c.rows.push(r);
         }
         let links = outlines(&xml, "link");
@@ -243,7 +245,11 @@ impl Provider for TuneIn {
         m.all_category = Some(ALL_MUSIC.into());
         m.overlapping_pages = true;
         m.overrides_page = true;
-        m.extra_columns = vec![ExtraColumn { label: "Reliability".into(), key: "reliability".into(), kind: ExtraKind::Int, shown: false }];
+        m.extra_columns = vec![
+            ExtraColumn::new("Reliability", "reliability", ExtraKind::Int, false),
+            ExtraColumn::new("Formats", "formats", ExtraKind::Text, false),
+            ExtraColumn::new("TuneIn ID", "tunein_id", ExtraKind::Text, false),
+        ];
         m
     }
 

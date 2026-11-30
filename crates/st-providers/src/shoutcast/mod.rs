@@ -13,7 +13,7 @@
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy};
 use st_core::urlparse::unquote;
-use st_core::{to_count, Row};
+use st_core::{to_count, ExtraColumn, ExtraKind, Row};
 use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots, SortSpec};
 use st_net::{Method, NetError, BROWSER_UA};
 use std::collections::HashSet;
@@ -139,6 +139,9 @@ impl Shoutcast {
                 Some(_) => String::new(),
             };
             r.listformat = "pls".into();
+            r.push_extra("shoutcast_id", Some(id));
+            let aac = ["IsAACEnabled", "AACEnabled"].iter().any(|k| o.get(*k).is_some_and(py_truthy));
+            r.push_extra_text("aac", if aac { "Yes" } else { "" });
             rows.push(r);
         }
         Ok(rows)
@@ -212,6 +215,7 @@ impl Provider for Shoutcast {
         m.page_size = Some(600);
         m.overlapping_pages = true;
         m.overrides_page = true;
+        m.extra_columns = vec![ExtraColumn::new("Shoutcast ID", "shoutcast_id", ExtraKind::Int, false), ExtraColumn::new("AAC", "aac", ExtraKind::Text, false)];
         m
     }
 

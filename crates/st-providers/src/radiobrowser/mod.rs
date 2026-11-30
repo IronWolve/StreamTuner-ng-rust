@@ -239,6 +239,13 @@ impl RadioBrowser {
         out
     }
 
+    /// `2026-11-06T18:02:59Z` -> `2026-11-06`.
+    fn date(value: Option<&Value>) -> String {
+        let text = value.and_then(Value::as_str).unwrap_or("");
+        let day = text.get(..10).filter(|d| d.bytes().enumerate().all(|(i, b)| if matches!(i, 4 | 7) { b == b'-' } else { b.is_ascii_digit() }));
+        day.unwrap_or("").to_string()
+    }
+
     fn map(data: &[Value]) -> Vec<Row> {
         let mut rows = Vec::with_capacity(data.len());
         for s in data {
@@ -275,6 +282,12 @@ impl RadioBrowser {
             }
             if let Some(n) = o.get("clicktrend").and_then(Value::as_i64) {
                 r.extra.push(("trend".into(), ExtraValue::Int(n)));
+            }
+            r.push_extra_text("changed", Self::date(o.get("lastchangetime_iso8601")));
+            r.push_extra_text("last_click", Self::date(o.get("clicktimestamp_iso8601")));
+            r.push_extra_text("hls", if o.get("hls").is_some_and(py_truthy) { "Yes" } else { "" });
+            if let (Some(lat), Some(lon)) = (o.get("geo_lat").and_then(Value::as_f64), o.get("geo_long").and_then(Value::as_f64)) {
+                r.push_extra_text("location", format!("{lat:.3}, {lon:.3}"));
             }
             rows.push(r);
         }
@@ -319,6 +332,10 @@ impl Provider for RadioBrowser {
             ExtraColumn { label: "Country code".into(), key: "countrycode".into(), kind: ExtraKind::Text, shown: false },
             ExtraColumn { label: "Trend".into(), key: "trend".into(), kind: ExtraKind::Int, shown: false },
             ExtraColumn { label: "Last checked".into(), key: "lastcheck".into(), kind: ExtraKind::Date, shown: false },
+            ExtraColumn::new("Changed", "changed", ExtraKind::Date, false),
+            ExtraColumn::new("Last click", "last_click", ExtraKind::Date, false),
+            ExtraColumn::new("HLS", "hls", ExtraKind::Text, false),
+            ExtraColumn::new("Location", "location", ExtraKind::Text, false),
         ];
         m
     }

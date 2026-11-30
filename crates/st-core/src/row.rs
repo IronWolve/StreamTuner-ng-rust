@@ -51,6 +51,12 @@ impl ExtraValue {
     }
 }
 
+impl ExtraColumn {
+    pub fn new(label: &str, key: &str, kind: ExtraKind, shown: bool) -> ExtraColumn {
+        ExtraColumn { label: label.into(), key: key.into(), kind, shown }
+    }
+}
+
 /// A normalised station row. Field order of `to_value` is the stored order.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Row {
@@ -75,6 +81,29 @@ impl Row {
     /// The provider row builder (`make_row`): `listformat` defaults to `pls`.
     pub fn make(title: &str, url: &str) -> Row {
         Row { title: compat::strip(title).to_string(), url: compat::strip(url).to_string(), listformat: "pls".into(), ..Row::default() }
+    }
+
+    /// Add one of the feed's own fields as the directory sent it. Nothing is added for a missing or empty value; the
+    /// host then converts it to the kind the column declares.
+    pub fn push_extra(&mut self, key: &str, value: Option<&Value>) {
+        let value = match value {
+            Some(Value::String(s)) if !s.is_empty() => ExtraValue::Text(s.clone()),
+            Some(Value::Number(n)) => match (n.as_i64(), n.as_f64()) {
+                (Some(i), _) => ExtraValue::Int(i),
+                (None, Some(f)) => ExtraValue::Float(f),
+                _ => return,
+            },
+            Some(Value::Bool(b)) => ExtraValue::Int(i64::from(*b)),
+            _ => return,
+        };
+        self.extra.push((key.into(), value));
+    }
+
+    pub fn push_extra_text(&mut self, key: &str, text: impl Into<String>) {
+        let text = text.into();
+        if !text.is_empty() {
+            self.extra.push((key.into(), ExtraValue::Text(text)));
+        }
     }
 
     pub fn to_value(&self) -> Value {

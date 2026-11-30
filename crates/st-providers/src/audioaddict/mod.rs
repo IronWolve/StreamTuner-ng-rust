@@ -14,7 +14,7 @@ use serde_json::Value;
 use st_core::compat::{py_truthy, strip};
 use st_core::security::valid_url;
 use st_core::urlparse::{quote, urlsplit};
-use st_core::Row;
+use st_core::{ExtraColumn, ExtraKind, Row};
 use st_host::{fan_out, CallContext, OptionSpec, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -97,6 +97,15 @@ impl AudioAddict {
             r.favicon = fav;
             r.format = "audio/aac".into();
             r.listformat = "url".into();
+            r.push_extra("director", c.get("channel_director"));
+            let artists = c.get("artists").and_then(Value::as_array).into_iter().flatten().take(5);
+            let names: Vec<String> = artists.filter_map(|a| a.get("name").filter(|n| py_truthy(n)).map(st_core::compat::py_str)).collect();
+            r.push_extra_text("artists", names.join(", "));
+            for (field, column) in [("created_at", "added"), ("updated_at", "updated")] {
+                let day = c.get(field).and_then(Value::as_str).map(|t| st_core::compat::cut(t, 10)).unwrap_or_default();
+                r.push_extra_text(column, day);
+            }
+            r.push_extra_text("channel_key", key);
             rows.push(r);
         }
         Ok(rows)
@@ -120,6 +129,13 @@ impl Provider for AudioAddict {
         m.needs_resolve = true;
         m.category_sort = false;
         m.icon_emoji = Some("\u{1F39A}".into());
+        m.extra_columns = vec![
+            ExtraColumn::new("Director", "director", ExtraKind::Text, true),
+            ExtraColumn::new("Top artists", "artists", ExtraKind::Text, true),
+            ExtraColumn::new("Added", "added", ExtraKind::Date, false),
+            ExtraColumn::new("Updated", "updated", ExtraKind::Date, false),
+            ExtraColumn::new("Channel key", "channel_key", ExtraKind::Text, false),
+        ];
         m.options_spec = vec![
             OptionSpec::Choice {
                 key: "audioaddict_quality".into(),
