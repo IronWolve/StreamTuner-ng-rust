@@ -8,6 +8,9 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{Select, SelectEvent, SelectState};
+use gpui_kit::component::IndexPath;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
@@ -32,7 +35,8 @@ pub struct OptionsView {
     key_shown: bool,
     key_dirty: bool,
     key_msg: String,
-    fonts: Vec<String>,
+    /// The installed fonts, in a list that narrows as a name is typed.
+    font: Entity<SelectState<SearchableVec<String>>>,
     dim: Entity<SliderState>,
     threads: Entity<SliderState>,
     buffer: Entity<SliderState>,
@@ -145,6 +149,19 @@ impl OptionsView {
         fonts.retain(|f| !f.starts_with('.') && st_theme::valid_font_family(f));
         fonts.sort_by_key(|f| f.to_lowercase());
         fonts.dedup();
+        let family = settings.get_str("app_font_family", "");
+        let chosen = fonts.iter().position(|f| *f == family).map(|i| IndexPath::default().row(i));
+        let font = cx.new(|cx| SelectState::new(SearchableVec::new(fonts), chosen, window, cx).searchable(true));
+        cx.subscribe(&font, |this, _s, ev: &SelectEvent<SearchableVec<String>>, cx| {
+            let SelectEvent::Confirm(Some(name)) = ev else { return };
+            let name = name.clone();
+            this.root.update(cx, |r, cx| {
+                r.put("app_font_family", Value::String(name));
+                r.reapply_appearance(cx);
+            });
+            cx.notify();
+        })
+        .detach();
         let (dim_v, thr_v) = (settings.get_int("wallpaper_dim", 35) as f32, settings.get_int("io_threads", 4).clamp(4, 20) as f32);
         let dim = cx.new(|_| SliderState::new().min(0.0).max(90.0).step(1.0).default_value(dim_v));
         cx.subscribe(&dim, |this, _s, ev: &SliderEvent, cx| {
@@ -212,7 +229,7 @@ impl OptionsView {
         .detach();
         // the listen key is saved when the window goes, however it is closed
         cx.on_release(|this, cx| this.flush_key(cx)).detach();
-        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, buffer, scroll: Default::default(), usage: None, usage_seq: 0 }
+        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), font, dim, threads, buffer, scroll: Default::default(), usage: None, usage_seq: 0 }
     }
 
     /// Measure the data folder on a background thread and show the result when it is back. A newer request supersedes an
@@ -352,18 +369,19 @@ impl OptionsView {
 
     fn themes_tab(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let (root, me) = (self.root.clone(), cx.entity());
-        let (themes, cur, settings, themes_dir) = {
+        let (cur_label, cur, settings, themes_dir) = {
             let r = root.read(cx);
-            (r.themes.clone(), r.theme_id.clone(), r.app.controller.deps().settings.clone(), r.app.themes_dir.clone())
+            (r.themes.iter().find(|x| x.id == r.theme_id).map(theme_label).unwrap_or_default(), r.theme_id.clone(), r.app.controller.deps().settings.clone(), r.app.themes_dir.clone())
         };
-        let cur_label = themes.iter().find(|x| x.id == cur).map(theme_label).unwrap_or_default();
         let theme_btn = {
-            let (root, me, themes, cur) = (root.clone(), me.clone(), themes.clone(), cur.clone());
-            Button::new("opt-theme").label(cur_label).dropdown_menu(move |menu: PopupMenu, w, _cx| {
+            let (root, me, cur) = (root.clone(), me.clone(), cur.clone());
+            Button::new("opt-theme").label(cur_label).dropdown_menu(move |menu: PopupMenu, w, cx| {
                 let mut menu = menu.scrollable(true).max_h(px(list_max(w)));
-                for th in &themes {
-                    let (id, root, me) = (th.id.clone(), root.clone(), me.clone());
-                    menu = menu.item(PopupMenuItem::new(theme_label(th)).checked(cur == th.id).on_click(move |_e, _w, cx| {
+                // read when the list opens, not on every paint of the tab
+                let themes: Vec<(String, String)> = root.read(cx).themes.iter().map(|th| (th.id.clone(), theme_label(th))).collect();
+                for (id, label) in themes {
+                    let (checked, root, me) = (cur == id, root.clone(), me.clone());
+                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(move |_e, _w, cx| {
                         root.update(cx, |r, cx| r.set_theme(&id, cx));
                         me.update(cx, |_, cx| cx.notify());
                     }));
@@ -408,27 +426,8 @@ impl OptionsView {
                 r3.update(cx, |_, cx| cx.reveal_path(&dir_open));
             })));
         // font
-        let family = settings.get_str("app_font_family", "");
         let size = settings.get_int("app_font_size", 14).clamp(8, 28);
-        let font_btn = {
-            let (root, me) = (root.clone(), me.clone());
-            let fonts = self.fonts.clone();
-            let family = family.clone();
-            Button::new("opt-font").label(if family.is_empty() { "System default".to_string() } else { family.clone() }).dropdown_menu(move |menu: PopupMenu, w, _cx| {
-                let mut menu = menu.scrollable(true).max_h(px(list_max(w)));
-                for f in &fonts {
-                    let (name, root, me) = (f.clone(), root.clone(), me.clone());
-                    menu = menu.item(PopupMenuItem::new(f.clone()).checked(family == *f).on_click(move |_e, _w, cx| {
-                        root.update(cx, |r, cx| {
-                            r.put("app_font_family", Value::String(name.clone()));
-                            r.reapply_appearance(cx);
-                        });
-                        me.update(cx, |_, cx| cx.notify());
-                    }));
-                }
-                menu
-            })
-        };
+        let font_btn = div().w(px(260.0)).child(Select::new(&self.font).placeholder("System default").menu_max_h(px(360.0)));
         let step = |id: &'static str, label: &'static str, delta: i64, cx: &mut Context<Self>| {
             Button::new(id).label(label).small().on_click(cx.listener(move |this, _e, _w, cx| {
                 this.root.update(cx, |r, cx| {
@@ -439,7 +438,8 @@ impl OptionsView {
                 cx.notify();
             }))
         };
-        let reset = Button::new("font-reset").label("System default").on_click(cx.listener(|this, _e, _w, cx| {
+        let reset = Button::new("font-reset").label("System default").on_click(cx.listener(|this, _e, window, cx| {
+            this.font.update(cx, |f, cx| f.set_selected_index(None, window, cx));
             this.root.update(cx, |r, cx| {
                 r.put("app_font_family", Value::String(String::new()));
                 r.put("app_font_size", json!(14));
