@@ -1,6 +1,7 @@
 //! The right-click menu of a station: one builder for a row of the table and for the station in the player bar, so the
 //! items the two share cannot drift apart.
 
+use super::actions::{delete_from, DeleteFrom};
 use super::{menus, songs_ui, RootView};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::prelude::*;
@@ -98,7 +99,9 @@ fn table_menu(menu: PopupMenu, me: &Me, row: &Row, song: &str, window: &mut Wind
         menu = menu.item(copy_song_item("Copy song", me, row, song));
     }
     menu = about_items(search_items(menu, row, song), me, row);
-    if me.read(cx).app.controller.view.current_service.as_deref() == Some("local") {
+    let view = &me.read(cx).app.controller.view;
+    // search results shown from Local are stations of other lists: the same rule as the Delete key
+    if delete_from(view.current_service.as_deref(), view.current_category.as_deref(), view.in_search) == Some(DeleteFrom::Local) {
         menu = menu.separator().item(act("Remove from Local", me, row, |t, row, _w, _cx| t.app.controller.remove_local(&row.url)));
     }
     // choose the fields for this feed

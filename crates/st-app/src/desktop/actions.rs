@@ -226,14 +226,14 @@ fn selected_row_text(r: &Row) -> String {
 
 /// The saved list the Delete key takes a station out of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeleteFrom {
+pub(super) enum DeleteFrom {
     Local,
     Favorites,
 }
 
 /// Delete acts only while the saved list itself is on screen: Local, or the Favorites category. The results of a
 /// search started from there are stations of other lists, and History is left alone.
-fn delete_from(service: Option<&str>, category: Option<&str>, in_search: bool) -> Option<DeleteFrom> {
+pub(super) fn delete_from(service: Option<&str>, category: Option<&str>, in_search: bool) -> Option<DeleteFrom> {
     if in_search {
         return None;
     }
