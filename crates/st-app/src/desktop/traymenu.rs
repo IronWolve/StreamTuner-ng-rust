@@ -2,10 +2,12 @@
 //! picture: a rounded panel, a wrapping header (the song, the station and the stream, or "Not playing"), then the
 //! transport row, mute, Favorites, Show and Quit. While a station plays, Stop stays highlighted and "Favorite this
 //! station" is offered. While it is stopped, the transport row is Play or "Play last station", and a muted stream
-//! says Unmute in red. A second popup lists the first 25 favourites. A popup closes when it and its sibling lose the
-//! focus, on Escape and after a pick. `--tray-menu-demo` holds both cards open so a capture can show them together.
+//! says Unmute in red. A second popup lists the first 25 favourites. A popup stays on the usable area of the screen
+//! that was clicked and scrolls when it is taller than that. It closes when it and its sibling lose the focus, on
+//! Escape and after a pick. `--tray-menu-demo` holds both cards open so a capture can show them together.
 
-use super::integration::{clip60, FavoriteEntry, Queue, UiEvent};
+use super::integration::{self, clip60, FavoriteEntry, Queue, UiEvent};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_core::identity::APP_NAME;
@@ -170,6 +172,8 @@ pub(crate) struct Look {
     pub font_px: f32,
     pub ratio: f32,
     pub queue: Queue,
+    /// The screen that was clicked, where the system says which; else the one the click's point lies on.
+    pub screen: Option<DisplayId>,
 }
 
 /// The windows of one open tray menu, so that they can close together.
@@ -277,19 +281,35 @@ fn header_height(lines: usize, subtitle: bool, info: bool, title_px: f32, row_px
     h + 8.0
 }
 
-/// Where a popup of this size goes for a click at `anchor`: below and right of it, flipped to the other side where it
-/// would leave the screen the click is on.
-fn place(anchor: Point<Pixels>, size: Size<Pixels>, cx: &App) -> Point<Pixels> {
-    let screen = cx.displays().into_iter().map(|d| d.bounds()).find(|b| b.contains(&anchor)).or_else(|| cx.primary_display().map(|d| d.bounds()));
-    let Some(b) = screen else { return anchor };
+/// Where a popup of this size goes for a click at `anchor` on a screen whose usable area is `area`: below and right of
+/// the click, flipped to the other side where it would leave the area, and never outside it. A popup taller or wider
+/// than the area is cut to it.
+fn fit_popup(anchor: Point<Pixels>, want: Size<Pixels>, area: Bounds<Pixels>) -> Bounds<Pixels> {
+    let size = size(want.width.min(area.size.width), want.height.min(area.size.height));
+    let (right, bottom) = (area.origin.x + area.size.width, area.origin.y + area.size.height);
     let (mut x, mut y) = (anchor.x, anchor.y);
-    if x + size.width > b.origin.x + b.size.width {
+    if x + size.width > right {
         x = anchor.x - size.width;
     }
-    if y + size.height > b.origin.y + b.size.height {
+    if y + size.height > bottom {
         y = anchor.y - size.height;
     }
-    point(x.max(b.origin.x), y.max(b.origin.y))
+    // a click on the task bar is outside the usable area
+    let origin = point(x.min(right - size.width).max(area.origin.x), y.min(bottom - size.height).max(area.origin.y));
+    Bounds { origin, size }
+}
+
+/// `fit_popup` on the screen that was clicked.
+fn place(anchor: Point<Pixels>, size: Size<Pixels>, screen: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
+    let all = cx.displays();
+    let found = screen
+        .and_then(|id| all.iter().find(|d| d.id() == id).cloned())
+        .or_else(|| all.iter().find(|d| d.bounds().contains(&anchor)).cloned())
+        .or_else(|| cx.primary_display());
+    match found {
+        Some(d) => fit_popup(anchor, size, d.visible_bounds()),
+        None => Bounds { origin: anchor, size },
+    }
 }
 
 pub(crate) struct TrayMenu {
@@ -306,6 +326,9 @@ pub(crate) struct TrayMenu {
     origin: Point<Pixels>,
     sub: Option<AnyWindowHandle>,
     header: Header,
+    scroll: ScrollHandle,
+    /// The screen is too small for the rows: they scroll.
+    scrolls: bool,
     /// A demo card stays up when another card takes the focus, so both states can be captured together.
     hold: bool,
     edge: Hsla,
@@ -346,6 +369,8 @@ impl TrayMenu {
             origin,
             sub: None,
             header,
+            scroll: ScrollHandle::new(),
+            scrolls: false,
             hold,
             edge: color(mix(panel, text, 0.14)),
             muted_color: color(mix(panel, text, 150.0 / 255.0)),
@@ -381,13 +406,15 @@ impl TrayMenu {
         let size = size(px(window_w), px(height));
         let top = BORDER_W + PAD_Y + self.header.height + self.rows[..row].iter().map(row_h).sum::<f32>();
         let want = point(self.origin.x + px(self.window_w - 1.0), self.origin.y + px(top));
-        let mut at = place(want, size, cx);
-        if at.x < want.x {
-            at.x = self.origin.x - size.width + px(1.0);
+        let mut at = place(want, size, self.look.screen, cx);
+        // no room on the right: it goes to the left of the card
+        if at.origin.x < want.x {
+            at.origin.x = self.origin.x - at.size.width + px(1.0);
         }
         let header = Header { lines: Vec::new(), subtitle: String::new(), info: String::new(), height: 0.0 };
         let (look, session, hold) = (self.look.clone(), self.session.clone(), self.hold);
-        let handle = open_popup(at, size, cx, move |cx2| cx2.new(|cx| TrayMenu::new(rows, Vec::new(), item_w, window_w, header, at, look, session, hold, cx)));
+        let scrolls = at.size.height < size.height;
+        let handle = open_popup(at, self.look.screen, cx, move |cx2| cx2.new(|cx| TrayMenu { scrolls, ..TrayMenu::new(rows, Vec::new(), item_w, window_w, header, at.origin, look, session, hold, cx) }));
         if let Some(h) = handle {
             self.sub = Some(h);
             self.session.add(h);
@@ -433,9 +460,10 @@ fn submenu_width(rows: &[Row], window: &Window, look: &Look, row_px: f32) -> f32
 }
 
 /// Open one borderless popup above the other windows. The window behind the rounded corners is clear.
-fn open_popup(origin: Point<Pixels>, size: Size<Pixels>, cx: &mut App, build: impl FnOnce(&mut App) -> Entity<TrayMenu> + 'static) -> Option<AnyWindowHandle> {
+fn open_popup(bounds: Bounds<Pixels>, screen: Option<DisplayId>, cx: &mut App, build: impl FnOnce(&mut App) -> Entity<TrayMenu> + 'static) -> Option<AnyWindowHandle> {
     let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds { origin, size })),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: screen,
         titlebar: None,
         focus: true,
         show: true,
@@ -482,10 +510,11 @@ pub(crate) fn open_main(window: &mut Window, cx: &mut App, facts: &TrayFacts, fa
     let window_w = CARD_W;
     let height = 2.0 * BORDER_W + 2.0 * PAD_Y + header.height + rows_h(&rows);
     let size = size(px(window_w), px(height));
-    let origin = place(anchor, size, cx);
+    let at = place(anchor, size, look.screen, cx);
     let session = Rc::new(Session::default());
-    let (favs, s2) = (favorites.to_vec(), session.clone());
-    if let Some(h) = open_popup(origin, size, cx, move |cx2| cx2.new(|cx| TrayMenu::new(rows, favs, item_w, window_w, header, origin, look, s2, hold, cx))) {
+    let (favs, s2, screen) = (favorites.to_vec(), session.clone(), look.screen);
+    let scrolls = at.size.height < size.height;
+    if let Some(h) = open_popup(at, screen, cx, move |cx2| cx2.new(|cx| TrayMenu { scrolls, ..TrayMenu::new(rows, favs, item_w, window_w, header, at.origin, look, s2, hold, cx) })) {
         session.add(h);
     }
     session
@@ -567,7 +596,7 @@ impl Render for TrayMenu {
                 }
             });
         }
-        div()
+        let card = div()
             .id("tray-menu")
             .key_context("TrayMenu")
             .track_focus(&self.focus)
@@ -581,7 +610,9 @@ impl Render for TrayMenu {
             .border_1()
             .border_color(self.edge)
             .rounded(px(RADIUS))
-            .overflow_hidden()
+            .overflow_x_hidden()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .px(px(PAD_X))
             .py(px(PAD_Y))
             .flex()
@@ -589,7 +620,10 @@ impl Render for TrayMenu {
             .text_color(t.text)
             .text_size(px(self.row_px))
             .when(!self.look.family.is_empty(), |d| d.font_family(self.look.family.clone()))
-            .children(children)
+            .children(children);
+        // the scroll bar says that there is more than the screen can show
+        let bar = self.scrolls.then(|| div().absolute().top(px(RADIUS)).bottom(px(RADIUS)).right(px(2.0)).w(Scrollbar::width()).child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always).viewport_from_layout()));
+        div().size_full().relative().child(card).children(bar)
     }
 }
 
@@ -604,11 +638,16 @@ pub(crate) fn demo() -> bool {
     DEMO.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// A physical screen point in the units of a screen with this scale.
+fn logical(x: i32, y: i32, scale: f32) -> Point<Pixels> {
+    point(px(x as f32 / scale), px(y as f32 / scale))
+}
+
 impl super::RootView {
     fn tray_look(&self, window: &Window, cx: &App) -> Look {
         let ratio = window.scale_factor();
         let family = self.app.controller.deps().settings.get_str("app_font_family", "");
-        Look { t: st_ui::tokens(cx).clone(), family, font_px: self.font_px, ratio, queue: self.integration.queue() }
+        Look { t: st_ui::tokens(cx).clone(), family, font_px: self.font_px, ratio, queue: self.integration.queue(), screen: None }
     }
 
     /// The card for what is playing now.
@@ -633,11 +672,19 @@ impl super::RootView {
         if let Some(old) = self.tray_menu.take() {
             old.close_all(cx);
         }
-        let ratio = window.scale_factor();
-        let look = self.tray_look(window, cx);
+        let mut look = self.tray_look(window, cx);
         let facts = self.tray_facts();
         let favs = self.tray_favorites();
-        let anchor = point(px(x as f32 / ratio), px(y as f32 / ratio));
+        // the screen under the click, with its own scale: the main window may be on another screen with another one
+        let (screen, scale) = match integration::monitor_at(x, y) {
+            Some((id, scale)) => (Some(DisplayId::new(id)), scale),
+            None => (None, window.scale_factor()),
+        };
+        look.screen = screen;
+        if screen.is_some() {
+            look.ratio = scale;
+        }
+        let anchor = logical(x, y, scale);
         self.tray_menu = Some(open_main(window, cx, &facts, &favs, look, anchor, false));
     }
 
@@ -654,8 +701,9 @@ impl super::RootView {
             muted: false,
         };
         let stopped = TrayFacts { playing: false, title: "Not playing".into(), subtitle: "Pick a station to start".into(), info: String::new(), can_resume: true, is_favorite: false, muted: true };
-        let _ = open_main(window, cx, &playing, &[], look.clone(), point(px(36.0), px(28.0)), true);
-        let _ = open_main(window, cx, &stopped, &[], look, point(px(460.0), px(28.0)), true);
+        let favs = self.tray_favorites();
+        let _ = open_main(window, cx, &playing, &favs, look.clone(), point(px(36.0), px(28.0)), true);
+        let _ = open_main(window, cx, &stopped, &favs, look, point(px(460.0), px(28.0)), true);
     }
 }
 
