@@ -326,6 +326,11 @@ impl HttpService {
                 full.push(if full.contains('?') { '&' } else { '?' });
                 full.push_str(&q);
             }
+            // On the wire: accented paths percent-encoded and international host names in their ASCII form. The address
+            // reported back stays as given.
+            if let Ok(parsed) = url::Url::parse(&full) {
+                full = parsed.into();
+            }
             let remaining = elapsed_limit.saturating_sub(started.elapsed());
             if remaining.is_zero() {
                 return Err(NetError::Request(format!("Timeout fetching {}", redact_url(&url))));
