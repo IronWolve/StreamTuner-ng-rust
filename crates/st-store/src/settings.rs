@@ -2,7 +2,7 @@
 //! Defaults live at the reading site; unknown keys survive; typed reads follow the original.
 
 use crate::error::Result;
-use crate::files::{Files, Kind, Layout};
+use crate::files::{Files, Kind, Layout, Standing};
 use crate::secrets::Secrets;
 use serde_json::{Map, Value};
 use st_core::security::{is_secret_key, MAX_STORE_BYTES};
@@ -53,6 +53,10 @@ impl Settings {
         // one on disk. A failed move leaves the key in the settings map too (it is still read from the secret store's
         // memory this session), so no later settings save can drop it.
         for (k, v) in &moved {
+            if s.secrets.contains(k) {
+                s.moved.lock().unwrap().push(k.clone());
+                continue;
+            }
             match s.secrets.set(k, v) {
                 Ok(()) => s.moved.lock().unwrap().push(k.clone()),
                 Err(e) => errors.push(format!(
@@ -144,7 +148,50 @@ impl Settings {
             };
         }
         let mut map = self.map.lock().unwrap();
+        if map.get(key) == Some(&value) && self.files.is_written("settings") && self.files.standing("settings") == Standing::Held {
+            return Ok(());
+        }
         map.insert(key.to_string(), value);
+        self.save_locked(&map)
+    }
+
+    /// Update several keys, queueing at most one `settings.json` write (and none when nothing changed).
+    pub fn set_many(&self, entries: &[(&str, Value)]) -> Result<()> {
+        let mut any_secret_moved = false;
+        let mut non_secret: Vec<(&str, &Value)> = Vec::new();
+        for (key, value) in entries {
+            if self.secrets.is_secret(key) {
+                match value {
+                    Value::String(s) => {
+                        self.secrets.set(key, s)?;
+                        if self.map.lock().unwrap().contains_key(*key) {
+                            self.moved.lock().unwrap().push((*key).to_string());
+                            any_secret_moved = true;
+                        }
+                    }
+                    _ => return Err(crate::error::StoreError::msg("Invalid credential name or value")),
+                }
+            } else {
+                non_secret.push((*key, value));
+            }
+        }
+        if any_secret_moved {
+            self.finish_moves()?;
+        }
+        if non_secret.is_empty() {
+            return Ok(());
+        }
+        let mut map = self.map.lock().unwrap();
+        let mut changed = false;
+        for (key, value) in non_secret {
+            if map.get(key) != Some(value) {
+                map.insert(key.to_string(), value.clone());
+                changed = true;
+            }
+        }
+        if !changed && self.files.is_written("settings") && self.files.standing("settings") == Standing::Held {
+            return Ok(());
+        }
         self.save_locked(&map)
     }
 
@@ -158,7 +205,9 @@ impl Settings {
 
     pub fn remove(&self, key: &str) -> Result<()> {
         let mut map = self.map.lock().unwrap();
-        map.shift_remove(key);
+        if map.shift_remove(key).is_none() {
+            return Ok(());
+        }
         self.save_locked(&map)
     }
 

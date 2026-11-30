@@ -2,19 +2,144 @@
 //! size budgets, mutations applied to memory first and rolled back when the save fails.
 
 use crate::error::{Result, StoreError};
-use crate::files::{with_schema, Files, Kind, Layout, Standing};
-use serde_json::Value;
-use st_core::compat::thousands;
-use st_core::row::{station_row, station_rows, Row};
-use st_core::security::{tokenized_url, valid_url, MAX_ROWS, MAX_STORE_BYTES};
+use crate::files::{with_schema, write_json, Files, Kind, Layout, Standing, SCHEMA};
+use serde_json::{Map, Value};
+use st_core::compat::{cut, strip, thousands};
+use st_core::row::{clean_extra, station_rows, ExtraValue, Row};
+use st_core::security::{contains_prem, redact_url, tokenized_url, valid_id, valid_url, MAX_ROWS, MAX_STORE_BYTES};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 pub const HISTORY_MAX: usize = 60;
 
+struct SerializeExtraValue<'a>(&'a ExtraValue);
+
+impl serde::Serialize for SerializeExtraValue<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        match self.0 {
+            ExtraValue::Text(s) => ser.serialize_str(s),
+            ExtraValue::Int(i) => ser.serialize_i64(*i),
+            ExtraValue::Float(f) => {
+                if f.is_finite() {
+                    ser.serialize_f64(*f)
+                } else {
+                    ser.serialize_unit()
+                }
+            }
+        }
+    }
+}
+
+struct SerializeExtra<'a>(&'a [(String, ExtraValue)]);
+
+impl serde::Serialize for SerializeExtra<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        // Match Map::insert order and last-value-wins semantics even if duplicate keys exist.
+        let mut map = ser.serialize_map(None)?;
+        for (i, (k, _)) in self.0.iter().enumerate() {
+            if self.0[..i].iter().any(|(prev, _)| prev == k) {
+                continue;
+            }
+            let (_, v) = self.0.iter().rev().find(|(other, _)| other == k).unwrap();
+            map.serialize_entry(k, &SerializeExtraValue(v))?;
+        }
+        map.end()
+    }
+}
+
+/// Zero-allocation serializer emitting the exact same JSON fields and order as `Row::to_value`.
+pub(crate) struct SerializeRow<'a>(pub &'a Row);
+
+impl serde::Serialize for SerializeRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let r = self.0;
+        let len = 13 + usize::from(!r.extra.is_empty()) + usize::from(r.source.is_some());
+        let mut map = ser.serialize_map(Some(len))?;
+        map.serialize_entry("url", &r.url)?;
+        map.serialize_entry("title", &r.title)?;
+        map.serialize_entry("genre", &r.genre)?;
+        map.serialize_entry("country", &r.country)?;
+        map.serialize_entry("format", &r.format)?;
+        map.serialize_entry("description", &r.description)?;
+        map.serialize_entry("playing", &r.playing)?;
+        map.serialize_entry("listformat", &r.listformat)?;
+        map.serialize_entry("homepage", &r.homepage)?;
+        map.serialize_entry("favicon", &r.favicon)?;
+        map.serialize_entry("bitrate", &r.bitrate)?;
+        map.serialize_entry("votes", &r.votes)?;
+        map.serialize_entry("listeners", &r.listeners)?;
+        if !r.extra.is_empty() {
+            map.serialize_entry("extra", &SerializeExtra(&r.extra))?;
+        }
+        if let Some(s) = &r.source {
+            map.serialize_entry("_source", s)?;
+        }
+        map.end()
+    }
+}
+
+pub(crate) struct SerializeRows<'a>(pub &'a [Row]);
+
+impl serde::Serialize for SerializeRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = ser.serialize_seq(Some(self.0.len()))?;
+        for row in self.0 {
+            seq.serialize_element(&SerializeRow(row))?;
+        }
+        seq.end()
+    }
+}
+
+struct BookmarksDoc<'a> {
+    favorites: &'a [Row],
+    history: &'a [Row],
+}
+
+impl serde::Serialize for BookmarksDoc<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = ser.serialize_map(Some(3))?;
+        map.serialize_entry("schema", &SCHEMA)?;
+        map.serialize_entry("favorites", &SerializeRows(self.favorites))?;
+        map.serialize_entry("history", &SerializeRows(self.history))?;
+        map.end()
+    }
+}
+
+struct LocalDoc<'a> {
+    stations: &'a [Row],
+}
+
+impl serde::Serialize for LocalDoc<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = ser.serialize_map(Some(2))?;
+        map.serialize_entry("schema", &SCHEMA)?;
+        map.serialize_entry("stations", &SerializeRows(self.stations))?;
+        map.end()
+    }
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// UTF-8 length of the compact JSON of a row plus 512.
 pub fn row_budget(row: &Row) -> u64 {
-    serde_json::to_string(&row.to_value()).map_or(512, |s| s.len() as u64) + 512
+    let mut w = CountingWriter(0);
+    let len = serde_json::to_writer(&mut w, &SerializeRow(row)).map_or(0, |()| w.0 as u64);
+    len + 512
 }
 
 fn budget_of(rows: &[Row]) -> u64 {
@@ -30,21 +155,28 @@ pub fn migrate_legacy_urls(v: &mut Value, depth: usize) -> bool {
     match v {
         Value::Object(m) => {
             for (k, x) in m.iter_mut() {
-                if k == "url" {
-                    if let Value::String(s) = x {
-                        let t = tokenized_url(s);
-                        if &t != s {
-                            *s = t;
-                            changed = true;
+                match x {
+                    Value::String(s) if k == "url" => {
+                        if contains_prem(s.as_bytes()) {
+                            let t = tokenized_url(s);
+                            if &t != s {
+                                *s = t;
+                                changed = true;
+                            }
                         }
                     }
+                    Value::Object(_) | Value::Array(_) => {
+                        changed |= migrate_legacy_urls(x, depth + 1);
+                    }
+                    _ => {}
                 }
-                changed |= migrate_legacy_urls(x, depth + 1);
             }
         }
         Value::Array(a) => {
             for x in a.iter_mut() {
-                changed |= migrate_legacy_urls(x, depth + 1);
+                if matches!(x, Value::Object(_) | Value::Array(_)) {
+                    changed |= migrate_legacy_urls(x, depth + 1);
+                }
             }
         }
         _ => {}
@@ -78,7 +210,45 @@ fn values(rows: &[Row]) -> Value {
 }
 
 fn normalise(row: &Row) -> Option<Row> {
-    station_row(&row.to_value(), false, None)
+    let url = tokenized_url(strip(&row.url));
+    if !valid_url(&url, true, false, false) {
+        return None;
+    }
+    let title_cut = cut(&row.title, 4096);
+    let title_trimmed = strip(&title_cut);
+    let title = if title_trimmed.is_empty() { redact_url(&url) } else { title_trimmed.to_string() };
+    let homepage = if valid_url(&row.homepage, false, true, false) { row.homepage.clone() } else { String::new() };
+    let favicon = if valid_url(&row.favicon, false, true, false) { row.favicon.clone() } else { String::new() };
+    let extra = if row.extra.is_empty() {
+        Vec::new()
+    } else {
+        let mut m = Map::new();
+        for (k, v) in &row.extra {
+            m.insert(k.clone(), v.to_value());
+        }
+        clean_extra(Some(&Value::Object(m)), None)
+    };
+    let mut source = row.source.as_ref().filter(|s| valid_id(s)).cloned();
+    if url.starts_with("audioaddict://") {
+        source = Some("audioaddict".into());
+    }
+    Some(Row {
+        url,
+        title,
+        genre: cut(&row.genre, 4096),
+        country: cut(&row.country, 4096),
+        format: cut(&row.format, 4096),
+        description: cut(&row.description, 4096),
+        playing: cut(&row.playing, 4096),
+        listformat: cut(&row.listformat, 4096),
+        homepage,
+        favicon,
+        bitrate: row.bitrate.min(i32::MAX as u32),
+        votes: row.votes.min(i32::MAX as u32),
+        listeners: row.listeners.min(i32::MAX as u32),
+        extra,
+        source,
+    })
 }
 
 struct BState {
@@ -160,10 +330,12 @@ impl Bookmarks {
                 thousands(MAX_STORE_BYTES)
             )));
         }
-        let (fav, hist) = (fav.clone(), hist.clone());
-        self.files.save_deferred(
+        let (fav_v, hist_v) = (fav.clone(), hist.clone());
+        let (fav_w, hist_w) = (fav.clone(), hist.clone());
+        self.files.save_streamed(
             "bookmarks",
-            move || with_schema(vec![("favorites", values(&fav)), ("history", values(&hist))]),
+            move || with_schema(vec![("favorites", values(&fav_v)), ("history", values(&hist_v))]),
+            move |w, layout| write_json(w, &BookmarksDoc { favorites: &fav_w, history: &hist_w }, layout),
             Layout::Pretty,
             MAX_STORE_BYTES,
         )
@@ -194,34 +366,62 @@ impl Bookmarks {
     /// Merge several rows (no clobber); returns how many were added.
     pub fn add_many(&self, rows: Vec<Row>) -> Result<usize> {
         assert_writable(&self.files, "bookmarks")?;
-        let mut g = self.state.lock().unwrap();
-        let mut have = g.fav_urls.clone();
-        let mut additions = Vec::new();
-        for r in rows.iter().filter_map(normalise) {
-            if have.insert(r.url.clone()) {
-                additions.push(r);
-            }
-        }
-        if additions.is_empty() {
+        let mut seen_in = HashSet::with_capacity(rows.len());
+        let normalised: Vec<Row> = rows
+            .iter()
+            .filter_map(normalise)
+            .filter(|r| seen_in.insert(r.url.clone()))
+            .collect();
+        if normalised.is_empty() {
             return Ok(0);
         }
-        if g.favorites.len() + additions.len() > MAX_ROWS {
-            return Err(StoreError::msg(format!(
-                "Favorites import would exceed {} stations; {} are already saved",
-                thousands(MAX_ROWS as u64),
-                thousands(g.favorites.len() as u64)
-            )));
+        for _ in 0..5 {
+            let (baseline_fav, fav_budget) = {
+                let g = self.state.lock().unwrap();
+                (g.favorites.clone(), g.fav_budget)
+            };
+            let mut have: HashSet<String> = baseline_fav.iter().map(|r| r.url.clone()).collect();
+            let mut additions = Vec::new();
+            for r in &normalised {
+                if have.insert(r.url.clone()) {
+                    additions.push(r.clone());
+                }
+            }
+            if additions.is_empty() {
+                return Ok(0);
+            }
+            if baseline_fav.len() + additions.len() > MAX_ROWS {
+                return Err(StoreError::msg(format!(
+                    "Favorites import would exceed {} stations; {} are already saved",
+                    thousands(MAX_ROWS as u64),
+                    thousands(baseline_fav.len() as u64)
+                )));
+            }
+            let n = additions.len();
+            let budget = fav_budget + budget_of(&additions);
+            if 4096 + budget > MAX_STORE_BYTES {
+                return Err(StoreError::msg(format!(
+                    "Favorites and History would exceed the supported {}-byte storage limit",
+                    thousands(MAX_STORE_BYTES)
+                )));
+            }
+            let mut cand = Vec::with_capacity(baseline_fav.len() + n);
+            cand.extend(baseline_fav.iter().cloned());
+            cand.extend(additions);
+            let cand = Arc::new(cand);
+
+            let mut g = self.state.lock().unwrap();
+            if !Arc::ptr_eq(&g.favorites, &baseline_fav) {
+                continue;
+            }
+            assert_writable(&self.files, "bookmarks")?;
+            self.save(&cand, budget, &g.history)?;
+            g.fav_urls = have;
+            g.favorites = cand;
+            g.fav_budget = budget;
+            return Ok(n);
         }
-        let n = additions.len();
-        let budget = g.fav_budget + budget_of(&additions);
-        let mut next = (*g.favorites).clone();
-        next.extend(additions);
-        let next = Arc::new(next);
-        self.save(&next, budget, &g.history)?;
-        g.fav_urls = have;
-        g.favorites = next;
-        g.fav_budget = budget;
-        Ok(n)
+        Err(StoreError::msg("Favorites kept changing during import; please try again."))
     }
 
     pub fn remove(&self, url: &str) -> Result<()> {
@@ -255,11 +455,43 @@ impl Bookmarks {
 
     /// Toggle; returns the new favourite state.
     pub fn toggle(&self, row: &Row) -> Result<bool> {
-        if self.is_favorite(&row.url) {
-            self.remove(&row.url)?;
+        assert_writable(&self.files, "bookmarks")?;
+        let Some(row) = normalise(row) else { return Ok(false) };
+        let mut g = self.state.lock().unwrap();
+        if g.fav_urls.contains(&row.url) {
+            let mut gone = 0u64;
+            let next: Vec<Row> = g
+                .favorites
+                .iter()
+                .filter(|r| {
+                    if r.url == row.url {
+                        gone += row_budget(r);
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .cloned()
+                .collect();
+            let budget = g.fav_budget.saturating_sub(gone);
+            let next = Arc::new(next);
+            self.save(&next, budget, &g.history)?;
+            g.fav_urls.remove(&row.url);
+            g.favorites = next;
+            g.fav_budget = budget;
             Ok(false)
         } else {
-            self.add(row)?;
+            if g.favorites.len() >= MAX_ROWS {
+                return Err(StoreError::msg(format!("Favorites supports at most {} stations", thousands(MAX_ROWS as u64))));
+            }
+            let budget = g.fav_budget + row_budget(&row);
+            let mut next = (*g.favorites).clone();
+            next.push(row.clone());
+            let next = Arc::new(next);
+            self.save(&next, budget, &g.history)?;
+            g.fav_urls.insert(row.url);
+            g.favorites = next;
+            g.fav_budget = budget;
             Ok(true)
         }
     }
@@ -298,8 +530,10 @@ impl Bookmarks {
 
     /// List view of a category; the live `playing` value is cleared and `search` filters titles.
     pub fn list(&self, category: &str, search: Option<&str>) -> Vec<Row> {
-        let g = self.state.lock().unwrap();
-        let src = if category == "History" { &g.history } else { &g.favorites };
+        let src = {
+            let g = self.state.lock().unwrap();
+            if category == "History" { g.history.clone() } else { g.favorites.clone() }
+        };
         let needle = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
         src.iter()
             .filter(|r| needle.as_ref().is_none_or(|n| r.title.to_lowercase().contains(n)))
@@ -427,8 +661,15 @@ impl LocalStations {
 
     fn save(&self, rows: &Arc<Vec<Row>>, budget: u64) -> Result<()> {
         Self::check_size(budget)?;
-        let rows = rows.clone();
-        self.files.save_deferred("local", move || with_schema(vec![("stations", values(&rows))]), Layout::Pretty, MAX_STORE_BYTES)
+        let rows_v = rows.clone();
+        let rows_w = rows.clone();
+        self.files.save_streamed(
+            "local",
+            move || with_schema(vec![("stations", values(&rows_v))]),
+            move |w, layout| write_json(w, &LocalDoc { stations: &rows_w }, layout),
+            Layout::Pretty,
+            MAX_STORE_BYTES,
+        )
     }
 
     /// Add or replace (by URL) one station; the new row moves to the end.

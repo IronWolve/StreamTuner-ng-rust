@@ -70,7 +70,10 @@ pub fn resolve(data_override: Option<&Path>, exe: &Path, env: &Env, platform: Pl
     if let Some(d) = data_override {
         return Ok(Location { dir: d.to_path_buf(), create: true, private: false });
     }
-    let exe_dir = exe.parent().ok_or_else(|| StoreError::DataFolder("Cannot find the folder of the program.".into()))?;
+    let exe_dir = exe
+        .parent()
+        .filter(|p| p.is_absolute())
+        .ok_or_else(|| StoreError::DataFolder("Cannot find the folder of the program.".into()))?;
     match platform {
         Platform::Windows => Ok(Location { dir: exe_dir.join("data"), create: true, private: false }),
         Platform::MacOs => {
@@ -82,7 +85,8 @@ pub fn resolve(data_override: Option<&Path>, exe: &Path, env: &Env, platform: Pl
         Platform::Linux => {
             let mut base = exe_dir.to_path_buf();
             if let (Some(img), Some(dir)) = (&env.appimage, &env.appdir) {
-                let inside = exe.starts_with(dir);
+                let inside = exe.starts_with(dir)
+                    || fs::canonicalize(dir).is_ok_and(|canon| exe.starts_with(&canon));
                 if img.is_absolute() && dir.is_absolute() && img.is_file() && inside {
                     if let Some(p) = img.parent() {
                         base = p.to_path_buf();
@@ -97,7 +101,8 @@ pub fn resolve(data_override: Option<&Path>, exe: &Path, env: &Env, platform: Pl
                 Some(x) if x.is_absolute() => x.clone(),
                 _ => env
                     .home
-                    .clone()
+                    .as_ref()
+                    .filter(|h| h.is_absolute())
                     .ok_or_else(|| StoreError::DataFolder("Cannot find the home folder for the data folder.".into()))?
                     .join(".local/share"),
             };

@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use st_core::security::{valid_id, MAX_ROWS, MAX_STORE_BYTES};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -66,18 +66,27 @@ struct Deferred {
     cell: OnceLock<Arc<Value>>,
 }
 
+/// A document streamed directly to disk without building a `Value` DOM unless `Files::load` reads it while queued/failed.
+struct Streamed {
+    make_value: Box<dyn Fn() -> Value + Send + Sync>,
+    write: Box<dyn Fn(&mut dyn Write, Layout) -> serde_json::Result<()> + Send + Sync>,
+    cell: OnceLock<Arc<Value>>,
+}
+
 #[derive(Clone)]
 enum Body {
     Ready(Arc<Value>),
     Deferred(Arc<Deferred>),
+    Streamed(Arc<Streamed>),
 }
 
 impl Body {
-    /// The finished value; a deferred body is built here and then remembered.
+    /// The finished value; a deferred or streamed body is built here and then remembered.
     fn value(&self) -> Arc<Value> {
         match self {
             Body::Ready(v) => v.clone(),
             Body::Deferred(d) => d.cell.get_or_init(|| Arc::new((d.make)())).clone(),
+            Body::Streamed(s) => s.cell.get_or_init(|| Arc::new((s.make_value)())).clone(),
         }
     }
 }
@@ -175,6 +184,13 @@ pub fn encode(value: &Value, layout: Layout) -> String {
     }
 }
 
+pub(crate) fn write_json(w: impl Write, value: &impl serde::Serialize, layout: Layout) -> serde_json::Result<()> {
+    match layout {
+        Layout::Pretty => serde_json::to_writer_pretty(w, value),
+        Layout::Spaced => write_spaced(w, value),
+    }
+}
+
 pub(crate) fn write_spaced(w: impl Write, value: &impl serde::Serialize) -> serde_json::Result<()> {
     use serde_json::ser::{Formatter, Serializer};
     struct Spaced;
@@ -241,6 +257,67 @@ pub fn atomic_export(target: &Path, bytes: &[u8]) -> Result<()> {
     replace_file(target, |p| OpenOptions::new().write(true).create_new(true).open(p), true, write, &mut || Ok(()))
 }
 
+#[cfg(windows)]
+const WIN_RETRY_MS: [u64; 5] = [10, 20, 40, 80, 120];
+
+#[cfg(windows)]
+fn is_transient_win_err(e: &std::io::Error) -> bool {
+    // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(windows)]
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    for delay in WIN_RETRY_MS {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_win_err(&e) => std::thread::sleep(Duration::from_millis(delay)),
+            Err(e) => return Err(e),
+        }
+    }
+    fs::rename(from, to)
+}
+
+fn read_file_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        for delay in WIN_RETRY_MS {
+            match fs::read(path) {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) if is_transient_win_err(&e) => std::thread::sleep(Duration::from_millis(delay)),
+                Err(e) => return Err(e),
+            }
+        }
+        fs::read(path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(path)
+    }
+}
+
+struct LimitedWriter<W> {
+    inner: W,
+    remaining: u64,
+    exceeded: bool,
+}
+
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            self.exceeded = true;
+            return Err(std::io::Error::other("JSON file exceeds the supported size limit"));
+        }
+        let n = self.inner.write(bytes)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn replace_file(
     target: &Path,
     open: impl FnOnce(&Path) -> std::io::Result<fs::File>,
@@ -264,6 +341,9 @@ fn replace_file(
         drop(f);
         written?;
         gate()?;
+        #[cfg(windows)]
+        rename_with_retry(&tmp, target)?;
+        #[cfg(not(windows))]
         fs::rename(&tmp, target)?;
         Ok(())
     })();
@@ -349,12 +429,18 @@ impl Files {
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {
                     self.mark_unread(name);
+                    self.protect(name);
+                    errors.push(format!(
+                        "{name}.json could not be inspected ({e}); the original file was preserved and not loaded."
+                    ));
                 }
                 return None;
             }
         };
         if meta.file_type().is_symlink() {
             self.mark_unread(name);
+            self.protect(name);
+            errors.push(format!("{name}.json is a symbolic link; it was preserved and not loaded."));
             return None;
         }
         if meta.len() > MAX_STORE_BYTES {
@@ -364,9 +450,18 @@ impl Files {
             ));
             return None;
         }
-        let Ok(bytes) = fs::read(&path) else {
-            self.mark_unread(name);
-            return None;
+        let bytes = match read_file_bytes(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.mark_unread(name);
+                if meta.file_type().is_file() {
+                    self.protect(name);
+                    errors.push(format!(
+                        "{name}.json could not be read ({e}); the original file was preserved and not loaded."
+                    ));
+                }
+                return None;
+            }
         };
         let parsed: std::result::Result<Value, _> = serde_json::from_slice(&bytes);
         let obj = match parsed {
@@ -440,6 +535,24 @@ impl Files {
         self.save_body(name, body, layout, limit)
     }
 
+    /// Like `save_deferred`, but writes directly to the output stream without materialising a `Value` DOM.
+    /// `make_value` is called only if `load` reads a queued or failed snapshot before it lands on disk.
+    pub(crate) fn save_streamed(
+        &self,
+        name: &str,
+        make_value: impl Fn() -> Value + Send + Sync + 'static,
+        write: impl Fn(&mut dyn Write, Layout) -> serde_json::Result<()> + Send + Sync + 'static,
+        layout: Layout,
+        limit: u64,
+    ) -> Result<()> {
+        let body = Body::Streamed(Arc::new(Streamed {
+            make_value: Box::new(make_value),
+            write: Box::new(write),
+            cell: OnceLock::new(),
+        }));
+        self.save_body(name, body, layout, limit)
+    }
+
     fn save_body(&self, name: &str, body: Body, layout: Layout, limit: u64) -> Result<()> {
         if !valid_id(name) {
             return Err(StoreError::msg("Invalid data file name"));
@@ -484,36 +597,61 @@ impl Files {
     }
 
     fn write_one(&self, name: &str, snap: &Snapshot) -> Result<()> {
-        let text = encode(&snap.body.value(), snap.layout);
-        if text.len() as u64 > snap.limit {
-            return Err(StoreError::msg(format!("JSON file exceeds the supported {}-byte limit", snap.limit)));
+        if self.is_protected(name) {
+            return Err(StoreError::msg(PROTECTED_REFUSAL));
         }
+        // Build Ready/Deferred bodies before opening a temp file so a deferred closure cannot hold one open.
+        let ready = match &snap.body {
+            Body::Ready(v) => Some(v.clone()),
+            Body::Deferred(d) => Some(d.cell.get_or_init(|| Arc::new((d.make)())).clone()),
+            Body::Streamed(_) => None,
+        };
         let target = self.path(name);
         let shared = self.shared.clone();
         let nm = name.to_string();
-        atomic_write(&target, text.as_bytes(), true, &mut || {
-            let mut g = shared.inner.lock().unwrap();
-            if let Ok(m) = fs::symlink_metadata(&target) {
-                if m.file_type().is_symlink() {
-                    return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
+        let limit = snap.limit;
+        let layout = snap.layout;
+        atomic_write_with(
+            &target,
+            true,
+            |file| {
+                let mut out = LimitedWriter { inner: BufWriter::new(file), remaining: limit, exceeded: false };
+                let res = match (&ready, &snap.body) {
+                    (Some(v), _) => write_json(&mut out, v.as_ref(), layout),
+                    (None, Body::Streamed(s)) => (s.write)(&mut out, layout),
+                    _ => unreachable!(),
+                };
+                if out.exceeded {
+                    return Err(StoreError::msg(format!("JSON file exceeds the supported {limit}-byte limit")));
                 }
-            }
-            if g.protected.contains(&nm) {
-                return Err(StoreError::msg(PROTECTED_REFUSAL));
-            }
-            if g.invalid.contains(&nm) && target.exists() {
-                let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-                let q = target.with_file_name(format!("{nm}.invalid-{ns}.json"));
-                fs::rename(&target, &q)?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&q, fs::Permissions::from_mode(0o600));
+                res.map_err(|e| StoreError::msg(e.to_string()))?;
+                out.flush()?;
+                Ok(())
+            },
+            &mut || {
+                let mut g = shared.inner.lock().unwrap();
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    if m.file_type().is_symlink() {
+                        return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
+                    }
                 }
-                g.invalid.remove(&nm);
-            }
-            Ok(())
-        })?;
+                if g.protected.contains(&nm) {
+                    return Err(StoreError::msg(PROTECTED_REFUSAL));
+                }
+                if g.invalid.contains(&nm) && target.exists() {
+                    let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+                    let q = target.with_file_name(format!("{nm}.invalid-{ns}.json"));
+                    fs::rename(&target, &q)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&q, fs::Permissions::from_mode(0o600));
+                    }
+                    g.invalid.remove(&nm);
+                }
+                Ok(())
+            },
+        )?;
         // the file now holds what the program holds
         self.shared.inner.lock().unwrap().unread.remove(name);
         Ok(())

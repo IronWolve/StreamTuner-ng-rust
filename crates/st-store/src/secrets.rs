@@ -24,7 +24,13 @@ pub fn check_protection(dir: &Path) -> Protection {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let probe = dir.join(format!("tmp-protect-{}.tmp", std::process::id()));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = PROBE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let probe = dir.join(format!("tmp-protect-{}-{n}-{ns}.tmp", std::process::id()));
         let r = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&probe);
         let out = match r {
             Ok(f) => {
@@ -39,7 +45,62 @@ pub fn check_protection(dir: &Path) -> Protection {
         let _ = std::fs::remove_file(&probe);
         out
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::ptr;
+
+        const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetVolumePathNameW(
+                lpsz_file_name: *const u16,
+                lpsz_volume_path_name: *mut u16,
+                cch_buffer_length: u32,
+            ) -> i32;
+            fn GetVolumeInformationW(
+                lp_root_path_name: *const u16,
+                lp_volume_name_buffer: *mut u16,
+                n_volume_name_size: u32,
+                lp_volume_serial_number: *mut u32,
+                lp_maximum_component_length: *mut u32,
+                lp_file_system_flags: *mut u32,
+                lp_file_system_name_buffer: *mut u16,
+                n_file_system_name_size: u32,
+            ) -> i32;
+        }
+
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let cap = wide.len().max(1024) + 16;
+        let Ok(cap_u32) = u32::try_from(cap) else { return Protection::Unsupported };
+        let mut root = vec![0u16; cap];
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `root` has `cap_u32` writable elements.
+        let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), root.as_mut_ptr(), cap_u32) };
+        if ok == 0 {
+            return Protection::Unsupported;
+        }
+        let mut flags: u32 = 0;
+        // SAFETY: `root` is NUL-terminated by `GetVolumePathNameW`; optional output buffers are null.
+        let ok = unsafe {
+            GetVolumeInformationW(
+                root.as_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut flags,
+                ptr::null_mut(),
+                0,
+            )
+        };
+        if ok != 0 && (flags & FILE_PERSISTENT_ACLS) != 0 {
+            Protection::Inherited
+        } else {
+            Protection::Unsupported
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         Protection::Inherited
@@ -83,6 +144,10 @@ impl Secrets {
         is_secret_key(key) || self.state.lock().unwrap().declared.contains(key)
     }
 
+    pub fn contains(&self, key: &str) -> bool {
+        self.state.lock().unwrap().values.contains_key(key)
+    }
+
     pub fn get(&self, key: &str) -> String {
         self.state.lock().unwrap().values.get(key).cloned().unwrap_or_default()
     }
@@ -93,20 +158,19 @@ impl Secrets {
         if !valid_id(key) {
             return Err(StoreError::msg("Invalid credential name or value"));
         }
-        let snapshot = {
-            let mut g = self.state.lock().unwrap();
-            g.values.insert(key.to_string(), value.to_string());
-            g.values.clone()
-        };
+        let mut g = self.state.lock().unwrap();
+        g.values.insert(key.to_string(), value.to_string());
+        g.declared.insert(key.to_string());
         if self.protection == Protection::Unsupported {
             return Err(StoreError::msg(
                 "This drive cannot keep credentials private, so the value was not saved; it stays usable until the app closes.",
             ));
         }
         let mut m = serde_json::Map::new();
-        for (k, v) in snapshot {
-            m.insert(k, Value::String(v));
+        for (k, v) in &g.values {
+            m.insert(k.clone(), Value::String(v.clone()));
         }
+        // Keep capture and admission in the same order for concurrent callers.
         self.files.save("secrets", with_schema(vec![("values", Value::Object(m))]), Layout::Pretty, MAX_STORE_BYTES)
     }
 

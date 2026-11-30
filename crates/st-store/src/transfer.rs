@@ -74,7 +74,7 @@ pub fn parse_backup(bytes: &[u8]) -> Result<BackupImport> {
         return Err(StoreError::msg("Backup exceeds the import size limit"));
     }
     let v: Value = serde_json::from_slice(bytes).map_err(|e| StoreError::msg(format!("JSONDecodeError: {e}")))?;
-    let obj = match &v {
+    let mut obj = match v {
         Value::Object(m) if m.get("app").and_then(Value::as_str) == Some(APP_ID) => m,
         _ => return Err(StoreError::msg("This is not a StreamTuner-ng backup")),
     };
@@ -86,33 +86,33 @@ pub fn parse_backup(bytes: &[u8]) -> Result<BackupImport> {
             _ => return Err(StoreError::msg("This is not a StreamTuner-ng backup")),
         }
     }
-    let settings = match obj.get("settings") {
+    let settings = match obj.shift_remove("settings") {
         None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(m)) => m.clone(),
+        Some(Value::Object(m)) => allowed_settings(&m),
         Some(_) => return Err(StoreError::msg("Backup settings must be an object")),
     };
-    let empty = Value::Object(Map::new());
-    let container = |k: &str| -> Result<Map<String, Value>> {
-        match obj.get(k).unwrap_or(&empty) {
-            Value::Null => Ok(Map::new()),
-            Value::Object(m) => Ok(m.clone()),
-            _ => Err(StoreError::msg("Backup station containers must be objects")),
+    let take_container = |obj: &mut Map<String, Value>, k: &str| -> Result<Map<String, Value>> {
+        match obj.shift_remove(k) {
+            None | Some(Value::Null) => Ok(Map::new()),
+            Some(Value::Object(m)) => Ok(m),
+            Some(_) => Err(StoreError::msg("Backup station containers must be objects")),
         }
     };
-    let (b, l) = (container("bookmarks")?, container("local")?);
+    let (mut b, mut l) = (take_container(&mut obj, "bookmarks")?, take_container(&mut obj, "local")?);
+    drop(obj);
     let fav_key = if original_format { "favourite" } else { "favorites" };
-    let list = |m: &Map<String, Value>, k: &str| -> Result<Value> {
-        match m.get(k) {
+    let take_list = |m: &mut Map<String, Value>, k: &str| -> Result<Value> {
+        match m.shift_remove(k) {
             None => Ok(Value::Array(vec![])),
-            Some(Value::Array(a)) if a.len() <= MAX_ROWS => Ok(Value::Array(a.clone())),
+            Some(Value::Array(a)) if a.len() <= MAX_ROWS => Ok(Value::Array(a)),
             Some(_) => Err(StoreError::msg("Backup station list is invalid or too large")),
         }
     };
     Ok(BackupImport {
-        settings: allowed_settings(&settings),
-        favorites: list(&b, fav_key)?,
-        history: list(&b, "history")?,
-        stations: list(&l, "stations")?,
+        settings,
+        favorites: take_list(&mut b, fav_key)?,
+        history: take_list(&mut b, "history")?,
+        stations: take_list(&mut l, "stations")?,
     })
 }
 
@@ -347,9 +347,6 @@ pub fn import_csv(bytes: &[u8]) -> std::result::Result<CsvImport, String> {
             continue;
         }
         let mut r = Row::make(&get(col("title")), &url);
-        if r.title.is_empty() {
-            r.title = url.clone();
-        }
         r.genre = get(col("genre"));
         r.country = get(col("country"));
         r.homepage = get(col("homepage"));
