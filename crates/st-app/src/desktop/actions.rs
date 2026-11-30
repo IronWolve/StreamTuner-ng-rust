@@ -111,14 +111,11 @@ impl RootView {
     /// Delete removes the selected station from Local, or from the Favorites list. History and other feeds are left alone.
     pub(super) fn delete_selected(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.table.read(cx).selected_row() else { return };
-        let service = self.app.controller.view.current_service.as_deref();
-        let category = self.app.controller.view.current_category.as_deref();
-        if service == Some(crate::list_providers::LOCAL) {
-            self.app.controller.remove_local(&row.url);
-        } else if service == Some(crate::list_providers::FAVORITES) && category == Some("Favorites") && self.app.controller.is_favorite(&row.url) {
-            self.toggle_favorite_row(&row, cx);
-        } else {
-            return;
+        let view = &self.app.controller.view;
+        match delete_from(view.current_service.as_deref(), view.current_category.as_deref(), view.in_search) {
+            Some(DeleteFrom::Local) => self.app.controller.remove_local(&row.url),
+            Some(DeleteFrom::Favorites) if self.app.controller.is_favorite(&row.url) => self.toggle_favorite_row(&row, cx),
+            _ => return,
         }
         cx.notify();
     }
@@ -227,6 +224,25 @@ fn selected_row_text(r: &Row) -> String {
     [r.title.clone(), bc, url].iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join("  \u{b7}  ")
 }
 
+/// The saved list the Delete key takes a station out of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteFrom {
+    Local,
+    Favorites,
+}
+
+/// Delete acts only while the saved list itself is on screen: Local, or the Favorites category. The results of a
+/// search started from there are stations of other lists, and History is left alone.
+fn delete_from(service: Option<&str>, category: Option<&str>, in_search: bool) -> Option<DeleteFrom> {
+    if in_search {
+        return None;
+    }
+    match (service, category) {
+        (Some(crate::list_providers::LOCAL), _) => Some(DeleteFrom::Local),
+        (Some(crate::list_providers::FAVORITES), Some("Favorites")) => Some(DeleteFrom::Favorites),
+        _ => None,
+    }
+}
 
 #[cfg(test)]
 include!("actions.tests.rs");
