@@ -152,6 +152,8 @@ enum Event {
     Cats { cgen: u64, svc: u64, cid: String, result: st_core::CallResult<CallData>, fresh: bool },
     RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64, usize)> },
     ListenerRows { token: Token, rows: Vec<Row> },
+    /// The All category with the newer category snapshots merged in, made from `base`.
+    AllUnion { token: Token, base: Arc<Vec<Row>>, rows: Vec<Row>, said: String },
     Page { token: Token, cid: String, rows: Vec<Row>, cost: usize, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool },
     Resolved { lookup: u64, row: Row, result: st_core::CallResult<CallData> },
     Transfer(transfer::TransferKind, transfer::TransferDone),
@@ -959,9 +961,7 @@ impl Controller {
             self.view.rows = rows.clone();
             self.view.rows_rev += 1;
             self.set_status(&format!("Loaded {} stations from {title}", n(rows.len())), false, None);
-            if !stamp.is_fresh() {
-                self.start_load(&cid, cat, None, true, true);
-            }
+            self.after_cached_rows(&cid, cat, stamp, format!("Loaded {{n}} stations from {title}"));
             return;
         }
         self.view.notice = format!("Loading {cat}\u{2026}");
@@ -990,6 +990,34 @@ impl Controller {
         }).is_err() {
             self.start_load(&cid, cat, None, false, true);
         }
+    }
+
+    /// A list was just shown from a cache: an old one is fetched again quietly (plan 5.2 step 2), and the All category
+    /// takes in what newer category snapshots hold (plan 5.2 item 5). `said` is the status line, `{n}` the count.
+    fn after_cached_rows(&mut self, cid: &str, cat: &str, stamp: Stamp, said: String) {
+        if self.meta(cid).and_then(|m| m.all_category).as_deref() == Some(cat) {
+            self.show_union_for_all(cid, cat, said);
+        }
+        if !stamp.is_fresh() {
+            self.bg_refresh_pair(cid, cat, true, 0);
+        }
+    }
+
+    fn show_union_for_all(&mut self, cid: &str, all: &str, said: String) {
+        let parts = self.mem.parts_for_all(cid, all);
+        if parts.len() < 2 {
+            return;
+        }
+        let token = self.next_token();
+        let tx = self.tx.clone();
+        let base = self.view.rows.clone();
+        // a full queue leaves the All snapshot alone on screen
+        let _ = self.cache.submit(0, move || {
+            let rows: Vec<Row> = MemCache::merge_parts(&parts).into_iter().take(DISPLAY_CAP).cloned().collect();
+            if rows != *base {
+                let _ = tx.send(Event::AllUnion { token, base, rows, said });
+            }
+        });
     }
 
     /// What an empty list says (plan 4.8): Favorites, History and Local have their own texts.
@@ -2193,7 +2221,7 @@ impl Controller {
     fn weight(&self, ev: &Event) -> usize {
         match ev {
             Event::Page { token, rows, .. } if self.load.as_ref().is_some_and(|l| l.token.job == token.job) => rows.len().max(1),
-            Event::RowsDisk { hit: Some((rows, _, _)), .. } | Event::ListenerRows { rows, .. } => rows.len().max(1),
+            Event::RowsDisk { hit: Some((rows, _, _)), .. } | Event::ListenerRows { rows, .. } | Event::AllUnion { rows, .. } => rows.len().max(1),
             Event::AllPage { rows, .. } => rows.len().max(1),
             Event::BgDone { rows, .. } => rows.len().max(1),
             _ => 1,
@@ -2253,7 +2281,6 @@ impl Controller {
                 if token.svc != self.svc_gen || token.view != self.view_gen {
                     return;
                 }
-                let title = self.title_of(&cid);
                 match hit.filter(|_| token.cgen == self.cache_gen) {
                     Some((rows, age, cost)) => {
                         let stamp = Stamp::aged(age);
@@ -2264,14 +2291,18 @@ impl Controller {
                         self.view.loading = false;
                         self.view.notice.clear();
                         self.set_status(&format!("Loaded {} saved stations", n(arc.len())), false, None);
-                        if !stamp.is_fresh() {
-                            self.start_load(&cid, &cat, None, true, true);
-                        }
+                        self.after_cached_rows(&cid, &cat, stamp, "Loaded {n} saved stations".into());
                     }
-                    None => {
-                        let _ = title;
-                        self.start_load(&cid, &cat, None, false, true);
-                    }
+                    None => self.start_load(&cid, &cat, None, false, true),
+                }
+            }
+            Event::AllUnion { token, base, rows, said } => {
+                // only over the very list it was made from: a refresh or another view since then wins
+                if token.svc == self.svc_gen && token.view == self.view_gen && Arc::ptr_eq(&self.view.rows, &base) {
+                    let count = n(rows.len());
+                    self.view.rows = Arc::new(rows);
+                    self.view.rows_rev += 1;
+                    self.set_status(&said.replace("{n}", &count), false, None);
                 }
             }
             Event::ListenerRows { token: _, rows } => {
