@@ -17,7 +17,7 @@ use st_core::{to_count, ExtraColumn, ExtraKind, Row};
 use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots, SortSpec};
 use st_net::{Method, NetError, BROWSER_UA};
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ID: &str = "shoutcast";
 const TOP: &str = "\u{2605} Top 500";
@@ -32,7 +32,7 @@ const GENRES: [&str; 30] = [
     "World", "Top 40", "80s", "90s",
 ];
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct GenreState {
     genres: Vec<String>,
     errors: Vec<String>,
@@ -93,28 +93,36 @@ impl Shoutcast {
     }
 
     fn genre_state(&self, ctx: &CallContext) -> ProviderResult<GenreState> {
-        let (generation, cached, current) = self.snap.read("genre_state");
-        if current {
-            if let Some(c) = cached {
-                return Ok(c);
-            }
+        if ctx.cancel.is_cancelled() {
+            return Err(ProviderError { text: "request cancelled".into(), origin: None });
         }
-        let mut o = ctx.request();
-        o.headers = Self::headers();
-        o.timeout = Duration::from_secs(15);
-        let state = match ctx.http.get_text(&format!("{}/Genre", self.base), &o) {
-            Ok(page) => {
-                let names = Self::scrape(&page);
-                if names.is_empty() {
-                    GenreState { genres: GENRES.iter().map(|s| s.to_string()).collect(), errors: vec!["Shoutcast genre list was empty; using primary genres".into()] }
-                } else {
-                    GenreState { genres: names, errors: Vec::new() }
+        if Instant::now() >= ctx.deadline {
+            return Err(ProviderError { text: "timed out".into(), origin: None });
+        }
+        self.snap.get_or_load("genre_state", ctx, || {
+            let mut o = ctx.request();
+            o.headers = Self::headers();
+            o.timeout = Duration::from_secs(15);
+            match ctx.http.get_text(&format!("{}/Genre", self.base), &o) {
+                Ok(page) => {
+                    let names = Self::scrape(&page);
+                    if names.is_empty() {
+                        Ok(GenreState {
+                            genres: GENRES.iter().map(|s| s.to_string()).collect(),
+                            errors: vec!["Shoutcast genre list was empty; using primary genres".into()],
+                        })
+                    } else {
+                        Ok(GenreState { genres: names, errors: Vec::new() })
+                    }
                 }
+                Err(NetError::Cancelled) => Err(ProviderError { text: "request cancelled".into(), origin: None }),
+                Err(NetError::Deadline) => Err(ProviderError { text: "timed out".into(), origin: None }),
+                Err(_) => Ok(GenreState {
+                    genres: GENRES.iter().map(|s| s.to_string()).collect(),
+                    errors: vec!["Shoutcast genre list request failed".into()],
+                }),
             }
-            Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
-            Err(_) => GenreState { genres: GENRES.iter().map(|s| s.to_string()).collect(), errors: vec!["Shoutcast genre list request failed".into()] },
-        };
-        Ok(self.snap.publish("genre_state", generation, state))
+        })
     }
 
     fn map(data: &Value) -> ProviderResult<Vec<Row>> {
@@ -167,7 +175,11 @@ impl Shoutcast {
                     if ctx.cancel.is_cancelled() {
                         return Err(ProviderError { text: "request cancelled".into(), origin: None });
                     }
-                    std::thread::sleep(Duration::from_millis(50));
+                    let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(ProviderError { text: "timed out".into(), origin: None });
+                    }
+                    std::thread::sleep(Duration::from_millis(50).min(remaining));
                 }
             }
             Ok((Vec::new(), Some(format!("Shoutcast genre request failed: {g}"))))

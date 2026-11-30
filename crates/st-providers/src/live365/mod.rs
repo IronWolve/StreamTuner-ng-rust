@@ -68,7 +68,7 @@ impl Live365 {
             // the sitemap lists thousands of stations; one that lists none is a changed or blocked reply, not an empty directory
             return Err(ProviderError::new("ValueError", "Live365 sitemap lists no stations", "live365::all_stations"));
         }
-        rows.sort_by_key(|r| r.title.to_lowercase());
+        rows.sort_by_cached_key(|r| r.title.to_lowercase());
         Ok(rows)
     }
 
@@ -114,7 +114,7 @@ impl Live365 {
             // not one probe got a reply: a failed load, so the saved list is not replaced by an empty one
             return Err(ProviderError::new("OSError", "No featured streams responded", "live365::featured"));
         }
-        rows.sort_by_key(|r| r.title.to_lowercase());
+        rows.sort_by_cached_key(|r| r.title.to_lowercase());
         Ok(rows)
     }
 }

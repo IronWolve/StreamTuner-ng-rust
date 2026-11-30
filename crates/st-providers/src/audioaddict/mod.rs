@@ -10,7 +10,6 @@
 //! fragment becomes `<stream>?<percent-encoded key>`.
 
 use indexmap::IndexMap;
-use regex::Regex;
 use serde_json::Value;
 use st_core::compat::{is_truthy, strip};
 use st_core::security::valid_url;
@@ -18,7 +17,7 @@ use st_core::urlparse::{quote, urlsplit};
 use st_core::{ExtraColumn, ExtraKind, Row};
 use st_host::{fan_out, CallContext, OptionSource, OptionSpec, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use std::collections::HashSet;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const ID: &str = "audioaddict";
@@ -36,6 +35,29 @@ const NETWORKS: [(&str, &str, &str); 6] = [
 
 /// How many mirrors resolved this session are remembered.
 const KEPT_ADDRESSES: usize = 512;
+
+/// `(?i)^File[1-9][0-9]*$` without regex overhead.
+fn is_file_field(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 5
+        && b[..4].eq_ignore_ascii_case(b"file")
+        && matches!(b[4], b'1'..=b'9')
+        && b[5..].iter().all(u8::is_ascii_digit)
+}
+
+/// `^prem[1-9][0-9]*\.<domain>$` without per-play regex compilation.
+fn is_premium_host(host: &str, domain: &str) -> bool {
+    let Some(rest) = host.strip_prefix("prem") else { return false };
+    let Some(num) = rest.strip_suffix(domain).and_then(|s| s.strip_suffix('.')) else { return false };
+    let b = num.as_bytes();
+    !b.is_empty() && matches!(b[0], b'1'..=b'9') && b[1..].iter().all(u8::is_ascii_digit)
+}
+
+/// `^/[A-Za-z0-9_-]+$` without regex compilation.
+fn is_valid_stream_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else { return false };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
 
 /// The saved quality choice, with anything unknown read as the default.
 fn quality_of(options: &dyn OptionSource) -> String {
@@ -247,13 +269,9 @@ impl Provider for AudioAddict {
         o.max_bytes = 64 << 10;
         let url = format!("{}/{net}/listen/{quality}/{}.pls", self.playlist_api, quote(&channel));
         let playlist = ctx.http.get_text(&url, &o).map_err(|e| ProviderError::from_net(e, origin))?;
-        static FILE: OnceLock<Regex> = OnceLock::new();
-        let file_re = FILE.get_or_init(|| Regex::new(r"(?i)^File[1-9][0-9]*$").unwrap());
-        let host_re = Regex::new(&format!(r"^prem[1-9][0-9]*\.{}$", regex::escape(&domain))).unwrap();
-        let path_re = Regex::new(r"^/[A-Za-z0-9_-]+$").unwrap();
         for line in playlist.lines() {
             let Some((field, value)) = line.split_once('=') else { continue };
-            if !file_re.is_match(strip(field)) {
+            if !is_file_field(strip(field)) {
                 continue;
             }
             let stream = strip(value);
@@ -264,9 +282,9 @@ impl Provider for AudioAddict {
             let default_port = if p.scheme == "http" { 80 } else { 443 };
             let port_ok = matches!(p.port(), Ok(None)) || p.port() == Ok(Some(default_port));
             if (p.scheme != "http" && p.scheme != "https")
-                || !host_re.is_match(&p.hostname().unwrap_or_default())
+                || !is_premium_host(&p.hostname().unwrap_or_default(), &domain)
                 || !port_ok
-                || !path_re.is_match(&p.path)
+                || !is_valid_stream_path(&p.path)
                 || !p.query.is_empty()
                 || !p.fragment.is_empty()
             {

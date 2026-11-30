@@ -1,9 +1,9 @@
 //! The public-address gate and the resolver that enforces it (plan 9.6, S7).
 
-use crate::dns::{Failure, LOOKUPS};
+use crate::dns::{current_context, Failure, LOOKUPS};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::NextTimeout;
@@ -16,6 +16,10 @@ fn public_v4(a: Ipv4Addr) -> bool {
         || (o[0] == 192 && o[1] == 168)
         || (o[0] == 100 && (64..=127).contains(&o[1]))
         || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 198 && (18..=19).contains(&o[1]))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
         || o[0] == 0
         || o[0] >= 240
         || a.is_multicast()
@@ -27,8 +31,18 @@ fn public_v6(a: Ipv6Addr) -> bool {
     if a.is_loopback() || a.is_unspecified() || a.is_multicast() {
         return false;
     }
-    if s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80 {
-        return false; // fc00::/7 unique local, fe80::/10 link local
+    if s[0] & 0xfe00 == 0xfc00 || s[0] & 0xffc0 == 0xfe80 || s[0] & 0xffc0 == 0xfec0 {
+        return false; // fc00::/7 unique local, fe80::/10 link local, fec0::/10 deprecated site local
+    }
+    if (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0) || (s[0] == 0x2001 && s[1] == 0x0db8) {
+        return false; // 100::/64 discard-only, 2001:db8::/32 documentation
+    }
+    if s[0..6] == [0, 0, 0, 0, 0, 0] {
+        return false; // ::/96 deprecated IPv4-compatible
+    }
+    if s[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        // ::ffff:0:0:0/96 SIIT IPv4-translated carries an IPv4 address in the last 32 bits
+        return public_v4(Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8));
     }
     if let Some(v4) = a.to_ipv4_mapped() {
         return public_v4(v4);
@@ -86,14 +100,16 @@ fn resolve_bounded(key: &str, uri: &ureq::http::Uri, config: &ureq::config::Conf
         RequestDuration::Exact(wait) => Some(wait),
         RequestDuration::NotHappening => None,
     };
+    let ctx = current_context();
     let (uri, config) = (uri.clone(), config.clone());
     let lookup = move || match DefaultResolver::default().resolve(&uri, &config, NextTimeout::default()) {
         Ok(found) => Ok(found.iter().copied().collect()),
         Err(ureq::Error::HostNotFound) => Err(Failure::HostNotFound),
         Err(e) => Err(Failure::Other(e.to_string())),
     };
-    LOOKUPS.resolve(key, wait, lookup).map_err(|failure| match failure {
+    LOOKUPS.resolve_with(key, wait, ctx.background, ctx.cancel.as_ref(), lookup).map_err(|failure| match failure {
         Failure::TimedOut => ureq::Error::Timeout(timeout.reason),
+        Failure::Cancelled => ureq::Error::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, "request cancelled")),
         Failure::HostNotFound => ureq::Error::HostNotFound,
         Failure::Other(text) => ureq::Error::Io(std::io::Error::other(text)),
     })
@@ -102,6 +118,30 @@ fn resolve_bounded(key: &str, uri: &ureq::http::Uri, config: &ureq::config::Conf
 impl GateResolver {
     pub fn new(allow_all: bool) -> GateResolver {
         GateResolver { inner: DefaultResolver::default(), allow_all, cache: Mutex::new(HashMap::new()) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cache_len(&self) -> usize {
+        self.cache.lock().unwrap().len()
+    }
+}
+
+/// Lightweight cloneable adapter so every agent of an `HttpService` shares one `GateResolver` and DNS cache.
+#[derive(Debug, Clone)]
+pub(crate) struct SharedGateResolver(pub(crate) Arc<GateResolver>);
+
+impl Resolver for SharedGateResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        self.0.resolve(uri, config, timeout)
+    }
+
+    fn empty(&self) -> ResolvedSocketAddrs {
+        self.0.empty()
     }
 }
 

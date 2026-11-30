@@ -1,6 +1,7 @@
 //! `HttpService`: blocking HTTP with manual redirects, size caps and cancellation.
 
-use crate::gate::{GateResolver, GATE_MESSAGE};
+use crate::dns::LookupScope;
+use crate::gate::{GateResolver, SharedGateResolver, GATE_MESSAGE};
 use serde_json::Value;
 use st_core::security::{redact_url, valid_url};
 use st_core::urlparse::{quote_plus, urlsplit};
@@ -9,7 +10,7 @@ use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use ureq::unversioned::transport::DefaultConnector;
+use ureq::unversioned::transport::{ConnectionDetails, Connector, RustlsConnector, TcpConnector, Transport};
 
 /// The browser-style user agent some directories insist on.
 /// The `User-Agent` of everything that opens a live stream: the audio engine and the probes of a stream's ICY headers. A
@@ -22,6 +23,7 @@ pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_TEXT: u64 = 4 << 20;
 pub const MAX_BYTES: u64 = 32 << 20;
 const MAX_SESSIONS: usize = 32;
+const MAX_ANON_AGENTS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -157,8 +159,10 @@ struct Sessions {
 }
 
 pub struct HttpService {
-    allow_all: bool,
+    resolver: Arc<GateResolver>,
+    tls: Arc<RustlsConnector>,
     sessions: Mutex<Sessions>,
+    anon: Mutex<Vec<ureq::Agent>>,
     /// Requests under way now, and the most at once since `reset_peak`.
     active: AtomicUsize,
     peak: AtomicUsize,
@@ -181,24 +185,66 @@ impl Drop for Busy<'_> {
     }
 }
 
-/// Empties a session's cookie jar when the request that used it ends, however it ends.
-struct ForgetCookies(ureq::Agent);
+/// Clears `request_level` before delegating so the shared TLS connector caches its root store and session cache
+/// across agents even though `HttpService` overrides timeouts per request.
+#[derive(Debug, Clone)]
+struct AgentLevel<C>(Arc<C>);
 
-impl Drop for ForgetCookies {
-    fn drop(&mut self) {
-        self.0.cookie_jar_lock().clear();
+impl<In: Transport, C: Connector<In>> Connector<In> for AgentLevel<C> {
+    type Out = C::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        let agent_level = ConnectionDetails {
+            uri: details.uri,
+            addrs: details.addrs.clone(),
+            config: details.config,
+            request_level: false,
+            resolver: details.resolver,
+            now: details.now,
+            timeout: details.timeout,
+            current_time: details.current_time.clone(),
+            run_connector: details.run_connector.clone(),
+            register_shutdown: details.register_shutdown.clone(),
+        };
+        self.0.connect(&agent_level, chained)
     }
 }
 
-fn build_agent(allow_all: bool) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .max_redirects(0)
-        .http_status_as_error(false)
-        .proxy(None)
-        .user_agent(BROWSER_UA)
-        .accept("*/*")
-        .build();
-    ureq::Agent::with_parts(config, DefaultConnector::default(), GateResolver::new(allow_all))
+/// Borrows an anonymous agent for one request, clears its cookies when the request ends, and returns it to the small
+/// idle pool (or drops excess agents created during bursts immediately).
+struct AnonLease<'a> {
+    service: &'a HttpService,
+    agent: Option<ureq::Agent>,
+}
+
+impl Drop for AnonLease<'_> {
+    fn drop(&mut self) {
+        if let Some(agent) = self.agent.take() {
+            agent.cookie_jar_lock().clear();
+            let mut pool = self.service.anon.lock().unwrap();
+            if pool.len() < MAX_ANON_AGENTS {
+                pool.push(agent);
+            }
+        }
+    }
+}
+
+enum AgentHandle<'a> {
+    Provider(ureq::Agent),
+    Anon(AnonLease<'a>),
+}
+
+impl AgentHandle<'_> {
+    fn agent(&self) -> &ureq::Agent {
+        match self {
+            AgentHandle::Provider(a) => a,
+            AgentHandle::Anon(l) => l.agent.as_ref().expect("anon lease holds agent"),
+        }
+    }
 }
 
 /// The limits of one exchange: `$each` per wait, `$whole` from start to the last byte (the builder type has no public name).
@@ -226,22 +272,24 @@ fn header_pairs(headers: &ureq::http::HeaderMap) -> Vec<(String, String)> {
 }
 
 /// A body sent as `deflate`: with the usual wrapper, or the bare stream some servers send under the same name. The
-/// first two bytes tell them apart; a read error here comes back from the decoder's own next read.
-fn deflate_reader<'a>(mut raw: impl Read + 'a) -> Box<dyn Read + 'a> {
+/// first two bytes tell them apart; a read error here is returned immediately so a stall does not wait twice.
+fn deflate_reader<'a>(mut raw: impl Read + 'a) -> std::io::Result<Box<dyn Read + 'a>> {
     let mut head = [0u8; 2];
     let mut filled = 0;
     while filled < head.len() {
         match raw.read(&mut head[filled..]) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
             Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
     }
     let wrapped = filled == 2 && head[0] & 0x0f == 8 && u16::from_be_bytes(head) % 31 == 0;
     let whole = std::io::Cursor::new(head).take(filled as u64).chain(raw);
     if wrapped {
-        Box::new(flate2::read::ZlibDecoder::new(whole))
+        Ok(Box::new(flate2::read::ZlibDecoder::new(whole)))
     } else {
-        Box::new(flate2::read::DeflateDecoder::new(whole))
+        Ok(Box::new(flate2::read::DeflateDecoder::new(whole)))
     }
 }
 
@@ -259,8 +307,19 @@ fn kind_of(e: &ureq::Error) -> (&'static str, Option<NetError>) {
 }
 
 impl HttpService {
+    fn with_gate(allow_all: bool) -> HttpService {
+        HttpService {
+            resolver: Arc::new(GateResolver::new(allow_all)),
+            tls: Arc::new(RustlsConnector::default()),
+            sessions: Mutex::new(Sessions { order: VecDeque::new(), agents: Vec::new() }),
+            anon: Mutex::new(Vec::new()),
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        }
+    }
+
     pub fn new() -> HttpService {
-        HttpService { allow_all: false, sessions: Mutex::new(Sessions { order: VecDeque::new(), agents: Vec::new() }), active: AtomicUsize::new(0), peak: AtomicUsize::new(0) }
+        HttpService::with_gate(false)
     }
 
     /// `(requests under way now, the most at once since the last `reset_peak`)`. The player's own stream is not counted:
@@ -276,7 +335,27 @@ impl HttpService {
 
     /// Test hook: disable the public-address gate so a loopback test server is reachable.
     pub fn without_gate_for_tests() -> HttpService {
-        HttpService { allow_all: true, ..HttpService::new() }
+        HttpService::with_gate(true)
+    }
+
+    fn build_agent(&self, anonymous: bool) -> ureq::Agent {
+        let mut builder = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .proxy(None)
+            .user_agent(BROWSER_UA)
+            .accept("*/*");
+        if anonymous {
+            builder = builder.max_idle_connections(4).max_idle_connections_per_host(2);
+        }
+        let config = builder.build();
+        let connector = ().chain(TcpConnector::default()).chain(AgentLevel(Arc::clone(&self.tls)));
+        ureq::Agent::with_parts(config, connector, SharedGateResolver(Arc::clone(&self.resolver)))
+    }
+
+    fn checkout_anon(&self) -> AnonLease<'_> {
+        let agent = self.anon.lock().unwrap().pop().unwrap_or_else(|| self.build_agent(true));
+        AnonLease { service: self, agent: Some(agent) }
     }
 
     fn agent(&self, key: &str) -> ureq::Agent {
@@ -287,7 +366,7 @@ impl HttpService {
             }
         } else {
             s.order.push_back(key.to_string());
-            s.agents.push((key.to_string(), build_agent(self.allow_all)));
+            s.agents.push((key.to_string(), self.build_agent(false)));
             while s.order.len() > MAX_SESSIONS {
                 if let Some(old) = s.order.pop_front() {
                     s.agents.retain(|(k, _)| *k != old);
@@ -309,18 +388,20 @@ impl HttpService {
 
     pub fn request(&self, url: &str, opts: &RequestOptions) -> Result<Response, NetError> {
         let _busy = Busy::enter(self);
-        // Requests of no provider (icons, song lookups) use a session of their own thread and keep cookies for this one
-        // request only: a redirect that expects its cookie back works, and no other lookup ever sees it.
-        let agent = match opts.provider.as_deref() {
-            Some(id) => self.agent(id),
-            None => self.agent(&format!("\0{:?}", std::thread::current().id())),
+        let _lookup_scope = LookupScope::enter(opts.provider.is_none(), opts.cancel.clone());
+        // Named providers keep their own sessions; requests of no provider (icons, song lookups) borrow from a small
+        // reusable pool and clear their cookies on return so they never evict provider sessions or leak cookies.
+        let handle = match opts.provider.as_deref() {
+            Some(id) => AgentHandle::Provider(self.agent(id)),
+            None => AgentHandle::Anon(self.checkout_anon()),
         };
-        let _forget = opts.provider.is_none().then(|| ForgetCookies(agent.clone()));
+        let agent = handle.agent();
         let started = Instant::now();
         // `timeout` limits each wait (connecting, one read); the whole transfer gets twice that, ten seconds at least,
         // and never more than the caller's deadline leaves. A body that keeps arriving is not cut off at `timeout`.
         let total = Duration::from_secs(10).max(opts.timeout * 2);
         let elapsed_limit = opts.deadline.map_or(total, |d| total.min(d.saturating_duration_since(started)));
+        let deadline_bound = opts.deadline.is_some_and(|d| d.saturating_duration_since(started) <= total);
         let mut url = url.to_string();
         let mut method = opts.method;
         let mut headers = opts.headers.clone();
@@ -348,10 +429,17 @@ impl HttpService {
             }
             let remaining = elapsed_limit.saturating_sub(started.elapsed());
             if remaining.is_zero() {
+                Self::check(opts)?;
                 return Err(NetError::Request(format!("Timeout fetching {}", redact_url(&url))));
             }
             let timeout = opts.timeout.min(remaining);
             let fail = |e: ureq::Error| -> NetError {
+                if let Err(stop) = Self::check(opts) {
+                    return stop;
+                }
+                if deadline_bound && matches!(e, ureq::Error::Timeout(ureq::Timeout::Global)) {
+                    return NetError::Deadline;
+                }
                 let (kind, special) = kind_of(&e);
                 special.unwrap_or_else(|| NetError::Request(format!("{kind} fetching {}", redact_url(&url))))
             };
@@ -435,21 +523,37 @@ impl HttpService {
             let hdrs = header_pairs(resp.headers());
             let deflate = resp.headers().get("content-encoding").and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("deflate"));
+            let map_io = |e: std::io::Error| -> NetError {
+                if let Err(stop) = Self::check(opts) {
+                    return stop;
+                }
+                if e.to_string().contains(GATE_MESSAGE) {
+                    return NetError::Os(GATE_MESSAGE.into());
+                }
+                let ureq_err = e.get_ref().and_then(|r| r.downcast_ref::<ureq::Error>());
+                if deadline_bound && matches!(ureq_err, Some(ureq::Error::Timeout(ureq::Timeout::Global))) {
+                    return NetError::Deadline;
+                }
+                let timed_out = matches!(ureq_err, Some(ureq::Error::Timeout(_)))
+                    || e.kind() == std::io::ErrorKind::TimedOut
+                    || started.elapsed() >= elapsed_limit;
+                if timed_out {
+                    if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+                        NetError::Deadline
+                    } else {
+                        NetError::Request(format!("Timeout fetching {}", redact_url(&url)))
+                    }
+                } else {
+                    NetError::Request(format!("ConnectionError fetching {}", redact_url(&url)))
+                }
+            };
             let raw = resp.body_mut().as_reader();
-            let mut reader: Box<dyn Read + '_> = if deflate { deflate_reader(raw) } else { Box::new(raw) };
+            let mut reader: Box<dyn Read + '_> = if deflate { deflate_reader(raw).map_err(&map_io)? } else { Box::new(raw) };
             let mut body = Vec::new();
             let mut buf = [0u8; 8192];
             loop {
                 Self::check(opts)?;
-                let n = reader.read(&mut buf).map_err(|e| {
-                    if e.to_string().contains(GATE_MESSAGE) {
-                        NetError::Os(GATE_MESSAGE.into())
-                    } else if started.elapsed() >= elapsed_limit {
-                        NetError::Request(format!("Timeout fetching {}", redact_url(&url)))
-                    } else {
-                        NetError::Request(format!("ConnectionError fetching {}", redact_url(&url)))
-                    }
-                })?;
+                let n = reader.read(&mut buf).map_err(&map_io)?;
                 if n == 0 {
                     break;
                 }
@@ -461,6 +565,7 @@ impl HttpService {
                     break;
                 }
                 if started.elapsed() > elapsed_limit {
+                    Self::check(opts)?;
                     return Err(NetError::Request(format!("Timeout fetching {}", redact_url(&url))));
                 }
             }
@@ -512,3 +617,6 @@ pub fn decode_text(body: &[u8], content_type: Option<&str>) -> String {
     let enc = det.guess(None, chardetng::Utf8Detection::Allow);
     enc.decode_without_bom_handling(body).0.into_owned()
 }
+
+#[cfg(test)]
+include!("service.tests.rs");

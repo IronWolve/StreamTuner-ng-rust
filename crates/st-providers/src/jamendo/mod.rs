@@ -118,7 +118,7 @@ impl Provider for Jamendo {
         if !radios.is_empty() && rows.is_empty() && q.is_none() {
             return Err(ProviderError::new("ValueError", "Jamendo listed radios but none of their streams could be looked up", origin));
         }
-        rows.sort_by_key(|r| r.title.to_lowercase());
+        rows.sort_by_cached_key(|r| r.title.to_lowercase());
         Ok(rows)
     }
 }

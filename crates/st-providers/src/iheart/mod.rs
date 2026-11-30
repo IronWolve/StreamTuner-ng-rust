@@ -16,7 +16,7 @@ use st_core::{ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use st_net::NetError;
 use std::collections::{BTreeMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ID: &str = "iheart";
 const ALL: &str = "\u{2605} All Stations";
@@ -48,6 +48,9 @@ impl IHeart {
             if ctx.cancel.is_cancelled() {
                 return Err(ProviderError { text: "request cancelled".into(), origin: None });
             }
+            if Instant::now() >= ctx.deadline {
+                return Err(ProviderError { text: "timed out".into(), origin: None });
+            }
             let mut o = ctx.request();
             o.timeout = Duration::from_secs(20);
             match ctx.http.get_json(&format!("{}?limit={PAGE}&offset={offset}", self.api), &o) {
@@ -58,7 +61,11 @@ impl IHeart {
                         if ctx.cancel.is_cancelled() {
                             return Err(ProviderError { text: "request cancelled".into(), origin: None });
                         }
-                        std::thread::sleep(Duration::from_millis(50));
+                        let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            return Err(ProviderError { text: "timed out".into(), origin: None });
+                        }
+                        std::thread::sleep(Duration::from_millis(50).min(remaining));
                     }
                     continue;
                 }
@@ -74,7 +81,7 @@ impl IHeart {
                         None => 0,
                         Some(v) => st_core::row::lenient_int(v).ok_or_else(|| err("ValueError", "invalid literal for int() with base 10"))?,
                     };
-                    return Ok((hits, n.max(0) as usize));
+                    return Ok((hits, usize::try_from(n.max(0)).unwrap_or(usize::MAX)));
                 }
             }
         }
@@ -194,7 +201,7 @@ impl IHeart {
                 },
                 Some(_) => return Err(err("KeyError", "0")),
             };
-            let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).map(value_text).unwrap_or_default();
+            let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
             let city = mk.get("city").filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
             let state = mk.get("stateAbbreviation").filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
             // the national "Digital" market carries the placeholder `states/US-NAT`: a station list with no state
@@ -205,7 +212,10 @@ impl IHeart {
             let tag = st_core::compat::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
             let name = o.get("name").filter(|x| is_truthy(x)).or_else(|| o.get("callLetters").filter(|x| is_truthy(x))).map(value_text).unwrap_or_default();
             let mut r = Row::make(&name, &url);
-            r.homepage = format!("https://www.iheart.com/live/{}/", get(o, "id"));
+            let id = get(o, "id");
+            if !id.is_empty() {
+                r.homepage = format!("https://www.iheart.com/live/{id}/");
+            }
             r.genre = Self::genre(o)?;
             r.country = mk.get("country").filter(|x| is_truthy(x)).map(value_text).unwrap_or_else(|| "US".into());
             r.description = [loc, tag].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");

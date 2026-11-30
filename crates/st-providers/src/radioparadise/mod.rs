@@ -133,7 +133,7 @@ impl Provider for RadioParadise {
                 rows.push(r);
             }
         }
-        rows.sort_by_key(|r| r.title.to_lowercase());
+        rows.sort_by_cached_key(|r| r.title.to_lowercase());
         Ok(rows)
     }
 }

@@ -18,6 +18,7 @@ use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderErro
 use st_net::NetError;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+use std::time::Instant;
 
 pub const ID: &str = "tunein";
 const ALL_MUSIC: &str = "All Music";
@@ -40,15 +41,23 @@ fn unescape(s: &str) -> String {
 
 fn attrs(tag: &str) -> HashMap<&str, &str> {
     static ATTR: OnceLock<Regex> = OnceLock::new();
-    let re = ATTR.get_or_init(|| Regex::new(r#"(\w+)="([^"]*)""#).unwrap());
-    re.captures_iter(tag).filter_map(|c| Some((c.get(1)?.as_str(), c.get(2)?.as_str()))).collect()
+    let re = ATTR.get_or_init(|| Regex::new(r#"(?:^|\s)(\w+)=(?:"([^"]*)"|'([^']*)')"#).unwrap());
+    re.captures_iter(tag)
+        .filter_map(|c| {
+            let k = c.get(1)?.as_str();
+            let v = c.get(2).or_else(|| c.get(3))?.as_str();
+            Some((k, v))
+        })
+        .collect()
 }
 
 fn outlines<'a>(xml: &'a str, kind: &str) -> Vec<HashMap<&'a str, &'a str>> {
     static ANY: OnceLock<Regex> = OnceLock::new();
-    let re = ANY.get_or_init(|| Regex::new(r#"<outline\b[^>]*>"#).unwrap());
-    let needle = format!("type=\"{kind}\"");
-    re.find_iter(xml).filter(|m| m.as_str().contains(&needle)).map(|m| attrs(m.as_str())).collect()
+    let re = ANY.get_or_init(|| Regex::new(r#"<outline\b(?:[^>"']|"[^"]*"|'[^']*')*>"#).unwrap());
+    re.find_iter(xml)
+        .map(|m| attrs(m.as_str()))
+        .filter(|a| a.get("type").copied() == Some(kind))
+        .collect()
 }
 
 /// True for the directory's own reply: an OPML document whose head says status 200. An empty list from the directory looks
@@ -88,36 +97,39 @@ impl TuneIn {
     }
 
     fn routing(&self, ctx: &CallContext) -> ProviderResult<Routing> {
-        let (generation, cached, current) = self.snap.read("routing");
-        if current {
-            if let Some(c) = cached {
-                return Ok(c);
+        if ctx.cancel.is_cancelled() {
+            return Err(ProviderError { text: "request cancelled".into(), origin: None });
+        }
+        if Instant::now() >= ctx.deadline {
+            return Err(ProviderError { text: "timed out".into(), origin: None });
+        }
+        self.snap.get_or_load("routing", ctx, || {
+            let mut catmap = IndexMap::new();
+            catmap.insert("Local Radio".to_string(), format!("{}Browse.ashx?c=local", self.base));
+            catmap.insert("Talk".to_string(), format!("{}Browse.ashx?c=talk", self.base));
+            catmap.insert("Sports".to_string(), format!("{}Browse.ashx?c=sports", self.base));
+            let mut names: Vec<String> = ["Local Radio", ALL_MUSIC, "Talk", "Sports"].iter().map(|s| s.to_string()).collect();
+            let mut seen: HashSet<String> = names.iter().cloned().collect();
+            let origin = "tunein::update_categories";
+            let xml = ctx.http.get_text(&format!("{}Browse.ashx?c=music", self.base), &ctx.request()).map_err(|e| ProviderError::from_net(e, origin))?;
+            // a page that is not the directory's own, or one with no genre at all, must not stand for the directory: nothing is
+            // kept, so the saved categories and lists stay and the next call asks again
+            if !is_directory_answer(&xml) {
+                return Err(ProviderError::new("ValueError", "TuneIn directory page failed", origin));
             }
-        }
-        let mut catmap = IndexMap::new();
-        catmap.insert("Local Radio".to_string(), format!("{}Browse.ashx?c=local", self.base));
-        catmap.insert("Talk".to_string(), format!("{}Browse.ashx?c=talk", self.base));
-        catmap.insert("Sports".to_string(), format!("{}Browse.ashx?c=sports", self.base));
-        let mut names: Vec<String> = ["Local Radio", ALL_MUSIC, "Talk", "Sports"].iter().map(|s| s.to_string()).collect();
-        let origin = "tunein::update_categories";
-        let xml = ctx.http.get_text(&format!("{}Browse.ashx?c=music", self.base), &ctx.request()).map_err(|e| ProviderError::from_net(e, origin))?;
-        // a page that is not the directory's own, or one with no genre at all, must not stand for the directory: nothing is
-        // kept, so the saved categories and lists stay and the next call asks again
-        if !is_directory_answer(&xml) {
-            return Err(ProviderError::new("ValueError", "TuneIn directory page failed", origin));
-        }
-        for a in outlines(&xml, "link") {
-            let text = unescape(a.get("text").copied().unwrap_or(""));
-            let url = unescape(a.get("URL").copied().unwrap_or(""));
-            if !text.is_empty() && !url.is_empty() {
-                catmap.insert(text.clone(), url);
-                names.push(text);
+            for a in outlines(&xml, "link") {
+                let text = unescape(a.get("text").copied().unwrap_or(""));
+                let url = unescape(a.get("URL").copied().unwrap_or(""));
+                if !text.is_empty() && !url.is_empty() && seen.insert(text.clone()) {
+                    catmap.insert(text.clone(), url);
+                    names.push(text);
+                }
             }
-        }
-        if names.len() == 4 {
-            return Err(ProviderError::new("ValueError", "TuneIn lists no music genres", origin));
-        }
-        Ok(self.snap.publish("routing", generation, Routing { catmap, names }))
+            if names.len() == 4 {
+                return Err(ProviderError::new("ValueError", "TuneIn lists no music genres", origin));
+            }
+            Ok(Routing { catmap, names })
+        })
     }
 
     fn crawl(&self, ctx: &CallContext, url: &str, c: &mut Crawl, subgenres: bool) -> ProviderResult<()> {
@@ -127,6 +139,9 @@ impl TuneIn {
         if ctx.cancel.is_cancelled() {
             return Err(ProviderError { text: "request cancelled".into(), origin: None });
         }
+        if Instant::now() >= ctx.deadline {
+            return Err(ProviderError { text: "timed out".into(), origin: None });
+        }
         c.pages.insert(url.to_string());
         c.budget -= 1;
         if !self.on_directory_host(url) {
@@ -135,7 +150,8 @@ impl TuneIn {
         }
         let xml = match ctx.http.get_text(url, &ctx.request()) {
             Ok(x) => x,
-            Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+            Err(NetError::Cancelled) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+            Err(NetError::Deadline) => return Err(ProviderError { text: "timed out".into(), origin: None }),
             Err(_) => {
                 c.errors.push("TuneIn directory page failed".into());
                 return Ok(());
@@ -205,9 +221,13 @@ impl TuneIn {
         Ok((c.rows, c.errors))
     }
 
+    fn music_genres_from(r: &Routing) -> Vec<String> {
+        r.catmap.iter().filter(|(n, _)| !["Local Radio", "Talk", "Sports", ALL_MUSIC].contains(&n.as_str())).map(|(_, u)| u.clone()).collect()
+    }
+
+    #[cfg(test)]
     fn music_genres(&self, ctx: &CallContext) -> ProviderResult<Vec<String>> {
-        let r = self.routing(ctx)?;
-        Ok(r.catmap.iter().filter(|(n, _)| !["Local Radio", "Talk", "Sports", ALL_MUSIC].contains(&n.as_str())).map(|(_, u)| u.clone()).collect())
+        Ok(Self::music_genres_from(&self.routing(ctx)?))
     }
 
     fn merge(results: Vec<(Vec<Row>, Vec<String>)>) -> (Vec<Row>, Vec<String>) {
@@ -281,7 +301,7 @@ impl Provider for TuneIn {
         }
         let routing = self.routing(ctx)?;
         if category == ALL_MUSIC {
-            let genres = self.music_genres(ctx)?;
+            let genres = Self::music_genres_from(&routing);
             let start = offset;
             let stop = genres.len().min(start + ALL_MUSIC_PAGE_GENRES);
             let batch = if start < genres.len() { &genres[start..stop] } else { &[][..] };
@@ -299,10 +319,17 @@ impl Provider for TuneIn {
     }
 
     fn resolve_url(&self, ctx: &CallContext, row: &Row) -> ProviderResult<Row> {
-        let text = ctx.http.get_text(&row.url, &ctx.request()).map_err(|e| ProviderError::from_net(e, "tunein::resolve_url"))?;
+        if !row.url.contains("Tune.ashx") || !self.on_directory_host(&row.url) {
+            return Ok(row.clone());
+        }
+        let mut o = ctx.request();
+        o.max_bytes = 64 << 10;
+        let text = ctx.http.get_text(&row.url, &o).map_err(|e| ProviderError::from_net(e, "tunein::resolve_url"))?;
         for line in text.lines() {
             let line = st_core::compat::strip(line);
-            if line.starts_with("http") {
+            if (line.starts_with("http://") || line.starts_with("https://"))
+                && st_core::security::valid_url(line, false, true, false)
+            {
                 let mut r = row.clone();
                 r.url = line.to_string();
                 return Ok(r);

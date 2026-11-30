@@ -114,7 +114,11 @@ impl RadioBrowser {
             let mut o = ctx.request();
             o.timeout = Duration::from_secs(5).min(ctx.deadline.saturating_duration_since(Instant::now()) / 3);
             match ctx.http.get_json(&self.discovery_url, &o) {
-                Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+                Err(NetError::Cancelled) => {
+                    self.state.lock().unwrap().discovered = false;
+                    return Err(ProviderError { text: "request cancelled".into(), origin: None });
+                }
+                Err(NetError::Deadline) => return Err(ProviderError { text: "timed out".into(), origin: None }),
                 Err(_) => {}
                 Ok(Value::Array(list)) => {
                     let mut names: Vec<String> = Vec::new();
@@ -151,22 +155,49 @@ impl RadioBrowser {
             if ctx.cancel.is_cancelled() {
                 return Err(ProviderError { text: "request cancelled".into(), origin: None });
             }
-            let (url, mut o) = mk(format!("{}/json/{endpoint}", self.mirror_base.replace("{}", srv)));
-            let remaining = ctx.deadline.saturating_duration_since(Instant::now());
-            o.timeout = Self::attempt_timeout(timeout, remaining, attempts - index, good.as_deref() == Some(srv));
-            if o.timeout.is_zero() {
-                break;
+            let now = Instant::now();
+            let remaining = ctx.deadline.saturating_duration_since(now);
+            if remaining.is_zero() {
+                return Err(ProviderError { text: "timed out".into(), origin: None });
             }
+            let (url, mut o) = mk(format!("{}/json/{endpoint}", self.mirror_base.replace("{}", srv)));
+            let proven = good.as_deref() == Some(srv.as_str());
+            let attempts_left = attempts - index;
+            let share = if proven { remaining } else { remaining / attempts_left as u32 };
+            o.timeout = Self::attempt_timeout(timeout, remaining, attempts_left, proven);
+            if o.timeout.is_zero() {
+                return Err(ProviderError { text: "timed out".into(), origin: None });
+            }
+            o.deadline = Some(now.checked_add(share).map_or(ctx.deadline, |d| ctx.deadline.min(d)));
+            let clear_good = || {
+                let mut s = self.state.lock().unwrap();
+                if s.good.as_deref() == Some(srv.as_str()) {
+                    s.good = None;
+                }
+            };
             match ctx.http.get_json(&url, &o) {
                 Ok(v) => match Self::validate_reply(endpoint, v) {
                     Ok(valid) => {
                         self.state.lock().unwrap().good = Some(srv.clone());
                         return Ok(valid);
                     }
-                    Err(e) => last = Some(e),
+                    Err(e) => {
+                        clear_good();
+                        last = Some(e);
+                    }
                 },
-                Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
-                Err(e) => last = Some(ProviderError::from_net(e, origin)),
+                Err(NetError::Cancelled) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
+                Err(NetError::Deadline) => {
+                    clear_good();
+                    if Instant::now() >= ctx.deadline {
+                        return Err(ProviderError { text: "timed out".into(), origin: None });
+                    }
+                    last = Some(ProviderError::from_net(NetError::Deadline, origin));
+                }
+                Err(e) => {
+                    clear_good();
+                    last = Some(ProviderError::from_net(e, origin));
+                }
             }
         }
         Err(last.unwrap_or_else(|| ProviderError::new("RuntimeError", "no radio-browser mirror reachable", origin)))
@@ -340,6 +371,14 @@ impl Provider for RadioBrowser {
             ExtraColumn::new("Location", "location", ExtraKind::Text, false),
         ];
         m
+    }
+
+    fn invalidate_cache(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.good = None;
+        if s.order.len() <= 1 {
+            s.discovered = false;
+        }
     }
 
     fn update_categories(&self, ctx: &CallContext) -> ProviderResult<Vec<String>> {
