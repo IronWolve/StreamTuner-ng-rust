@@ -2,7 +2,7 @@
 //! size budgets, mutations applied to memory first and rolled back when the save fails.
 
 use crate::error::{Result, StoreError};
-use crate::files::{with_schema, Files, Kind, Layout};
+use crate::files::{with_schema, Files, Kind, Layout, Standing};
 use serde_json::Value;
 use st_core::compat::thousands;
 use st_core::row::{station_row, station_rows, Row};
@@ -130,6 +130,11 @@ impl Bookmarks {
     #[doc(hidden)]
     pub fn fav_budget(&self) -> u64 {
         self.state.lock().unwrap().fav_budget
+    }
+
+    /// Whether `bookmarks.json` is what these lists hold.
+    pub fn standing(&self) -> Standing {
+        self.files.standing("bookmarks")
     }
 
     pub fn favorites(&self) -> Arc<Vec<Row>> {
@@ -402,6 +407,11 @@ impl LocalStations {
             .unwrap_or_default();
         let budget = budget_of(&rows);
         LocalStations { files: files.clone(), state: Arc::new(Mutex::new(LocalState { rows: Arc::new(rows), budget })) }
+    }
+
+    /// Whether `local.json` is what this list holds.
+    pub fn standing(&self) -> Standing {
+        self.files.standing("local")
     }
 
     pub fn rows(&self) -> Arc<Vec<Row>> {

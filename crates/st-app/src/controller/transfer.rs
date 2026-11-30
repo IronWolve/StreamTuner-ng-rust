@@ -2,7 +2,8 @@
 //! back as one event that sets the status line (CSV) or the Options message line (backup).
 
 use super::*;
-use st_store::transfer::{export_backup, export_csv, import_csv, parse_backup};
+use st_store::files::Standing;
+use st_store::transfer::{backup_holds, export_backup, export_csv, import_csv, parse_backup};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -52,6 +53,63 @@ fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     st_store::files::atomic_write(path, bytes, true, &mut || Ok(())).map_err(|e| e.to_string())
+}
+
+/// A list as a backup carries it: `None` when its file is not there or could not be loaded, so that an empty list is
+/// never written in the place of one that was not read (plan 6.6).
+fn exported<T>(standing: Standing, empty: bool, rows: impl FnOnce() -> T) -> Option<T> {
+    match standing {
+        Standing::Unreadable => None,
+        Standing::Absent if empty => None,
+        _ => Some(rows()),
+    }
+}
+
+/// Write the backup, unless a list that cannot be put in it would be lost from a backup already at `path`. Returns
+/// the line to show and whether anything the user expected is missing.
+fn write_backup(path: &Path, settings: &serde_json::Map<String, serde_json::Value>, bookmarks: &st_store::lists::Bookmarks, local: &st_store::lists::LocalStations, secrets: &[String]) -> Result<(String, bool), String> {
+    let (b_state, l_state) = (bookmarks.standing(), local.standing());
+    let (favorites, history) = (bookmarks.favorites(), bookmarks.history());
+    let stations = local.rows();
+    let marks = exported(b_state, favorites.is_empty() && history.is_empty(), || ((*favorites).clone(), (*history).clone()));
+    let own = exported(l_state, stations.is_empty(), || (*stations).clone());
+    let (old_marks, old_local) = match read_limited(path, st_core::security::MAX_IMPORT_BYTES) {
+        Ok(bytes) => backup_holds(&bytes),
+        Err(_) => (false, false),
+    };
+    let why = |state: Standing, file: &str| match state {
+        Standing::Absent => format!("{file} is missing"),
+        _ => format!("{file} could not be read"),
+    };
+    let mut lost = Vec::new();
+    if (marks.is_none() || b_state == Standing::Replaced) && old_marks {
+        lost.push(format!("Favorites and History ({})", why(b_state, "bookmarks.json")));
+    }
+    if (own.is_none() || l_state == Standing::Replaced) && old_local {
+        lost.push(format!("Local stations ({})", why(l_state, "local.json")));
+    }
+    if !lost.is_empty() {
+        return Err(format!("{} already holds {}. It was left unchanged; choose another file name.", path.display(), lost.join(" and ")));
+    }
+    let mut short = Vec::new();
+    for (state, what, file) in [(b_state, "Favorites and History", "bookmarks.json"), (l_state, "Local stations", "local.json")] {
+        match state {
+            Standing::Unreadable => short.push(format!("WITHOUT {what} ({file} could not be read)")),
+            Standing::Replaced => short.push(format!("{what} holds only what was saved since {file} could not be read")),
+            Standing::Held | Standing::Absent => {}
+        }
+    }
+    let doc = export_backup(settings, marks, own, secrets, unix_now());
+    let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > st_core::security::MAX_IMPORT_BYTES {
+        return Err("Backup exceeds the supported import size limit".into());
+    }
+    write_file(path, &bytes)?;
+    Ok(if short.is_empty() {
+        (format!("Exported to {}", path.display()), false)
+    } else {
+        (format!("Exported to {} \u{2014} {}", path.display(), short.join("; ")), true)
+    })
 }
 
 fn unix_now() -> i64 {
@@ -173,15 +231,8 @@ impl Controller {
         let (settings, bookmarks, local) = (self.d.settings.export(), self.d.bookmarks.clone(), self.d.local.clone());
         let secrets = self.d.settings.secret_values();
         self.submit_io(TransferKind::Backup, move || {
-            let doc = export_backup(&settings, Some(((*bookmarks.favorites()).clone(), (*bookmarks.history()).clone())), Some((*local.rows()).clone()), &secrets, unix_now());
-            let result = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string()).and_then(|bytes| {
-                if bytes.len() as u64 > st_core::security::MAX_IMPORT_BYTES {
-                    return Err("Backup exceeds the supported import size limit".into());
-                }
-                write_file(&path, &bytes)
-            });
-            let (text, error) = match result {
-                Ok(()) => (format!("Exported to {}", path.display()), false),
+            let (text, error) = match write_backup(&path, &settings, &bookmarks, &local, &secrets) {
+                Ok(done) => done,
                 Err(e) => (format!("Export failed: {}", redact_text(&e, &secrets)), true),
             };
             TransferDone { text, error, imported: false, lists: false, local_added: false }

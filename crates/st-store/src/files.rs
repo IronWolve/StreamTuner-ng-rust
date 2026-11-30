@@ -38,6 +38,19 @@ impl Kind {
     }
 }
 
+/// What a store file can give to someone who wants its contents, for example a backup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The file (or a queued write of it) is what the program holds.
+    Held,
+    /// There is no file yet.
+    Absent,
+    /// A file is there but was not loaded: what the program holds is not what it contains.
+    Unreadable,
+    /// The file could not be loaded at start and has been written since: it holds only what was added after that.
+    Replaced,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     /// indent 2, raw UTF-8, no trailing newline
@@ -84,6 +97,10 @@ struct Inner {
     errors: Vec<String>,
     protected: HashSet<String>,
     invalid: HashSet<String>,
+    /// Files that are on disk but could not be loaded, until a write replaces them.
+    unread: HashSet<String>,
+    /// Every file that could not be loaded in this run, written again or not.
+    damaged: HashSet<String>,
     seq: u64,
     async_on: bool,
     started: bool,
@@ -258,6 +275,25 @@ impl Files {
         self.shared.inner.lock().unwrap().protected.insert(name.to_string());
     }
 
+    pub fn standing(&self, name: &str) -> Standing {
+        let g = self.shared.inner.lock().unwrap();
+        if g.protected.contains(name) || g.unread.contains(name) {
+            return Standing::Unreadable;
+        }
+        if g.damaged.contains(name) {
+            return Standing::Replaced;
+        }
+        let queued = g.pending.contains_key(name) || g.inflight.contains_key(name) || g.failed.contains_key(name);
+        drop(g);
+        if queued || fs::symlink_metadata(self.path(name)).is_ok() { Standing::Held } else { Standing::Absent }
+    }
+
+    fn mark_unread(&self, name: &str) {
+        let mut g = self.shared.inner.lock().unwrap();
+        g.unread.insert(name.to_string());
+        g.damaged.insert(name.to_string());
+    }
+
     /// Load per plan 6.10. Returns the root object, or `None` (and the reason in `errors`).
     pub fn load(&self, name: &str, kind: Kind, errors: &mut Vec<String>) -> Option<Map<String, Value>> {
         let queued = {
@@ -276,8 +312,17 @@ impl Files {
             return body.value().as_object().cloned();
         }
         let path = self.path(name);
-        let meta = fs::symlink_metadata(&path).ok()?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.mark_unread(name);
+                }
+                return None;
+            }
+        };
         if meta.file_type().is_symlink() {
+            self.mark_unread(name);
             return None;
         }
         if meta.len() > MAX_STORE_BYTES {
@@ -287,12 +332,15 @@ impl Files {
             ));
             return None;
         }
-        let bytes = fs::read(&path).ok()?;
+        let Ok(bytes) = fs::read(&path) else {
+            self.mark_unread(name);
+            return None;
+        };
         let parsed: std::result::Result<Value, _> = serde_json::from_slice(&bytes);
         let obj = match parsed {
             Ok(Value::Object(m)) => m,
             _ => {
-                self.shared.inner.lock().unwrap().invalid.insert(name.to_string());
+                self.mark_invalid(name);
                 return None;
             }
         };
@@ -317,7 +365,7 @@ impl Files {
                 }
             }
             Some(_) => {
-                self.shared.inner.lock().unwrap().invalid.insert(name.to_string());
+                self.mark_invalid(name);
                 return None;
             }
         }
@@ -343,6 +391,11 @@ impl Files {
             }
         }
         Some(obj)
+    }
+
+    fn mark_invalid(&self, name: &str) {
+        self.shared.inner.lock().unwrap().invalid.insert(name.to_string());
+        self.mark_unread(name);
     }
 
     /// Queue (async mode) or write (sync mode) a value. Always errors on a bad name.
@@ -430,7 +483,10 @@ impl Files {
                 g.invalid.remove(&nm);
             }
             Ok(())
-        })
+        })?;
+        // the file now holds what the program holds
+        self.shared.inner.lock().unwrap().unread.remove(name);
+        Ok(())
     }
 
     fn writer_loop(&self) {

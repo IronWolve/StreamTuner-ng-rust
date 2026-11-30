@@ -47,6 +47,18 @@ pub fn export_backup(
     scrub_data(&Value::Object(m), 0, secrets)
 }
 
+/// Whether a backup document holds stations in `(bookmarks, local)`, in either of the two formats Import reads.
+pub fn backup_holds(bytes: &[u8]) -> (bool, bool) {
+    let Ok(doc) = serde_json::from_slice::<Value>(bytes) else { return (false, false) };
+    if doc.get("app").and_then(Value::as_str) != Some(APP_ID) {
+        return (false, false);
+    }
+    let holds = |container: &str, keys: &[&str]| {
+        keys.iter().any(|key| doc.get(container).and_then(|c| c.get(key)).and_then(Value::as_array).is_some_and(|a| !a.is_empty()))
+    };
+    (holds("bookmarks", &["favorites", "favourite", "history"]), holds("local", &["stations"]))
+}
+
 /// A parsed backup, ready to merge.
 #[derive(Debug, Clone, Default)]
 pub struct BackupImport {
