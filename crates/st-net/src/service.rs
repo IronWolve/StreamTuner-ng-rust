@@ -202,6 +202,18 @@ macro_rules! limited {
     };
 }
 
+/// Header bytes as UTF-8, else one byte per letter: a station name with an accent is not a reason to lose the header.
+fn header_text(value: &ureq::http::HeaderValue) -> String {
+    match std::str::from_utf8(value.as_bytes()) {
+        Ok(text) => text.to_string(),
+        Err(_) => value.as_bytes().iter().map(|&b| char::from(b)).collect(),
+    }
+}
+
+fn header_pairs(headers: &ureq::http::HeaderMap) -> Vec<(String, String)> {
+    headers.iter().map(|(k, v)| (k.as_str().to_string(), header_text(v))).collect()
+}
+
 fn kind_of(e: &ureq::Error) -> (&'static str, Option<NetError>) {
     use ureq::Error as E;
     match e {
@@ -333,7 +345,7 @@ impl HttpService {
                 }
             }
             let status = resp.status().as_u16();
-            let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
+            let location = resp.headers().get("location").map(header_text);
             if opts.follow_redirects
                 && matches!(status, 301 | 302 | 303 | 307 | 308)
                 && let Some(loc) = location.as_deref()
@@ -365,12 +377,7 @@ impl HttpService {
                 continue;
             }
             if opts.header_only {
-                let hdrs: Vec<(String, String)> = resp
-                    .headers()
-                    .iter()
-                    .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-                    .collect();
-                return Ok(Response { status, headers: hdrs, url, body: Vec::new() });
+                return Ok(Response { status, headers: header_pairs(resp.headers()), url, body: Vec::new() });
             }
             if status >= 400 && !opts.allow_error_status {
                 return Err(NetError::Request(format!("HTTPError (HTTP {status}) fetching {}", redact_url(&url))));
@@ -383,11 +390,7 @@ impl HttpService {
                     return Err(NetError::Value("Response exceeds the size limit".into()));
                 }
             }
-            let hdrs: Vec<(String, String)> = resp
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("").to_string()))
-                .collect();
+            let hdrs = header_pairs(resp.headers());
             let deflate = resp.headers().get("content-encoding").and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("deflate"));
             let raw = resp.body_mut().as_reader();
