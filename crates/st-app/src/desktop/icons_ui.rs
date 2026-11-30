@@ -33,7 +33,8 @@ enum Done {
     Station { key: String, epoch: u64, img: Option<Arc<RenderImage>>, derived: bool },
     Service { cid: String, epoch: u64, img: Option<Arc<RenderImage>> },
     Art { revision: u64, token: String, img: Option<Arc<RenderImage>> },
-    Recache { epoch: u64, key: String, row: Box<Row>, img: Option<Arc<RenderImage>> },
+    /// `stored`: the pixel size of the picture file that was written, which the table picture is shrunk from.
+    Recache { epoch: u64, key: String, row: Box<Row>, img: Option<(Arc<RenderImage>, (u32, u32))> },
 }
 
 struct State {
@@ -101,6 +102,12 @@ fn fit_cell(img: RgbaImage) -> RgbaImage {
 /// their size, and the art box and the service logos decode on their own paths.
 fn cell_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
     st_ui::wallpaper::decode(bytes).map(|i| st_ui::wallpaper::to_render_image(fit_cell(i)))
+}
+
+/// A re-fetched icon: the table picture, and the stored file's own size as its header gives it.
+fn recached(bytes: &[u8]) -> Option<(Arc<RenderImage>, (u32, u32))> {
+    let size = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    Some((cell_image(bytes)?, size))
 }
 
 /// Cancel queued icon jobs and forget the slots that were still fetching. A picture already kept stays.
@@ -386,7 +393,7 @@ impl IconManager {
             if cancel.is_cancelled() {
                 return;
             }
-            let img = store.best_station_icon(&row2, small, true, Some(&cancel)).and_then(|p| std::fs::read(p).ok()).and_then(|b| cell_image(&b));
+            let img = store.best_station_icon(&row2, small, true, Some(&cancel)).and_then(|p| std::fs::read(p).ok()).and_then(|b| recached(&b));
             let _ = tx.send(Done::Recache { epoch, key, row: Box::new(row2), img });
         }).is_ok()
     }
@@ -475,9 +482,8 @@ impl IconManager {
                     }
                 }
                 Done::Recache { epoch, key, row, img } if epoch == st.svc_epoch => match img {
-                    Some(i) => {
-                        let sz = i.size(0);
-                        out.messages.push(format!("Re-cached icon for {}  ({}\u{d7}{})", row.title, i32::from(sz.width), i32::from(sz.height)));
+                    Some((i, (w, h))) => {
+                        out.messages.push(format!("Re-cached icon for {}  ({w}\u{d7}{h})", row.title));
                         Self::put(&mut st, &key, Slot::Ready(i));
                         Self::trim(&mut st);
                         Self::renew_art(&mut st, *row);
