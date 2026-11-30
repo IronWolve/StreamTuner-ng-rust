@@ -225,11 +225,34 @@ pub fn atomic_write_with(
     write: impl FnOnce(&mut fs::File) -> Result<()>,
     gate: &mut dyn FnMut() -> Result<()>,
 ) -> Result<()> {
+    replace_file(target, open_private, sync, write, gate)
+}
+
+/// Atomic like `atomic_write`, for a file the user saves to hand to others (a theme): it is not made private. A file
+/// that is replaced keeps its permissions; a new one gets the usual ones.
+pub fn atomic_export(target: &Path, bytes: &[u8]) -> Result<()> {
+    let write = |f: &mut fs::File| -> Result<()> {
+        #[cfg(unix)]
+        if let Ok(old) = fs::metadata(target) {
+            f.set_permissions(old.permissions())?;
+        }
+        Ok(f.write_all(bytes)?)
+    };
+    replace_file(target, |p| OpenOptions::new().write(true).create_new(true).open(p), true, write, &mut || Ok(()))
+}
+
+fn replace_file(
+    target: &Path,
+    open: impl FnOnce(&Path) -> std::io::Result<fs::File>,
+    sync: bool,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+    gate: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     let dir = target.parent().ok_or_else(|| StoreError::msg("Invalid data file name"))?;
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     fs::create_dir_all(dir)?;
     let tmp = dir.join(tmp_name());
-    let mut f = open_private(&tmp)?;
+    let mut f = open(&tmp)?;
     let result = (|| -> Result<()> {
         let written = write(&mut f).and_then(|()| {
             f.flush()?;
