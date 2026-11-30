@@ -192,6 +192,15 @@ pub(crate) fn write_spaced(w: impl Write, value: &impl serde::Serialize) -> serd
     value.serialize(&mut Serializer::with_formatter(w, Spaced))
 }
 
+/// `path` with `.ext` added to its name, whatever bytes the name holds (a round trip through text would change a
+/// name that is not valid Unicode, and with it the folder or file that is written).
+pub fn append_extension(path: PathBuf, ext: &str) -> PathBuf {
+    let mut name = path.into_os_string();
+    name.push(".");
+    name.push(ext);
+    name.into()
+}
+
 fn open_private(path: &Path) -> std::io::Result<fs::File> {
     let mut o = OpenOptions::new();
     o.write(true).create_new(true);

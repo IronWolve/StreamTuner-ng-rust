@@ -369,7 +369,7 @@ impl OptionsView {
                 r2.update(cx, |r, cx| {
                     let Some(theme) = r.themes.iter().find(|x| x.id == id).cloned() else { return };
                     r.pick_save(&format!("{id}.json"), cx, move |this, path, cx| {
-                        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { path } else { std::path::PathBuf::from(format!("{}.json", path.display())) };
+                        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { path } else { st_store::files::append_extension(path, "json") };
                         if let Err(e) = st_store::files::atomic_write(&path, st_theme::theme_file_text(&theme).as_bytes(), true, &mut || Ok(())) {
                             this.info_dialog("Export failed", &e.to_string(), cx);
                         }

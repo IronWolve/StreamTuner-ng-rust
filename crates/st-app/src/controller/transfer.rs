@@ -176,7 +176,7 @@ impl Controller {
             self.set_status("Nothing to export \u{2014} the list is empty.", false, Some(5));
             return;
         }
-        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) { path } else { PathBuf::from(format!("{}.csv", path.display())) };
+        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) { path } else { st_store::files::append_extension(path, "csv") };
         self.set_status(&format!("Exporting {} stations\u{2026}", n(rows.len())), false, None);
         let secrets = self.d.settings.secret_values();
         let host = self.d.host.clone();
