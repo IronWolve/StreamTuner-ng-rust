@@ -1,0 +1,24 @@
+//! The address people see for a station whose stored address is only a routing token. The table (cell, sort, Fields
+//! box), the status line, Station Info and Copy URL all ask here; what is stored and played is not touched.
+
+use std::borrow::Cow;
+use std::sync::{Arc, RwLock};
+
+/// The public, credential-free address behind a stored one, if its source knows one.
+pub type AddressFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+static PROVIDER: RwLock<Option<AddressFn>> = RwLock::new(None);
+
+pub fn set_provider(f: AddressFn) {
+    *PROVIDER.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+/// The address to show for `url`: itself unless it is a token its source can translate.
+pub fn shown(url: &str) -> Cow<'_, str> {
+    // asked for every row of a sort, so ordinary addresses leave at once
+    if !url.starts_with("audioaddict://") {
+        return Cow::Borrowed(url);
+    }
+    let provider = PROVIDER.read().unwrap_or_else(|e| e.into_inner()).clone();
+    provider.and_then(|f| f(url)).map_or(Cow::Borrowed(url), Cow::Owned)
+}

@@ -142,6 +142,7 @@
 !/crates/st-theme/src/colors.rs
 !/crates/st-theme/src/lib.rs
 !/crates/st-ui/Cargo.toml
+!/crates/st-ui/src/address.rs
 !/crates/st-ui/src/lib.rs
 !/crates/st-ui/src/menuicons.rs
 !/crates/st-ui/src/table.rs

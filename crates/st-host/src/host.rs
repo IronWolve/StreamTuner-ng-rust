@@ -310,6 +310,14 @@ impl PluginHost {
         (self.persist)(&snapshot);
     }
 
+    /// The address to show for a stored token such as `<provider id>://...`, from the provider it names.
+    pub fn public_address(&self, url: &str) -> Option<String> {
+        let (cid, _) = url.split_once("://")?;
+        let provider = self.inner.lock().unwrap().providers.get(cid).map(|e| e.provider.clone())?;
+        // a provider's own code never takes the caller down, as in `call`
+        catch_unwind(AssertUnwindSafe(|| provider.public_address(url, self.options.as_ref()))).ok().flatten()
+    }
+
     /// The validated extra columns a provider declares (re-validated on every call).
     pub fn columns_for(&self, cid: &str) -> Vec<ExtraColumn> {
         let decl = self.meta(cid).map(|m| m.extra_columns).unwrap_or_default();

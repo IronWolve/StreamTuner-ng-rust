@@ -286,7 +286,8 @@ impl RootView {
                 items.push((label, text));
             }
             items.push(("Homepage".into(), st_core::security::display_url(&row.homepage)));
-            items.push(("URL".into(), st_core::security::display_url(&row.url)));
+            let address = st_ui::address::shown(&row.url);
+            items.push(("URL".into(), st_core::security::display_url(&address)));
             items.retain(|(_, v)| !v.trim().is_empty());
             // every value is read-only text that can be selected with the mouse and copied (Ctrl+C or right-click)
             let fields: Vec<(String, Entity<TextareaState>)> = items
@@ -298,7 +299,7 @@ impl RootView {
                 })
                 .collect();
             let all = items.iter().map(|(k, v)| format!("{k}: {v}")).collect::<Vec<_>>().join("\r\n");
-            let url = st_core::security::tokenized_url(&row.url);
+            let url = st_core::security::copy_url(&address);
             let song = row.playing.clone();
             let station = row.title.clone();
             Box::new(move |_w, _cx| {

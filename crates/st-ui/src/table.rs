@@ -1051,22 +1051,23 @@ impl StationTable {
         }
     }
 
-    fn raw_str<'a>(r: &'a Row, c: &Col) -> Option<&'a str> {
+    fn raw_str<'a>(r: &'a Row, c: &Col) -> Option<std::borrow::Cow<'a, str>> {
+        use std::borrow::Cow::Borrowed;
         match c {
-            Col::Title => Some(&r.title),
-            Col::Genre => Some(&r.genre),
-            Col::Format => Some(&r.format),
-            Col::Country => Some(&r.country),
-            Col::Description => Some(&r.description),
-            Col::Playing => Some(&r.playing),
-            Col::Url => Some(&r.url),
+            Col::Title => Some(Borrowed(&r.title)),
+            Col::Genre => Some(Borrowed(&r.genre)),
+            Col::Format => Some(Borrowed(&r.format)),
+            Col::Country => Some(Borrowed(&r.country)),
+            Col::Description => Some(Borrowed(&r.description)),
+            Col::Playing => Some(Borrowed(&r.playing)),
+            Col::Url => Some(crate::address::shown(&r.url)),
             _ => None,
         }
     }
 
     fn raw_text(r: &Row, c: &Col) -> String {
         if let Some(s) = Self::raw_str(r, c) {
-            return s.to_string();
+            return s.into_owned();
         }
         match c {
             Col::Extra(k) => extra_text(r, k, false),
@@ -1233,7 +1234,7 @@ impl StationTable {
             Col::Country => r.country.clone(),
             Col::Description => r.description.clone(),
             Col::Playing => r.playing.clone(),
-            Col::Url => st_core::security::display_url(&r.url),
+            Col::Url => st_core::security::display_url(&crate::address::shown(&r.url)),
             Col::Extra(k) => {
                 let kind = self.extra.iter().find(|e| &e.key == k).map(|e| e.kind);
                 let text = extra_text(r, k, kind == Some(st_core::ExtraKind::Int));

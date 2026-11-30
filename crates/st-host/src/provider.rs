@@ -210,6 +210,12 @@ pub trait Provider: Send + Sync + 'static {
         Ok(PageResult::List(self.update_streams(ctx, category, search)?))
     }
 
+    /// The credential-free address to show for a stored routing token; `None` when the stored address is the one to
+    /// show. Called while the window paints: no network, no secrets.
+    fn public_address(&self, _url: &str, _options: &dyn OptionSource) -> Option<String> {
+        None
+    }
+
     /// Resolve a row to a playable URL (providers with `needs_resolve`); the default returns the row.
     fn resolve_url(&self, _ctx: &CallContext, row: &Row) -> ProviderResult<Row> {
         Ok(row.clone())

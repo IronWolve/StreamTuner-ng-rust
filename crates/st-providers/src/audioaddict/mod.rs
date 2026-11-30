@@ -9,15 +9,16 @@
 //! the first `File<N>=` line whose URL is `http(s)://prem<N>.<domain>/<one segment>` with the default port and no query or
 //! fragment becomes `<stream>?<percent-encoded key>`.
 
+use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::Value;
 use st_core::compat::{py_truthy, strip};
 use st_core::security::valid_url;
 use st_core::urlparse::{quote, urlsplit};
 use st_core::{ExtraColumn, ExtraKind, Row};
-use st_host::{fan_out, CallContext, OptionSpec, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
+use st_host::{fan_out, CallContext, OptionSource, OptionSpec, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const ID: &str = "audioaddict";
@@ -33,6 +34,14 @@ const NETWORKS: [(&str, &str, &str); 6] = [
     ("ZenRadio", "zenradio", "zenradio.com"),
 ];
 
+/// How many mirrors resolved this session are remembered.
+const KEPT_ADDRESSES: usize = 512;
+
+/// The saved quality choice, with anything unknown read as the default.
+fn quality_of(options: &dyn OptionSource) -> String {
+    options.get("audioaddict_quality").filter(|q| matches!(q.as_str(), "_hi" | "" | "_aac")).unwrap_or_else(|| "_hi".into())
+}
+
 /// option value -> (playlist quality, MIME type, bitrate)
 fn quality_set(q: &str) -> (&'static str, &'static str, u32) {
     match q {
@@ -45,17 +54,32 @@ fn quality_set(q: &str) -> (&'static str, &'static str, u32) {
 pub struct AudioAddict {
     api: String,
     playlist_api: String,
+    /// (token, quality) -> the stream address, without the key, that the playlist gave; oldest first.
+    addresses: Mutex<IndexMap<(String, String), String>>,
 }
 
 impl AudioAddict {
     pub fn new() -> AudioAddict {
-        AudioAddict { api: "https://api.audioaddict.com/v1".into(), playlist_api: "https://api.audioaddict.com/v1".into() }
+        AudioAddict::at("https://api.audioaddict.com/v1".into())
     }
 
     /// Tests: a local stub base replacing `https://api.audioaddict.com/v1`.
     pub fn with_base(base: &str) -> AudioAddict {
-        let b = base.trim_end_matches('/').to_string();
-        AudioAddict { api: b.clone(), playlist_api: b }
+        AudioAddict::at(base.trim_end_matches('/').to_string())
+    }
+
+    fn at(api: String) -> AudioAddict {
+        AudioAddict { playlist_api: api.clone(), api, addresses: Mutex::default() }
+    }
+
+    fn remember(&self, token: &str, quality: &str, address: &str) {
+        let mut kept = self.addresses.lock().unwrap_or_else(|e| e.into_inner());
+        let key = (token.to_string(), quality.to_string());
+        kept.shift_remove(&key);
+        kept.insert(key, address.to_string());
+        while kept.len() > KEPT_ADDRESSES {
+            kept.shift_remove_index(0);
+        }
     }
 
     fn network_rows(&self, ctx: &CallContext, category: &str, net: &str, domain: &str, search: Option<&str>) -> ProviderResult<Vec<Row>> {
@@ -173,6 +197,33 @@ impl Provider for AudioAddict {
         Ok(found)
     }
 
+    /// The mirror the playlist gave once the station has been resolved; until then the first premium mirror and the
+    /// mount the network uses for the chosen quality.
+    fn public_address(&self, url: &str, options: &dyn OptionSource) -> Option<String> {
+        if !url.starts_with(SCHEME) || !valid_url(url, true, false, false) {
+            return None;
+        }
+        let quality = quality_of(options);
+        let kept = self.addresses.lock().unwrap_or_else(|e| e.into_inner()).get(&(url.to_string(), quality.clone())).cloned();
+        if kept.is_some() {
+            return kept;
+        }
+        let parsed = urlsplit(url).ok()?;
+        let domain = parsed.hostname()?;
+        let channel = parsed.path.trim_start_matches('/');
+        let (prefix, suffix) = if matches!(domain.as_str(), "di.fm" | "radiotunes.com") {
+            ("", quality.as_str())
+        } else {
+            let suffix = match quality.as_str() {
+                "_hi" => "",
+                "" => "_aac",
+                _ => "_low",
+            };
+            (if domain == "zenradio.com" { "zr" } else { "" }, suffix)
+        };
+        Some(format!("http://prem1.{domain}/{prefix}{channel}{suffix}"))
+    }
+
     fn resolve_url(&self, ctx: &CallContext, row: &Row) -> ProviderResult<Row> {
         let origin = "audioaddict::resolve_url";
         if !row.url.starts_with(SCHEME) {
@@ -188,7 +239,7 @@ impl Provider for AudioAddict {
         if listen_key.is_empty() {
             return Err(ProviderError::new("ValueError", "An AudioAddict subscriber listen key is required", origin));
         }
-        let q = ctx.options.get("audioaddict_quality").unwrap_or_else(|| "_hi".into());
+        let q = quality_of(ctx.options.as_ref());
         let (quality, mime, bitrate) = quality_set(&q);
         let net = NETWORKS.iter().find(|(_, _, d)| *d == domain).map(|(_, n, _)| *n).unwrap_or("di");
         let mut o = ctx.request();
@@ -221,6 +272,7 @@ impl Provider for AudioAddict {
             {
                 continue;
             }
+            self.remember(&row.url, &q, stream);
             let mut out = row.clone();
             out.url = format!("{stream}?{}", quote(&listen_key));
             out.format = mime.into();

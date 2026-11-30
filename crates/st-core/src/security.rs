@@ -295,14 +295,32 @@ pub fn redact_text(value: &str, secrets: &[String]) -> String {
 
 /// The address as drawn in the table, Station Info and the click status line. The path and query stay.
 /// A `user:password` is dropped. The value of a credential-looking parameter is replaced, and the key is kept.
-/// A query that has a part with no `=` is hidden whole. Copying the address does not use this.
+/// A query that has a part with no `=` is hidden whole. Copying the address does not use this (see `copy_url`).
 fn private_parameter(key: &str) -> bool {
     is_secret_key(key)
         || ["key", "auth", "sig", "signature", "jwt", "session", "ticket"].iter().any(|p| key.eq_ignore_ascii_case(p))
 }
 
+/// The working stream address for Copy URL: nothing is masked, but a premium address of the AudioAddict networks
+/// keeps only its server and mount, without the listen key.
+pub fn copy_url(value: &str) -> String {
+    if !contains_prem(value.as_bytes()) {
+        return value.to_string();
+    }
+    if let Ok(url) = urlsplit(value) {
+        let host = url.hostname().unwrap_or_default();
+        if let Some(rest) = host.strip_prefix("prem") {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            if digits > 0 && rest[digits..].strip_prefix('.').is_some_and(|domain| AUDIOADDICT_DOMAINS.contains(&domain)) {
+                return urlunsplit(&url.scheme, url.host_without_userinfo(), &url.path, "", "");
+            }
+        }
+    }
+    value.to_string()
+}
+
 pub fn display_url(value: &str) -> String {
-    let value = tokenized_url(value);
+    let value = copy_url(value);
     match urlsplit(&value) {
         Err(_) => "[invalid URL]".to_string(),
         Ok(url) => {
