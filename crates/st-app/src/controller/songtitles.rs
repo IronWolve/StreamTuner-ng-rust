@@ -91,9 +91,12 @@ impl Controller {
         }
         self.hunt.answered += 1;
         if let Some(t) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
+            let t = self.redact(&t);
             self.hunt.found += 1;
             self.hunt.new_titles.push((url.clone(), t.clone()));
             self.fav_songs.insert(url, t);
+        } else if self.fav_songs.remove(&url).is_some() {
+            self.hunt.new_titles.push((url, String::new()));
         }
         let finished = self.hunt.answered >= self.hunt.total;
         if finished || self.hunt.answered % 10 == 0 {

@@ -12,8 +12,8 @@ enum Phase {
     Resolving { retry: bool },
     /// The engine has been given it and has not opened it yet. `original` is the row as picked, which History records.
     Connecting { original: Row, since: Instant },
-    /// The engine opened it. `since` is when it was given to the engine.
-    Playing { since: Instant },
+    /// The engine opened it. `since` is when it was given to the engine; `heard_since` is when sound was first heard for this generation.
+    Playing { since: Instant, heard_since: Option<Instant> },
     /// It dropped after it had sound and is started again at `due`.
     Waiting { due: Instant },
 }
@@ -26,7 +26,9 @@ struct Held {
     /// `Connecting` or `Playing`.
     phase: Phase,
     heard: bool,
+    retriable: bool,
     retries: u8,
+    codec: String,
 }
 
 /// The playback state. Two numbers tell late answers apart: `lookup_gen` names the newest request (a lookup answers
@@ -42,15 +44,31 @@ pub(super) struct Playback {
     held: Option<Held>,
     /// The station on the line has produced sound, so a drop may be tried again.
     heard: bool,
+    /// The resolved URL handed to the engine is a network stream eligible for auto-reconnect.
+    retriable: bool,
     /// How many times the current drop has been tried again (0 to 5).
     retries: u8,
+    /// Normalized codec name of the playing stream, for the stable tray line.
+    codec: String,
     /// The audio engine was still starting when last looked at; `sync_engine` watches until it is up or has failed.
     engine_starting: bool,
 }
 
 impl Playback {
     pub(super) fn new(engine_starting: bool) -> Playback {
-        Playback { phase: Phase::Stopped, lookup_gen: 0, engine_gen: 0, held: None, heard: false, retries: 0, engine_starting }
+        Playback { phase: Phase::Stopped, lookup_gen: 0, engine_gen: 0, held: None, heard: false, retriable: false, retries: 0, codec: String::new(), engine_starting }
+    }
+
+    pub(super) fn is_playing(&self) -> bool {
+        matches!(self.phase, Phase::Playing { .. })
+    }
+
+    pub(super) fn has_live_track(&self) -> bool {
+        matches!(self.phase, Phase::Playing { .. } | Phase::Waiting { .. })
+    }
+
+    pub(super) fn codec(&self) -> &str {
+        &self.codec
     }
 }
 
@@ -99,6 +117,11 @@ impl Controller {
                 if queued {
                     self.pb.held = None;
                     self.pb.phase = Phase::Stopped;
+                    self.pb.heard = false;
+                    self.pb.retriable = false;
+                    self.pb.retries = 0;
+                    self.pb.codec.clear();
+                    self.last_np.clear();
                     self.view.playing = None;
                     self.view.player_text = "Connection failed".into();
                     self.view.stream_info.clear();
@@ -171,9 +194,9 @@ impl Controller {
             return Err("Enter a valid stream URL (http, https, icy or mmsh)".into());
         }
         let mut row = Row::make(&redact_url(url), url);
-        row.source = self.view.current_service.clone().filter(|s| st_core::security::valid_id(s));
+        row.source = Some(LOCAL.into());
         self.supersede(false);
-        self.view.playing = Some(Playing { row: row.clone(), source: self.view.current_service.clone().unwrap_or_default() });
+        self.view.playing = Some(Playing { row: row.clone(), source: LOCAL.into() });
         self.start_playback(row.clone(), &row, false);
         Ok(())
     }
@@ -187,7 +210,15 @@ impl Controller {
             phase @ (Phase::Connecting { .. } | Phase::Playing { .. }) => {
                 // an opened station under a connecting one has left the engine already; only the newer one is kept
                 let text = self.view.player_text.clone();
-                self.pb.held = self.view.playing.clone().map(|station| Held { station, text, phase, heard: self.pb.heard, retries: self.pb.retries });
+                self.pb.held = self.view.playing.clone().map(|station| Held {
+                    station,
+                    text,
+                    phase,
+                    heard: self.pb.heard,
+                    retriable: self.pb.retriable,
+                    retries: self.pb.retries,
+                    codec: self.pb.codec.clone(),
+                });
             }
             // the station the engine holds was kept when that lookup began
             Phase::Resolving { .. } => {}
@@ -195,7 +226,9 @@ impl Controller {
         }
         if !retry {
             self.pb.heard = false;
+            self.pb.retriable = false;
             self.pb.retries = 0;
+            self.pb.codec.clear();
         }
     }
 
@@ -267,6 +300,8 @@ impl Controller {
             return;
         }
         self.pb.engine_gen = generation;
+        self.pb.retriable = retriable_stream(&to_play.url);
+        self.pb.codec.clear();
         // the engine has dropped a station that was still connecting; one that plays stays until this one opens
         if !matches!(self.pb.held, Some(Held { phase: Phase::Playing { .. }, .. })) {
             self.pb.held = None;
@@ -301,14 +336,21 @@ impl Controller {
                 self.view.player_text = held.text;
                 self.pb.phase = held.phase;
                 self.pb.heard = held.heard;
+                self.pb.retriable = held.retriable;
                 self.pb.retries = held.retries;
+                self.pb.codec = held.codec;
                 true
             }
             None => {
                 self.view.playing = None;
                 self.pb.phase = Phase::Stopped;
+                self.pb.retriable = false;
+                self.pb.codec.clear();
                 false
             }
         }
     }
 }
+
+#[cfg(test)]
+include!("playback.tests.rs");

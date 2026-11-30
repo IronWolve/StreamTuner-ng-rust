@@ -54,8 +54,8 @@ impl Controller {
     pub(super) fn start_all_search(&mut self, query: &str) {
         self.cancel_load();
         self.view_gen += 1;
-        self.retain_buf.clear();
-        self.live_buf.clear();
+        self.retain_buf = Vec::new();
+        self.live_buf = Vec::new();
         let ids = self.all_search_candidates();
         self.view.live_titles.clear();
         self.view.row_patch.clear();
@@ -262,6 +262,7 @@ impl Controller {
         a.failures.clear();
         a.pending = failed.clone();
         a.rows = (*self.view.rows).clone();
+        a.seen = a.rows.iter().map(|r| r.url.clone()).collect();
         let msg = format!("Retrying {} services; keeping previous results\u{2026}", failed.len());
         self.view.can_retry = false;
         self.view.can_cancel = true;

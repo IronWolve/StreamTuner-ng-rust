@@ -28,6 +28,9 @@ impl Controller {
             return;
         }
         self.cache_gen += 1;
+        self.ra_index = None;
+        self.ra = None;
+        self.view.reload_all = false;
         for (_, j) in self.bg.drain() {
             j.cancel.cancel();
         }
@@ -50,7 +53,9 @@ impl Controller {
         // what is on screen came from what was just removed
         self.mem.clear();
         self.cat_mem.clear();
-        self.reload();
+        if !matches!(self.view.current_service.as_deref(), Some(FAVORITES) | Some(LOCAL)) {
+            self.reload();
+        }
     }
 }
 

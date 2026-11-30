@@ -78,12 +78,34 @@ impl Controller {
 
     /// The track title the station announced last (empty before the first one); meaningful while something plays.
     pub fn track_title(&self) -> &str {
-        &self.last_np
+        if self.pb.has_live_track() { &self.last_np } else { "" }
     }
 
     /// `track_title` as it may be shown outside the window: with any credential in it hidden.
     pub fn shown_track_title(&self) -> String {
-        self.redact(&self.last_np)
+        if self.pb.has_live_track() { self.redact(&self.last_np) } else { String::new() }
+    }
+
+    /// Stable now-playing line for the tray menu, unaffected by live VBR bitrate changes.
+    pub fn tray_now_playing(&self) -> String {
+        let Some(playing) = self.view.playing.as_ref() else {
+            return "Stopped".to_string();
+        };
+        if self.pb.is_playing() {
+            let shown = if self.last_np.is_empty() {
+                playing.row.title.clone()
+            } else {
+                self.redact(&self.last_np)
+            };
+            let codec = self.pb.codec();
+            if codec.is_empty() {
+                shown
+            } else {
+                format!("{shown}   -   {codec}")
+            }
+        } else {
+            self.view.player_text.clone()
+        }
     }
 
     pub fn set_visualization(&mut self, mode: &str) {

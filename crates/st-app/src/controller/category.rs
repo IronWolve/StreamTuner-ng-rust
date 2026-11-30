@@ -14,8 +14,8 @@ impl Controller {
         let Some(cid) = self.view.current_service.clone() else { return };
         self.cancel_load();
         self.view_gen += 1;
-        self.retain_buf.clear();
-        self.live_buf.clear();
+        self.retain_buf = Vec::new();
+        self.live_buf = Vec::new();
         self.view.current_category = Some(cat.to_string());
         self.record_nav();
         self.view.search_text.clear();
@@ -27,6 +27,7 @@ impl Controller {
         self.view.row_patch.clear();
         self.view.rows_rev += 1;
         let meta = self.meta(&cid);
+        let local = meta.as_ref().is_some_and(|m| m.local_files);
         let title = self.title_of(&cid);
         let direct = cid == FAVORITES || cid == LOCAL;
         // the derived listeners view
@@ -38,8 +39,34 @@ impl Controller {
             } else {
                 self.set_status("Loading the full list to find stations with listeners\u{2026}", false, None);
                 self.view.notice = "Loading the full list to find stations with listeners\u{2026}".into();
-                // the pages stay off screen: only the filtered list is shown, when the load has ended (see `on_page`)
-                self.start_load(&cid, &all, None, true, true);
+                self.view.loading = true;
+                self.view.can_cancel = true;
+                let token = self.next_token();
+                let tx = self.tx.clone();
+                let disk = self.d.disk.clone();
+                let (cid_s, all_s) = (cid.clone(), all.clone());
+                let stop = self.disk_cancel.clone();
+                if self.cache.submit(0, move || {
+                    if stop.is_cancelled() {
+                        return;
+                    }
+                    let hit = disk.load_with_local(&cid_s, &all_s, local).and_then(|(p, age)| match p {
+                        Payload::Rows(r) => {
+                            let cost = r.iter().map(row_cost).sum();
+                            Some((r, age, cost))
+                        }
+                        _ => None,
+                    });
+                    if stop.is_cancelled() {
+                        return;
+                    }
+                    let _ = tx.send(Event::RowsDisk { token, cid: cid_s, cat: all_s, for_listeners: true, hit });
+                }).is_ok() {
+                    self.listeners_job = Some(token);
+                } else {
+                    // the pages stay off screen: only the filtered list is shown, when the load has ended (see `on_page`)
+                    self.start_load(&cid, &all, None, true, true);
+                }
             }
             return;
         }
@@ -68,7 +95,7 @@ impl Controller {
             if stop.is_cancelled() {
                 return;
             }
-            let hit = disk.load(&cid_s, &cat_s).and_then(|(p, age)| match p {
+            let hit = disk.load_with_local(&cid_s, &cat_s, local).and_then(|(p, age)| match p {
                 Payload::Rows(r) => {
                     let cost = r.iter().map(row_cost).sum();
                     Some((r, age, cost))
@@ -78,7 +105,7 @@ impl Controller {
             if stop.is_cancelled() {
                 return;
             }
-            let _ = tx.send(Event::RowsDisk { token, cid: cid_s, cat: cat_s, hit });
+            let _ = tx.send(Event::RowsDisk { token, cid: cid_s, cat: cat_s, for_listeners: false, hit });
         }).is_err() {
             self.start_load(&cid, cat, None, false, true);
         }
@@ -103,9 +130,16 @@ impl Controller {
         let token = self.next_token();
         let tx = self.tx.clone();
         let base = self.view.rows.clone();
+        let stop = self.disk_cancel.clone();
         // a full queue leaves the All snapshot alone on screen
         let _ = self.cache.submit(0, move || {
+            if stop.is_cancelled() {
+                return;
+            }
             let rows: Vec<Row> = MemCache::merge_parts(&parts).into_iter().take(DISPLAY_CAP).cloned().collect();
+            if stop.is_cancelled() {
+                return;
+            }
             if rows != *base {
                 let _ = tx.send(Event::AllUnion { token, base, rows, said });
             }
@@ -173,9 +207,10 @@ impl Controller {
         self.refresh_services();
         let direct = cid == FAVORITES || cid == LOCAL;
         if direct {
-            self.hunt.wanted = cid == FAVORITES && self.d.settings.get_bool("reload_favorites_song", true);
+            let hunt = cid == FAVORITES && self.d.settings.get_bool("reload_favorites_song", true);
             if let Some(c) = cat {
                 self.select_category(&c);
+                self.hunt.wanted = hunt && self.load.is_some();
             }
             return;
         }

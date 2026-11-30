@@ -31,7 +31,7 @@ pub fn arrange_categories(meta: &ProviderMeta, names: &[String]) -> Vec<String> 
     }
     let mut rest: Vec<String> = names.iter().filter(|n| !out.contains(n)).cloned().collect();
     if meta.category_sort {
-        rest.sort_by_key(|n| n.to_lowercase());
+        rest.sort_by_cached_key(|n| n.to_lowercase());
     }
     out.extend(rest);
     if let (Some(all), Some(lc)) = (&meta.all_category, &meta.listeners_category) {
@@ -67,6 +67,7 @@ impl Controller {
             services: Vec::new(),
             current_service: None,
             categories: Vec::new(),
+            categories_rev: 0,
             categories_loading: false,
             current_category: None,
             rows: Arc::new(Vec::new()),

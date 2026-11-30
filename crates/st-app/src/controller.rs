@@ -105,6 +105,7 @@ pub struct View {
     pub services: Vec<ServiceEntry>,
     pub current_service: Option<String>,
     pub categories: Vec<String>,
+    pub categories_rev: u64,
     pub categories_loading: bool,
     pub current_category: Option<String>,
     pub rows: Arc<Vec<Row>>,
@@ -163,7 +164,7 @@ struct Token {
 enum Event {
     CatsDisk { cgen: u64, svc: u64, cid: String, hit: Option<(Vec<String>, f64)> },
     Cats { cgen: u64, svc: u64, cid: String, result: st_core::CallResult<CallData>, fresh: bool },
-    RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64, usize)> },
+    RowsDisk { token: Token, cid: String, cat: String, for_listeners: bool, hit: Option<(Vec<Row>, f64, usize)> },
     ListenerRows { token: Token, rows: Vec<Row> },
     /// The All category with the newer category snapshots merged in, made from `base`.
     AllUnion { token: Token, base: Arc<Vec<Row>>, rows: Vec<Row>, said: String },
@@ -173,7 +174,7 @@ enum Event {
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
     /// The saved lists a Reload all run was waiting for, with the open list at the time of the request.
     ReloadIndex { id: u64, current: (Option<String>, Option<String>), pairs: Vec<(String, String)> },
-    BgDone { job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, error: String },
+    BgDone { job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, cancelled: bool, error: String },
     /// A favorite's stream announced (or did not announce) its song.
     SongFound { round: u64, url: String, title: Option<String> },
     SongsLoaded(crate::songlog::Loaded),
@@ -276,6 +277,8 @@ struct LoadHandle {
     /// What the sources said about pages that arrived (rejected rows, for one): the first two different ones.
     notes: Vec<String>,
     cost: usize,
+    /// `view.rows_rev` of the list this load last put on screen: another revision means a row was removed in place.
+    shown_rev: u64,
 }
 
 /// Everything the controller is built from; tests pass fakes.
@@ -445,7 +448,7 @@ impl Controller {
             .filter(|id| host.is_enabled(id) && host.is_visible(id))
             .filter_map(|id| host.meta(&id).map(|m| ServiceEntry { id: id.clone(), title: m.title, icon: m.icon_emoji, status: host.status(&id) }))
             .collect();
-        others.sort_by_key(|e| e.title.to_lowercase());
+        others.sort_by_cached_key(|e| e.title.to_lowercase());
         list.extend(others);
         self.view.services = list;
     }
@@ -473,12 +476,16 @@ impl Controller {
     }
 
     /// The 1 s status poll: playback text, the end-of-stream check and the writer's error list.
-    pub fn tick_1s(&mut self) {
-        self.sync_engine();
-        self.sync_play_start();
+    /// True when anything on screen changed.
+    pub fn tick_1s(&mut self) -> bool {
+        let mut changed = self.sync_engine();
+        changed |= self.sync_play_start();
         self.bg_secs += 1;
         if self.ra.is_some() {
+            let status_seq = self.view.status.seq;
+            let reload_all = self.view.reload_all;
             self.pump_reload_all();
+            changed |= self.view.status.seq != status_seq || self.view.reload_all != reload_all;
         }
         if self.bg_secs >= BACKGROUND_REFRESH_SECS {
             self.bg_secs = 0;
@@ -491,7 +498,7 @@ impl Controller {
             }
         }
         self.run_due_refresh();
-        self.poll_playback();
+        changed |= self.poll_playback();
         self.presence_tick();
         if self.history_unread && !self.history_loading {
             self.history_retry_secs += 1;
@@ -509,7 +516,9 @@ impl Controller {
         if !errs.is_empty() {
             let m = self.redact(&errs.join("; "));
             self.set_status(&format!("\u{26a0} Data could not be saved: {m}"), true, None);
+            changed = true;
         }
+        changed
     }
 
     /// Publish live text separately so a song change never copies the catalog.

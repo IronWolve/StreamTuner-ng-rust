@@ -5,6 +5,9 @@ use super::*;
 impl Controller {
     /// Follow the engine while a station connects: opened, refused, or not opened. True when something changed.
     pub(in crate::controller) fn sync_play_start(&mut self) -> bool {
+        if !matches!(self.pb.phase, Phase::Resolving { .. } | Phase::Connecting { .. }) {
+            return false;
+        }
         let snap = self.d.player.snapshot();
         if snap.generation != self.pb.engine_gen {
             return false;
@@ -16,7 +19,7 @@ impl Controller {
                 let (original, since) = (original.clone(), *since);
                 if opened {
                     self.pb.held = None;
-                    self.pb.phase = Phase::Playing { since };
+                    self.pb.phase = Phase::Playing { since, heard_since: snap.heard.then(Instant::now) };
                     self.accept_playback(&original);
                     return true;
                 }
@@ -36,7 +39,8 @@ impl Controller {
         let Some(held) = &mut self.pb.held else { return false };
         let Phase::Connecting { original, since } = &held.phase else { return false };
         let (original, since) = (original.clone(), *since);
-        held.phase = Phase::Playing { since };
+        held.phase = Phase::Playing { since, heard_since: None };
+        held.codec.clear();
         let source = held.station.source.clone();
         self.last_np.clear();
         self.record_start(&original, &source);
@@ -60,6 +64,7 @@ impl Controller {
 
     fn accept_playback(&mut self, original: &Row) {
         self.last_np.clear();
+        self.pb.codec.clear();
         let source = self.view.playing.as_ref().map(|p| p.source.clone()).unwrap_or_default();
         self.record_start(original, &source);
     }
@@ -94,7 +99,9 @@ impl Controller {
         self.pb.phase = Phase::Stopped;
         self.pb.held = None;
         self.pb.heard = false;
+        self.pb.retriable = false;
         self.pb.retries = 0;
+        self.pb.codec.clear();
         self.d.player.stop();
         self.view.player_text = "Stopped".into();
         self.view.stream_info.clear();
@@ -117,7 +124,7 @@ impl Controller {
     /// while it waits. A station that never played is not. True when a try is now waiting.
     pub(super) fn schedule_retry(&mut self) -> bool {
         let Some(playing) = self.view.playing.as_ref() else { return false };
-        if !self.pb.heard || !retriable_stream(&playing.row.url) || self.pb.retries >= 5 {
+        if !self.pb.heard || !self.pb.retriable || self.pb.retries >= 5 {
             return false;
         }
         let title = playing.row.title.clone();
@@ -148,7 +155,10 @@ impl Controller {
         self.pb.phase = Phase::Stopped;
         self.pb.held = None;
         self.pb.heard = false;
+        self.pb.retriable = false;
         self.pb.retries = 0;
+        self.pb.codec.clear();
+        self.last_np.clear();
         self.queue_presence(PresenceAction::Clear);
         let (text, error) = end_text(&self.redact(reason), exhausted);
         self.set_status(&text, error, None);
@@ -156,57 +166,87 @@ impl Controller {
 
     /// The playback part of the 1 s poll: start a try that is due, then follow the station that plays. Only values of
     /// the generation the engine was given this station under are read, so another station's titles never land here.
-    pub(in crate::controller) fn poll_playback(&mut self) {
+    /// True when anything on screen changed.
+    pub(in crate::controller) fn poll_playback(&mut self) -> bool {
+        let mut changed = false;
         if let Phase::Waiting { due } = self.pb.phase {
             if Instant::now() >= due {
                 if let Some(row) = self.view.playing.as_ref().map(|p| p.row.clone()) {
                     self.request(&row, true);
+                    changed = true;
                 }
             }
         }
-        let Phase::Playing { since } = self.pb.phase else { return };
+        let Phase::Playing { since, mut heard_since } = self.pb.phase else { return changed };
         let snap = self.d.player.snapshot();
         if snap.generation != self.pb.engine_gen {
-            return;
+            return changed;
         }
         if snap.heard {
             self.pb.heard = true;
+            if heard_since.is_none() {
+                let now = Instant::now();
+                heard_since = Some(now);
+                if let Phase::Playing { heard_since: slot, .. } = &mut self.pb.phase {
+                    *slot = Some(now);
+                }
+            }
         }
         if snap.playing {
-            self.show_stream(&snap);
-            if self.pb.retries > 0 && since.elapsed() > Duration::from_secs(20) {
+            changed |= self.show_stream(&snap);
+            if self.pb.retries > 0 && heard_since.is_some_and(|t| t.elapsed() > Duration::from_secs(20)) {
                 self.pb.retries = 0;
             }
-        } else if since.elapsed() > Duration::from_secs(1) && !self.schedule_retry() {
-            self.end_stream(stream_error(&snap), "Stopped");
+        } else if since.elapsed() > Duration::from_secs(1) {
+            if !self.schedule_retry() {
+                self.end_stream(stream_error(&snap), "Stopped");
+            }
+            changed = true;
         }
+        changed
     }
 
     /// The player line and the stream label of a station that plays, and its song when that changed.
-    fn show_stream(&mut self, snap: &st_player::Snapshot) {
+    fn show_stream(&mut self, snap: &st_player::Snapshot) -> bool {
         let np = snap.icy_title.clone();
         let title = self.view.playing.as_ref().map(|p| p.row.title.clone()).unwrap_or_default();
         let codec = snap.codec.replace("mpeg", "mp3").replace("float", "");
         let codec = codec.trim().to_string();
-        let meta = [if snap.bitrate_kbps > 0 { format!("{}k", snap.bitrate_kbps) } else { String::new() }, codec].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" / ");
-        let shown = if np.is_empty() { title } else { np.clone() };
-        self.view.player_text = match snap.buffer_percent {
+        let meta = [if snap.bitrate_kbps > 0 { format!("{}k", snap.bitrate_kbps) } else { String::new() }, codec.clone()]
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>()
+            .join(" / ");
+        self.pb.codec = codec;
+        let shown = if np.is_empty() { title } else { self.redact(&np) };
+        let player_text = match snap.buffer_percent {
             Some(b) if b < 100 => format!("Buffering \u{2014} {shown}"),
             _ if !meta.is_empty() => format!("{shown}   -   {meta}"),
             _ => format!("Connecting \u{2014} {shown}"),
         };
-        self.view.stream_info = match snap.buffer_percent {
+        let stream_info = match snap.buffer_percent {
             Some(b) if b < 100 && !meta.is_empty() => format!("\u{25b6} {meta} \u{b7} buffer {b}%"),
             Some(b) if b < 100 => format!("\u{25b6} buffer {b}%"),
             _ if !meta.is_empty() => format!("\u{25b6} {meta}"),
             _ => "\u{25b6}".into(),
         };
+        let mut changed = false;
+        if self.view.player_text != player_text {
+            self.view.player_text = player_text;
+            changed = true;
+        }
+        if self.view.stream_info != stream_info {
+            self.view.stream_info = stream_info;
+            changed = true;
+        }
         if np != self.last_np {
             self.last_np = np.clone();
             if !np.is_empty() {
                 self.apply_now_playing(&np);
+                changed = true;
             }
         }
+        changed
     }
 
     /// A new song of the station that plays: the pop-up, presence, the song list and the row's Playing cell.

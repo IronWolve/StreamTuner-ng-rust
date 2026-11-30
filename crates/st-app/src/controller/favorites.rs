@@ -108,7 +108,7 @@ impl Controller {
             return;
         }
         let msg = format!("Removed from Local: {title}");
-        if self.view.current_service.as_deref() == Some(LOCAL) && self.drop_row_in_place(url) {
+        if !self.view.in_search && self.view.current_service.as_deref() == Some(LOCAL) && self.drop_row_in_place(url) {
             self.hold_notice(&msg);
         } else {
             self.set_status(&msg, false, Some(3));
@@ -117,6 +117,7 @@ impl Controller {
 
     /// Take one station out of the list on screen. The sort, the scroll place and the other rows stay.
     fn drop_row_in_place(&mut self, url: &str) -> bool {
+        self.live_buf.retain(|r| r.url != url);
         if !self.view.rows.iter().any(|r| r.url == url) {
             return false;
         }

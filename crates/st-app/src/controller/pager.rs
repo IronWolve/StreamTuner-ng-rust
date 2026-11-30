@@ -11,7 +11,6 @@ impl Controller {
         let meta = self.meta(cid);
         let stop_on_repeat = search.is_none() && !meta.as_ref().is_some_and(|m| m.overlapping_pages);
         let (ps, pb) = meta.as_ref().map_or((None, None), |m| (m.page_size, m.page_batch_size));
-        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), partial: false, errors: Vec::new(), capped: false, notes: Vec::new(), cost: 0 });
         self.view.loading = true;
         self.view.can_cancel = true;
         self.view.can_retry = false;
@@ -29,13 +28,27 @@ impl Controller {
         } else if self.view.notice.is_empty() {
             self.view.notice = format!("Loading {cat}\u{2026}");
         }
-        self.retain_buf.clear();
-        self.live_buf.clear();
+        self.load = Some(LoadHandle {
+            token,
+            cancel: cancel.clone(),
+            cid: cid.into(),
+            category: cat.into(),
+            search: search.map(str::to_string),
+            retain,
+            cacheable: cacheable && search.is_none(),
+            partial: false,
+            errors: Vec::new(),
+            capped: false,
+            notes: Vec::new(),
+            cost: 0,
+            shown_rev: self.view.rows_rev,
+        });
+        self.retain_buf = Vec::new();
+        self.live_buf = Vec::new();
         let host = self.d.host.clone();
         let tx = self.tx.clone();
         let (cid_s, cat_s, search_s) = (cid.to_string(), cat.to_string(), search.map(str::to_string));
         let job = move || {
-            let inf = usize::MAX;
             let mut offset = 0usize;
             let mut limit = ps.filter(|p| *p > 0);
             let mut failed_once = false;
@@ -69,7 +82,7 @@ impl Controller {
                             }
                             std::thread::sleep(Duration::from_millis(50));
                         }
-                        limit = pb.or(Some(inf)).filter(|l| *l != inf);
+                        limit = pb.or(ps).filter(|l| *l > 0);
                         continue;
                     }
                     let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), cost: 0, status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true, retrying: false });
@@ -150,10 +163,16 @@ impl Controller {
 
     pub(super) fn publish_foreground(&mut self, last: bool) {
         let base = self.view.rows.len();
+        let extends = self.load.as_ref().is_some_and(|l| l.shown_rev == self.view.rows_rev);
         self.view.rows = Arc::new(if last { std::mem::take(&mut self.live_buf) } else { self.live_buf.clone() });
-        self.view.rows_append_base = base;
         self.view.rows_rev += 1;
-        self.view.rows_append_rev = self.view.rows_rev;
+        if extends {
+            self.view.rows_append_base = base;
+            self.view.rows_append_rev = self.view.rows_rev;
+        }
+        if let Some(l) = self.load.as_mut() {
+            l.shown_rev = self.view.rows_rev;
+        }
         self.view.notice.clear();
     }
 
@@ -237,6 +256,8 @@ impl Controller {
         } else {
             self.view.rows.clone()
         };
+        let retain_count = self.retain_buf.len();
+        self.retain_buf = Vec::new();
         if !ok {
             let m = self.redact(&message);
             self.view.notice = if retain && !self.view.rows.is_empty() {
@@ -256,7 +277,7 @@ impl Controller {
                 format!("{} results \u{2014} {title}: \u{201c}{q}\u{201d} (partial; retry available)", n(final_rows.len()))
             } else if derived && final_rows.is_empty() {
                 // nothing is on screen: the listeners view cannot be made from a part of the list
-                format!("Partial list: {} stations loaded, so the stations with listeners cannot be listed. {}", n(self.retain_buf.len()), first.join(" "))
+                format!("Partial list: {} stations loaded, so the stations with listeners cannot be listed. {}", n(retain_count), first.join(" "))
             } else {
                 format!("Partial list: {} stations. Saved complete list retained. {}", n(final_rows.len()), first.join(" "))
             };

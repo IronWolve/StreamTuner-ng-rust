@@ -45,13 +45,18 @@ impl Controller {
         let (ps, pb) = (meta.page_size, meta.page_batch_size);
         let previous = self.mem.peek_rows(&cid, &cat);
         let job = move || {
-            let done = |cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: &str| {
-                let prepared = CatalogWork {
-                    cost: rows.iter().map(row_cost).sum(),
-                    identical_to: previous.as_ref().filter(|old| old.as_slice() == rows.as_slice()).cloned(),
+            let done = |cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, cancelled: bool, error: &str| {
+                let (prepared, rows) = if complete && !cancelled {
+                    let prepared = CatalogWork {
+                        cost: rows.iter().map(row_cost).sum(),
+                        identical_to: previous.as_ref().filter(|old| old.as_slice() == rows.as_slice()).cloned(),
+                    };
+                    let rows = prepared.identical_to.clone().unwrap_or_else(|| Arc::new(rows));
+                    (prepared, rows)
+                } else {
+                    (CatalogWork { cost: 0, identical_to: None }, Arc::new(Vec::new()))
                 };
-                let rows = prepared.identical_to.clone().unwrap_or_else(|| Arc::new(rows));
-                let _ = tx.send(Event::BgDone { job: job_id, run, cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, prepared, complete, error: error.to_string() });
+                let _ = tx.send(Event::BgDone { job: job_id, run, cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, prepared, complete, cancelled, error: error.to_string() });
             };
             let mut cats = None;
             if with_categories {
@@ -61,10 +66,10 @@ impl Controller {
                 call.cancel = Some(cancel.clone());
                 let r = call_asking_again(&host, &call, &cancel);
                 if cancel.is_cancelled() {
-                    return done(None, Vec::new(), false, "Refresh cancelled");
+                    return done(None, Vec::new(), false, true, "Refresh cancelled");
                 }
                 if !r.ok() {
-                    return done(None, Vec::new(), false, &r.message);
+                    return done(None, Vec::new(), false, false, &r.message);
                 }
                 cats = match r.data {
                     Some(CallData::Categories(c)) if !c.is_empty() => Some(c),
@@ -73,11 +78,11 @@ impl Controller {
             }
             let mut rows: Vec<Row> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
-            let (mut offset, mut limit, mut complete, mut error) = (0usize, ps.filter(|p| *p > 0), true, String::new());
+            let (mut offset, mut limit) = (0usize, ps.filter(|p| *p > 0));
             let mut requests = 0;
             loop {
                 if cancel.is_cancelled() {
-                    return done(cats, Vec::new(), false, "Refresh cancelled");
+                    return done(cats, Vec::new(), false, true, "Refresh cancelled");
                 }
                 let mut call = Call::new(&cid, Method::UpdateStreamsPage);
                 call.category = cat.clone();
@@ -88,14 +93,13 @@ impl Controller {
                 call.cancel = Some(cancel.clone());
                 let r = call_asking_again(&host, &call, &cancel);
                 if cancel.is_cancelled() {
-                    return done(cats, Vec::new(), false, "Refresh cancelled");
+                    return done(cats, Vec::new(), false, true, "Refresh cancelled");
                 }
                 if !r.ok() {
-                    return done(cats, Vec::new(), false, &r.message);
+                    return done(cats, Vec::new(), false, false, &r.message);
                 }
                 if !r.complete || !r.errors.is_empty() {
-                    complete = false;
-                    error = r.errors.join("; ");
+                    return done(cats, Vec::new(), false, false, &r.errors.join("; "));
                 }
                 requests += 1;
                 let (before, mut had_rows) = (rows.len(), false);
@@ -106,9 +110,7 @@ impl Controller {
                             continue;
                         }
                         if rows.len() >= DISPLAY_CAP {
-                            complete = false;
-                            error = "Catalog limit reached".into();
-                            break;
+                            return done(cats, Vec::new(), false, false, "Catalog limit reached");
                         }
                         seen.insert(row.url.clone());
                         rows.push(row);
@@ -121,14 +123,12 @@ impl Controller {
                 if rows.len() >= DISPLAY_CAP || requests >= MAX_PAGE_REQUESTS
                     || (stop_on_repeat && offset > 0 && had_rows && rows.len() == before)
                 {
-                    complete = false;
-                    error = "Catalog paging stopped before the end".into();
-                    break;
+                    return done(cats, Vec::new(), false, false, "Catalog paging stopped before the end");
                 }
                 offset = r.next_offset.unwrap_or(0) as usize;
                 limit = pb.or(ps).filter(|l| *l > 0);
             }
-            done(cats, rows, complete, &error)
+            done(cats, rows, true, false, "")
         };
         if self.work.submit(10, job).is_err() {
             self.bg.remove(&key);
@@ -177,8 +177,10 @@ impl Controller {
         let opened = current.0.is_some();
         let mut queue: VecDeque<(String, String, bool)> = VecDeque::new();
         let mut seen_feed: HashSet<String> = HashSet::new();
+        let mut reenabled_any = false;
         for (cid, cat) in pairs {
-            if cid == FAVORITES || cid == LOCAL || !self.d.host.is_enabled(&cid) || self.meta(&cid).is_none() {
+            let usable = self.d.host.is_enabled(&cid) || self.d.host.health(&cid).auto_disabled;
+            if cid == FAVORITES || cid == LOCAL || !usable || self.meta(&cid).is_none() {
                 continue;
             }
             if Some(&cid) == current.0.as_ref() && Some(&cat) == current.1.as_ref() {
@@ -187,7 +189,7 @@ impl Controller {
             let is_current_feed = Some(&cid) == current.0.as_ref();
             if seen_feed.insert(cid.clone()) && !is_current_feed {
                 // an older answer must not land over this run, and what is in memory is old now
-                self.d.host.reenable_if_auto_disabled(&cid);
+                reenabled_any |= self.d.host.reenable_if_auto_disabled(&cid);
                 *self.epochs.entry(cid.clone()).or_insert(0) += 1;
                 for ((c, _), job) in self.bg.iter() {
                     if *c == cid {
@@ -203,6 +205,9 @@ impl Controller {
             } else {
                 queue.push_back((cid, cat, false));
             }
+        }
+        if reenabled_any {
+            self.refresh_services();
         }
         if queue.is_empty() {
             self.view.reload_all = false;
@@ -311,7 +316,9 @@ impl Controller {
             // progress never covers an error, or a timed message that is still up
             let tail = if self.view.playing.is_some() { "; one list at a time while music plays" } else { "" };
             let text = format!("Reload all: {} of {} lists done\u{2026} ({} now, at most {}{tail})", n(r.done), n(r.total), conns(now), conns(peak));
-            self.set_status(&text, false, None);
+            if self.view.status.text != text {
+                self.set_status(&text, false, None);
+            }
         }
     }
 
@@ -324,31 +331,32 @@ impl Controller {
             return;
         }
         let Some(r) = self.ra.take() else { return };
-        for ((c, k), job) in self.bg.iter() {
-            if r.waiting.contains(&(c.clone(), k.clone())) {
+        for (key, job) in self.bg.iter() {
+            if r.waiting.contains(key) {
                 job.cancel.cancel();
             }
         }
+        self.bg.retain(|k, _| !r.waiting.contains(k));
         self.view.reload_all = false;
         self.set_status(&format!("Reload all cancelled \u{2014} {} of {} lists were done", n(r.done), n(r.total)), false, Some(6));
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn on_bg_done(&mut self, job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, error: String) {
+    pub(super) fn on_bg_done(&mut self, job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, cancelled: bool, error: String) {
         let failed = !complete || rows.is_empty();
         let key = (cid.clone(), cat.clone());
         // only the refresh that holds the key frees it; a cancelled one finishing late finds a newer one there
         if self.bg.get(&key).is_some_and(|b| b.id == job) {
             self.bg.remove(&key);
         }
-        self.apply_bg_result(cid, cat, epoch, cgen, cats, rows, prepared, complete, error);
+        self.apply_bg_result(cid, cat, epoch, cgen, cats, rows, prepared, complete, cancelled, error);
         let in_run = self.ra.as_ref().is_some_and(|r| r.id == run);
         self.ra_step(&key, failed, in_run);
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_bg_result(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, error: String) {
-        if epoch != *self.epochs.get(&cid).unwrap_or(&0) || cgen != self.cache_gen {
+    pub(super) fn apply_bg_result(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, cancelled: bool, error: String) {
+        if cancelled || epoch != *self.epochs.get(&cid).unwrap_or(&0) || cgen != self.cache_gen {
             return;
         }
         let looking = self.view.current_service.as_deref() == Some(cid.as_str()) && self.view.current_category.as_deref() == Some(cat.as_str());
@@ -366,6 +374,12 @@ impl Controller {
         }
         if let Some(names) = cats {
             self.cat_mem.insert(cid.clone(), (Arc::new(names.clone()), Stamp::At(Instant::now())));
+            if self.view.current_service.as_deref() == Some(cid.as_str()) {
+                let arranged = self.arranged_categories(&cid, &names);
+                if self.view.categories != arranged {
+                    self.apply_categories(arranged);
+                }
+            }
             self.save_categories(cid.clone(), names);
         }
         // Compare with the saved snapshot, not the screen: the screen's Now Playing text is filled in live.

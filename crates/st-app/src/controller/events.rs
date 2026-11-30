@@ -59,8 +59,12 @@ impl Controller {
         }) {
             self.publish_all_rows();
             changed = true;
+        }
+        if self.all.as_ref().is_some_and(|s| s.pending.is_empty() && (s.failures.is_empty() || s.capped)) {
+            self.all = None;
         } else if let Some(search) = self.all.as_mut().filter(|search| search.pending.is_empty()) {
             search.rows = Vec::new();
+            search.seen = HashSet::new();
         }
         if let Some((text, until)) = self.notice_hold.clone() {
             if Instant::now() >= until {
@@ -88,7 +92,7 @@ impl Controller {
             }
         }
         if want {
-            let lv = self.d.player.snapshot().levels;
+            let lv = self.d.player.levels();
             // not a change of the view: only the visualiser draws a level, and it reads this at every tick
             self.view.levels = lv;
         }
@@ -100,6 +104,7 @@ impl Controller {
             Event::Page { token, .. } => !self.load.as_ref().is_some_and(|load| load.token == *token),
             Event::ListenerRows { token, .. } => self.listeners_job != Some(*token),
             Event::RowsDisk { token, .. } => token.svc != self.svc_gen || token.view != self.view_gen,
+            Event::AllUnion { token, base, .. } => token.svc != self.svc_gen || token.view != self.view_gen || !Arc::ptr_eq(&self.view.rows, base),
             Event::CatsDisk { svc, .. } | Event::Cats { svc, .. } => *svc != self.svc_gen,
             Event::AllPage { view, .. } => *view != self.view_gen || self.all.as_ref().is_none_or(|a| a.cancel.is_cancelled()),
             Event::Resolved { lookup, .. } => *lookup != self.pb.lookup_gen,
@@ -154,8 +159,11 @@ impl Controller {
                                 self.save_categories(cid.clone(), names.clone());
                             }
                         }
-                        if self.view.categories != arrange_categories(&self.meta(&cid).unwrap_or_else(|| ProviderMeta::new(&cid, &cid)), &names) || fresh {
-                            self.show_categories(&cid, &names);
+                        let arranged = self.arranged_categories(&cid, &names);
+                        if self.view.categories != arranged || fresh {
+                            self.apply_categories(arranged);
+                        } else {
+                            self.view.categories_loading = false;
                         }
                         // a service opens on its first category; a refreshed list that dropped the selection does too
                         self.ensure_category();
@@ -169,8 +177,48 @@ impl Controller {
                     }
                 }
             }
-            Event::RowsDisk { token, cid, cat, hit } => {
+            Event::RowsDisk { token, cid, cat, for_listeners, hit } => {
                 if token.svc != self.svc_gen || token.view != self.view_gen {
+                    return;
+                }
+                if for_listeners {
+                    self.listeners_job = None;
+                    match hit.filter(|_| token.cgen == self.cache_gen) {
+                        Some((rows, age, cost)) => {
+                            let stamp = Stamp::aged(age);
+                            let arc = Arc::new(rows);
+                            let cached = self.mem.put_prepared(&cid, &cat, arc.clone(), stamp, cost);
+                            let parts = if cached {
+                                self.mem.parts_for_all(&cid, &cat)
+                            } else {
+                                let mut extra: Vec<(Instant, Arc<Vec<Row>>)> = self
+                                    .view
+                                    .categories
+                                    .iter()
+                                    .filter(|c| !c.starts_with('\u{2605}'))
+                                    .filter_map(|c| {
+                                        let s = self.mem.peek_stamp(&cid, c)?;
+                                        let newer = match (stamp, s) {
+                                            (Stamp::At(a), Stamp::At(t)) => (t >= a).then_some(t),
+                                            (Stamp::Stale, Stamp::At(t)) => Some(t),
+                                            _ => None,
+                                        }?;
+                                        Some((newer, self.mem.peek_rows(&cid, c)?))
+                                    })
+                                    .collect();
+                                extra.sort_by_key(|(t, _)| *t);
+                                let mut parts = Vec::with_capacity(1 + extra.len());
+                                parts.push(arc);
+                                parts.extend(extra.into_iter().map(|(_, r)| r));
+                                parts
+                            };
+                            self.prepare_listeners(parts);
+                            if !stamp.is_fresh() {
+                                self.bg_refresh_pair(&cid, &cat, true, 0);
+                            }
+                        }
+                        None => self.start_load(&cid, &cat, None, true, true),
+                    }
                     return;
                 }
                 match hit.filter(|_| token.cgen == self.cache_gen) {
@@ -224,7 +272,7 @@ impl Controller {
                 }
             }
             Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
-            Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error),
+            Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, cancelled, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, cancelled, error),
             Event::SongFound { round, url, title } => self.on_song_found(round, url, title),
             Event::SongsLoaded(loaded) => self.take_history(loaded),
             Event::CacheCleared(files) => self.on_cache_cleared(files),
@@ -236,3 +284,6 @@ impl Controller {
         }
     }
 }
+
+#[cfg(test)]
+include!("events.tests.rs");

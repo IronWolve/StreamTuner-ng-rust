@@ -7,6 +7,7 @@ impl Controller {
 
     pub(super) fn cancel_load(&mut self) {
         self.listeners_job = None;
+        self.hunt.wanted = false;
         if let Some(l) = self.load.take() {
             l.cancel.cancel();
         }
@@ -16,6 +17,8 @@ impl Controller {
         // a list the view has passed is not parsed
         self.disk_cancel.cancel();
         self.disk_cancel = CancelToken::new();
+        self.retain_buf = Vec::new();
+        self.live_buf = Vec::new();
         self.view.loading = false;
         self.view.can_cancel = false;
         self.view.notice_tip.clear();
@@ -45,12 +48,15 @@ impl Controller {
         self.cancel_load();
         self.svc_gen += 1;
         self.view_gen += 1;
-        self.retain_buf.clear();
-        self.live_buf.clear();
+        self.retain_buf = Vec::new();
+        self.live_buf = Vec::new();
         let v = &mut self.view;
         v.current_service = Some(cid.to_string());
         v.current_category = None;
-        v.categories.clear();
+        if !v.categories.is_empty() {
+            v.categories.clear();
+            v.categories_rev += 1;
+        }
         v.rows = Arc::new(Vec::new());
         v.live_titles.clear();
         v.row_patch.clear();
@@ -78,7 +84,7 @@ impl Controller {
             let tx = self.tx.clone();
             let disk = self.d.disk.clone();
             let cid_s = cid.to_string();
-            let stop = self.disk_cancel.clone();
+            let stop = self.cat_cancel.clone();
             if self.cache.submit(0, move || {
                 if stop.is_cancelled() {
                     return;
@@ -221,6 +227,15 @@ impl Controller {
     pub(super) fn ensure_category(&mut self) {
         let valid = self.view.current_category.as_ref().is_some_and(|c| self.view.categories.contains(c));
         if !valid && !self.view.categories_loading {
+            if self.view.in_search {
+                if let Some(name) = self.want_category.take().filter(|n| self.view.categories.contains(n)) {
+                    self.view.current_category = Some(name);
+                } else if let Some(first) = self.view.categories.first().cloned() {
+                    self.view.current_category = Some(first);
+                }
+                self.nav_target = None;
+                return;
+            }
             if let Some(name) = self.want_category.take() {
                 if self.view.categories.contains(&name) {
                     self.select_category(&name);
@@ -239,13 +254,21 @@ impl Controller {
         }
     }
 
-    pub(super) fn show_categories(&mut self, cid: &str, names: &[String]) {
-        let meta = self.meta(cid);
-        let arranged = match &meta {
-            Some(m) => arrange_categories(m, names),
+    pub(super) fn arranged_categories(&self, cid: &str, names: &[String]) -> Vec<String> {
+        match self.meta(cid) {
+            Some(m) => arrange_categories(&m, names),
             None => names.to_vec(),
-        };
+        }
+    }
+
+    pub(super) fn apply_categories(&mut self, arranged: Vec<String>) {
         self.view.categories = arranged;
+        self.view.categories_rev += 1;
         self.view.categories_loading = false;
+    }
+
+    pub(super) fn show_categories(&mut self, cid: &str, names: &[String]) {
+        let arranged = self.arranged_categories(cid, names);
+        self.apply_categories(arranged);
     }
 }
