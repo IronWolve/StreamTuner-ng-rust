@@ -520,7 +520,8 @@ impl SongHistoryView {
             "home" => self.move_selection(isize::MIN / 2, cx),
             "end" => self.move_selection(isize::MAX / 2, cx),
             "enter" => self.play_selected(cx),
-            "delete" | "backspace" => self.remove_selected(cx),
+            // Delete only: Backspace is for correcting text, and a removal cannot be undone
+            "delete" => self.remove_selected(cx),
             "c" if ctrl => self.copy_selected(cx),
             "f" if ctrl => self.filter.update(cx, |i, cx| i.focus(window, cx)),
             _ => {
