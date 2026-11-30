@@ -846,7 +846,9 @@ impl RootView {
         div()
             .id(("svc", i))
             .h(px(SERVICE_ROW_H))
-            .w_full()
+            // a long name widens the list, which then scrolls sideways
+            .min_w_full()
+            .flex_none()
             .px_2()
             .gap_2()
             .flex()
@@ -858,7 +860,7 @@ impl RootView {
                 (None, Some(e)) => div().w(px(18.0)).h(px(18.0)).flex_none().flex().items_center().justify_center().child(e).into_any_element(),
                 (None, None) => div().w(px(18.0)).h(px(18.0)).flex_none().flex().items_center().justify_center().child(div().size(px(8.0)).rounded_full().bg(t.dim)).into_any_element(),
             })
-            .child(div().overflow_hidden().whitespace_nowrap().child(s.title.clone()))
+            .child(div().flex_none().whitespace_nowrap().child(s.title.clone()))
             .when(self.has_field_filters(&s.id), |d| d.child(div().ml_auto().flex_none().text_size(px(11.0)).text_color(if selected { t.on_text } else { t.lit }).child("filtered")))
             .on_click(cx.listener(move |this, _e, _w, cx| {
                 this.app.controller.select_service(&id);
@@ -887,7 +889,7 @@ impl Render for RootView {
                 let sel = v.current_service.as_deref() == Some(s.id.as_str());
                 let row = self.service_row(i, s, sel, &t, cx);
                 if i == 2 {
-                    div().child(div().h(px(9.0))).child(row).into_any_element()
+                    div().min_w_full().flex_none().flex().flex_col().items_start().child(div().h(px(9.0))).child(row).into_any_element()
                 } else {
                     row.into_any_element()
                 }
@@ -916,7 +918,6 @@ impl Render for RootView {
                                 .px_2()
                                 .flex()
                                 .items_center()
-                                .overflow_hidden()
                                 .whitespace_nowrap()
                                 .when(sel, |d| d.bg(t.on).text_color(t.on_text))
                                 .when(!sel, |d| d.text_color(t.text).hover(|h| h.bg(t.panel2)))
@@ -936,6 +937,9 @@ impl Render for RootView {
             }),
         )
         .track_scroll(&self.cats_scroll)
+        // as wide as the longest name, so that one scrolls into view
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item(v.categories.iter().enumerate().max_by_key(|(_, c)| c.chars().count()).map(|(i, _)| i))
         .w_full()
         .flex_1()
         .min_h(px(0.0));
@@ -1188,10 +1192,15 @@ impl Render for RootView {
                                     .key_context("PaneList")
                                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, w, cx| this.list_key(0, ev, w, cx)))
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _e: &MouseDownEvent, w, cx| w.focus(&this.svc_focus, cx)))
-                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .overflow_scroll()
+                                    .restrict_scroll_to_axis()
                                     .track_scroll(&self.svc_scroll)
                                     .children(services))
-                            .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.svc_scroll).mode(ScrollbarMode::Scrolling))),
+                            .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.svc_scroll).mode(ScrollbarMode::Scrolling)))
+                            .child(div().absolute().left_0().right_0().bottom_0().h(Scrollbar::width()).child(Scrollbar::horizontal(&self.svc_scroll).mode(ScrollbarMode::Always))),
                     )
                     .children(self.art_box(&t)),
             )
@@ -1229,7 +1238,8 @@ impl Render for RootView {
                                     .flex_col()
                                     .pr(Scrollbar::width())
                                     .child(categories))
-                            .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.cats_scroll).mode(ScrollbarMode::Always))),
+                            .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.cats_scroll).mode(ScrollbarMode::Always)))
+                            .child(div().absolute().left_0().right(Scrollbar::width()).bottom_0().h(Scrollbar::width()).child(Scrollbar::horizontal(&self.cats_scroll).mode(ScrollbarMode::Always))),
                     ),
             )
             .child(div().id("h2").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(1))).child(grip_marks()))
