@@ -5,7 +5,7 @@
 //! says Unmute in red. A second popup lists the first 25 favourites. A popup closes when it and its sibling lose the
 //! focus, on Escape and after a pick. `--tray-menu-demo` holds both cards open so a capture can show them together.
 
-use super::integration::{clip60, Queue, UiEvent};
+use super::integration::{clip60, FavoriteEntry, Queue, UiEvent};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_core::identity::APP_NAME;
@@ -127,15 +127,14 @@ fn main_rows(facts: &TrayFacts) -> Vec<Row> {
 }
 
 /// The Favorites submenu: the first 25 titles, a question mark for a blank one, or one disabled row.
-fn favorite_rows(titles: &[String]) -> Vec<Row> {
+fn favorite_rows(titles: &[FavoriteEntry]) -> Vec<Row> {
     if titles.is_empty() {
         return vec![item(None, "(none yet)", Action::Disabled, Tone::Text, false)];
     }
     titles
         .iter()
         .take(FAVORITES_SHOWN)
-        .enumerate()
-        .map(|(i, t)| item(None, &if t.is_empty() { "?".to_string() } else { clip60(t) }, Action::Event(UiEvent::Favorite(i)), Tone::Text, false))
+        .map(|favorite| item(None, &if favorite.title.is_empty() { "?".to_string() } else { clip60(&favorite.title) }, Action::Event(UiEvent::Favorite(favorite.url.clone())), Tone::Text, false))
         .collect()
 }
 
@@ -182,6 +181,11 @@ pub(crate) struct Session {
 impl Session {
     fn add(&self, h: AnyWindowHandle) {
         self.windows.borrow_mut().push(h);
+    }
+
+    pub(crate) fn is_open(&self, cx: &App) -> bool {
+        let owned = self.windows.borrow();
+        cx.windows().iter().any(|live| owned.iter().any(|h| live.window_id() == h.window_id()))
     }
 
     pub(crate) fn close_all(&self, cx: &mut App) {
@@ -298,7 +302,7 @@ pub(crate) struct TrayMenu {
     has_icons: bool,
     session: Rc<Session>,
     focus: FocusHandle,
-    favs: Vec<String>,
+    favs: Vec<FavoriteEntry>,
     origin: Point<Pixels>,
     sub: Option<AnyWindowHandle>,
     header: Header,
@@ -314,7 +318,7 @@ pub(crate) struct TrayMenu {
 }
 
 impl TrayMenu {
-    fn new(rows: Vec<Row>, favs: Vec<String>, item_w: f32, window_w: f32, header: Header, origin: Point<Pixels>, look: Look, session: Rc<Session>, hold: bool, cx: &mut Context<Self>) -> TrayMenu {
+    fn new(rows: Vec<Row>, favs: Vec<FavoriteEntry>, item_w: f32, window_w: f32, header: Header, origin: Point<Pixels>, look: Look, session: Rc<Session>, hold: bool, cx: &mut Context<Self>) -> TrayMenu {
         let (panel, text) = (rgb_of(look.t.panel), rgb_of(look.t.text));
         let (title_px, row_px) = sizes(&look);
         let icons = rows
@@ -472,7 +476,7 @@ fn build_header(window: &Window, look: &Look, facts: &TrayFacts) -> (Header, f32
 }
 
 /// Open the tray card at a click (logical screen position). `hold` keeps it up when it loses the focus (the demo).
-pub(crate) fn open_main(window: &mut Window, cx: &mut App, facts: &TrayFacts, favorites: &[String], look: Look, anchor: Point<Pixels>, hold: bool) -> Rc<Session> {
+pub(crate) fn open_main(window: &mut Window, cx: &mut App, facts: &TrayFacts, favorites: &[FavoriteEntry], look: Look, anchor: Point<Pixels>, hold: bool) -> Rc<Session> {
     let rows = main_rows(facts);
     let (header, item_w) = build_header(window, &look, facts);
     let window_w = CARD_W;
@@ -632,7 +636,7 @@ impl super::RootView {
         let ratio = window.scale_factor();
         let look = self.tray_look(window, cx);
         let facts = self.tray_facts();
-        let favs: Vec<String> = self.app.controller.deps().bookmarks.favorites().iter().take(FAVORITES_SHOWN).map(|r| r.title.clone()).collect();
+        let favs = self.tray_favorites();
         let anchor = point(px(x as f32 / ratio), px(y as f32 / ratio));
         self.tray_menu = Some(open_main(window, cx, &facts, &favs, look, anchor, false));
     }

@@ -5,7 +5,7 @@
 //! none) or no session bus the window works without one, close-to-tray is unavailable, and the worker tries again now
 //! and then, so a host that starts later is picked up.
 
-use super::{clip60, mpris, Playback, UiEvent};
+use super::{clip60, mpris, FavoriteEntry, Playback, UiEvent};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, OfflineReason, Status, ToolTip, Tray};
@@ -50,7 +50,7 @@ struct StTray {
     up: Arc<AtomicBool>,
     pixmaps: Vec<Icon>,
     text: String,
-    favs: Vec<String>,
+    favs: Vec<FavoriteEntry>,
     muted: bool,
 }
 
@@ -95,7 +95,7 @@ impl Tray for StTray {
         let favorites: Vec<MenuItem<StTray>> = if self.favs.is_empty() {
             vec![StandardItem { label: "(none yet)".into(), enabled: false, ..Default::default() }.into()]
         } else {
-            self.favs.iter().take(FAVORITES_SHOWN).enumerate().map(|(i, t)| StTray::item(&plain(&if t.is_empty() { "?".to_string() } else { clip60(t) }), "", UiEvent::Favorite(i))).collect()
+            self.favs.iter().take(FAVORITES_SHOWN).map(|favorite| StTray::item(&plain(&if favorite.title.is_empty() { "?".to_string() } else { clip60(&favorite.title) }), "", UiEvent::Favorite(favorite.url.clone()))).collect()
         };
         vec![
             StandardItem { label: plain(&line), enabled: false, icon_name: "audio-x-generic".into(), ..Default::default() }.into(),
@@ -126,7 +126,7 @@ enum Cmd {
     Visible(bool),
     Icon(String),
     Text(String),
-    Favorites(Vec<String>),
+    Favorites(Vec<FavoriteEntry>),
     Playback(Playback),
     Muted(bool),
 }
@@ -135,7 +135,7 @@ struct Wanted {
     visible: bool,
     icon: String,
     text: String,
-    favs: Vec<String>,
+    favs: Vec<FavoriteEntry>,
     muted: bool,
 }
 
@@ -173,7 +173,7 @@ impl Platform {
         let _ = self.tx.send(Cmd::Text(text.to_string()));
     }
 
-    pub fn set_favorites(&self, titles: &[String]) {
+    pub fn set_favorites(&self, titles: &[FavoriteEntry]) {
         let _ = self.tx.send(Cmd::Favorites(titles.to_vec()));
     }
 

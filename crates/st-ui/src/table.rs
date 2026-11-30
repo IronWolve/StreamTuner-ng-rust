@@ -117,15 +117,25 @@ pub fn format_time_in<Tz: chrono::TimeZone>(text: &str, tz: &Tz) -> Option<Strin
 where
     Tz::Offset: std::fmt::Display,
 {
-    let d = parse_utc(text)?.with_timezone(tz);
+    Some(format_time(parse_utc(text)?.with_timezone(tz)))
+}
+
+fn format_time<Tz: chrono::TimeZone>(d: chrono::DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
     let hour = d.format("%-I").to_string();
     let pad = if hour.len() == 1 { "\u{2007}" } else { "" };
-    Some(format!("{} {pad}{hour}{}", d.format("%Y-%m-%d"), d.format(":%M %p")))
+    format!("{} {pad}{hour}{}", d.format("%Y-%m-%d"), d.format(":%M %p"))
 }
 
 /// A moment in the time zone of the computer it is shown on; text that is not a moment is shown as it came.
 pub fn local_time(text: &str) -> String {
     format_time_in(text, &chrono::Local).unwrap_or_else(|| text.to_string())
+}
+
+pub fn local_seconds(at: i64) -> Option<String> {
+    Some(format_time(chrono::DateTime::from_timestamp(at, 0)?.with_timezone(&chrono::Local)))
 }
 
 /// The index of the column a header dropped at `at` (pixels from the left of the columns) goes before: in the left half
@@ -238,14 +248,25 @@ fn num_opt(r: &Row, c: &Col) -> Option<f64> {
 
 /// Does this row pass the filter of this field?
 pub fn passes(r: &Row, col: &Col, f: &FieldFilter) -> bool {
+    passes_prepared(r, col, &prepare_filter(f.clone()))
+}
+
+fn prepare_filter(filter: FieldFilter) -> FieldFilter {
+    match filter {
+        FieldFilter::Text { text, exact } => FieldFilter::Text { text: text.trim().to_lowercase(), exact },
+        FieldFilter::Since(day) => FieldFilter::Since(day.trim().to_lowercase()),
+        other => other,
+    }
+}
+
+fn passes_prepared(r: &Row, col: &Col, f: &FieldFilter) -> bool {
     if f.is_empty() {
         return true;
     }
     match f {
         FieldFilter::Text { text, exact } => {
             let v = StationTable::key_text(r, col);
-            let t = text.trim().to_lowercase();
-            if *exact { v == t } else { v.contains(&t) }
+            if *exact { v == *text } else { v.contains(text) }
         }
         FieldFilter::Range { min, max } => match num_opt(r, col) {
             Some(n) => min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m),
@@ -253,7 +274,7 @@ pub fn passes(r: &Row, col: &Col, f: &FieldFilter) -> bool {
         },
         FieldFilter::Since(day) => {
             let v = StationTable::key_text(r, col);
-            !v.is_empty() && v.as_str() >= day.trim().to_lowercase().as_str()
+            !v.is_empty() && v.as_str() >= day.as_str()
         }
     }
 }
@@ -375,10 +396,18 @@ fn place_after_removal(old: usize, shown: usize) -> Option<usize> {
     if shown == 0 { None } else { Some(old.min(shown - 1)) }
 }
 
+const BACKGROUND_ROWS: usize = 8_192;
+
 pub struct StationTable {
     rows: Arc<Vec<Row>>,
-    haystack: Vec<String>,
+    playing_rows: PlayingRows,
+    haystack: Arc<Vec<String>>,
     order: Vec<u32>,
+    order_rev: u64,
+    order_job_active: bool,
+    order_waiting: bool,
+    pending_titles: Vec<(String, String)>,
+    select_after_prepare: Option<usize>,
     /// Which columns the rows have values in (the automatic column set shows only those).
     populated: Populated,
     columns: Vec<ColumnDef>,
@@ -387,6 +416,7 @@ pub struct StationTable {
     filter: String,
     /// The Fields box's filters for the feed on screen.
     field_filters: Vec<(Col, FieldFilter)>,
+    prepared_fields: Vec<(Col, FieldFilter)>,
     selected: Selection,
     scroll: UniformListScrollHandle,
     /// Horizontal scrolling of the header and the rows together, for when the columns are wider than the pane.
@@ -455,12 +485,25 @@ struct Query<'a> {
 
 /// Does a row (with its search text) pass the search box and the Fields box?
 fn row_shown(r: &Row, haystack: &str, q: &Query) -> bool {
-    (q.filter.is_empty() || haystack.contains(q.filter)) && q.fields.iter().all(|(c, f)| passes(r, c, f))
+    (q.filter.is_empty() || haystack.contains(q.filter)) && q.fields.iter().all(|(c, f)| passes_prepared(r, c, f))
 }
 
 /// The displayed rows: indices into `rows`, filtered and sorted (ties keep the order of the list).
+#[cfg(test)]
 fn build_order(rows: &[Row], haystack: &[String], q: &Query) -> Vec<u32> {
-    let order: Vec<u32> = (0..rows.len() as u32).filter(|i| row_shown(&rows[*i as usize], &haystack[*i as usize], q)).collect();
+    projected_order(rows, haystack, q, &std::collections::HashMap::new())
+}
+
+fn projected_order(rows: &[Row], haystack: &[String], q: &Query, titles: &std::collections::HashMap<usize, String>) -> Vec<u32> {
+    let filter_playing = q.fields.iter().any(|(col, _)| *col == Col::Playing);
+    let order: Vec<u32> = (0..rows.len() as u32).filter(|i| {
+        let i = *i as usize;
+        if let Some(title) = titles.get(&i).filter(|_| filter_playing) {
+            row_shown(&Row { playing: title.clone(), ..rows[i].clone() }, &haystack[i], q)
+        } else {
+            row_shown(&rows[i], &haystack[i], q)
+        }
+    }).collect();
     let Some((col, desc, numeric)) = q.sort else { return order };
     // One stable sort over the rows that are shown, each carrying its key (a sort key costs a lowered copy of the text,
     // so none is made for a row the search hides). Descending reverses the comparison, not the result, so rows with
@@ -474,7 +517,11 @@ fn build_order(rows: &[Row], haystack: &[String], q: &Query) -> Vec<u32> {
         }
         keyed.into_iter().map(|(_, i)| i).collect()
     } else {
-        let mut keyed: Vec<(String, u32)> = order.iter().map(|&i| (StationTable::key_text(&rows[i as usize], col), i)).collect();
+        let mut keyed: Vec<(String, u32)> = order.iter().map(|&i| {
+            let at = i as usize;
+            let key = if *col == Col::Playing { titles.get(&at).unwrap_or(&rows[at].playing).to_lowercase() } else { StationTable::key_text(&rows[at], col) };
+            (key, i)
+        }).collect();
         if desc {
             keyed.sort_by(|a, b| b.0.cmp(&a.0));
         } else {
@@ -495,61 +542,91 @@ enum Patched {
     Order,
 }
 
-/// Put new Now Playing texts into the rows with those addresses (see `StationTable::set_rows_playing`). The rows are
-/// copied only if someone else still holds the same list (once, then it is the table's own), and only when a text
-/// differs.
-fn patch_playing(rows: &mut Arc<Vec<Row>>, haystack: &mut [String], order: &mut Vec<u32>, populated: &mut Populated, q: &Query, patches: &[(String, String)]) -> Patched {
-    let hits: Vec<(usize, &str)> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| {
-            let (_, text) = patches.iter().rev().find(|(url, _)| *url == r.url)?;
-            (r.playing != *text).then_some((i, text.as_str()))
-        })
-        .collect();
-    if hits.is_empty() {
-        return Patched::Nothing;
-    }
-    let list = Arc::make_mut(rows);
-    let sorted_by_playing = q.sort.is_some_and(|(c, _, _)| *c == Col::Playing);
-    let mut rebuild = false;
-    for &(i, text) in &hits {
-        let was_shown = row_shown(&list[i], &haystack[i], q);
-        list[i].playing = text.to_string();
-        haystack[i] = StationTable::search_text(&list[i]);
-        let now_shown = row_shown(&list[i], &haystack[i], q);
-        if was_shown != now_shown {
-            rebuild = true;
-        } else if now_shown && sorted_by_playing && !rebuild {
-            move_by_playing(order, list, i as u32, q.sort.is_some_and(|(_, desc, _)| desc));
-        }
-    }
-    // a column turns on with the first text; it turns off only when the last one went
-    if hits.iter().any(|(_, t)| !t.is_empty()) {
-        populated.playing = true;
-    } else if populated.playing {
-        populated.playing = list.iter().any(|r| !r.playing.is_empty());
-    }
-    if rebuild { Patched::Order } else { Patched::Cells }
+/// Live metadata is indexed separately from the shared catalog rows.
+#[derive(Default)]
+struct PlayingRows {
+    indices: std::collections::HashMap<String, Vec<usize>>,
+    titles: std::collections::HashMap<usize, String>,
+    nonempty: usize,
 }
 
-/// Move one displayed row to where the sort by Now Playing puts it after its text changed. The order is by the text
-/// (lower case), ties by position in the list, reversed for descending, the same as `build_order` makes it.
-fn move_by_playing(order: &mut Vec<u32>, rows: &[Row], i: u32, desc: bool) {
-    let Some(from) = order.iter().position(|x| *x == i) else { return };
-    order.remove(from);
-    let key = StationTable::key_text(&rows[i as usize], &Col::Playing);
-    let at = order.partition_point(|&j| {
-        let other = StationTable::key_text(&rows[j as usize], &Col::Playing);
-        (if desc { key.cmp(&other) } else { other.cmp(&key) }).then(j.cmp(&i)) == Ordering::Less
-    });
-    order.insert(at, i);
+impl PlayingRows {
+    fn append(&mut self, rows: &[Row], start: usize) {
+        for (offset, row) in rows.iter().enumerate() {
+            self.indices.entry(row.url.clone()).or_default().push(start + offset);
+            self.nonempty += usize::from(!row.playing.is_empty());
+        }
+    }
+
+    fn text<'a>(&'a self, rows: &'a [Row], index: usize) -> &'a str {
+        self.titles.get(&index).map_or(rows[index].playing.as_str(), String::as_str)
+    }
+
+    fn get<'a>(&'a self, rows: &'a [Row], index: usize) -> std::borrow::Cow<'a, Row> {
+        match self.titles.get(&index) {
+            Some(title) => std::borrow::Cow::Owned(Row { playing: title.clone(), ..rows[index].clone() }),
+            None => std::borrow::Cow::Borrowed(&rows[index]),
+        }
+    }
+
+    fn patch(&mut self, rows: &[Row], haystack: &mut [String], order: &mut Vec<u32>, populated: &mut Populated, q: &Query, patches: &[(String, String)]) -> Patched {
+        let mut hits = std::collections::HashMap::new();
+        for (url, title) in patches {
+            if let Some(indices) = self.indices.get(url) {
+                hits.extend(indices.iter().map(|&i| (i, title)));
+            }
+        }
+        let sorted_by_playing = q.sort.is_some_and(|(c, _, _)| *c == Col::Playing);
+        let (mut changed, mut rebuild) = (false, false);
+        for (i, title) in hits {
+            let old = self.text(rows, i);
+            if old == title {
+                continue;
+            }
+            let was_shown = row_shown(&self.get(rows, i), &haystack[i], q);
+            self.nonempty = self.nonempty - usize::from(!old.is_empty()) + usize::from(!title.is_empty());
+            if rows[i].playing == *title {
+                self.titles.remove(&i);
+            } else {
+                self.titles.insert(i, title.clone());
+            }
+            let row = self.get(rows, i);
+            haystack[i] = StationTable::search_text(&row);
+            let now_shown = row_shown(&row, &haystack[i], q);
+            changed = true;
+            if was_shown != now_shown {
+                rebuild = true;
+            } else if now_shown && sorted_by_playing && !rebuild {
+                self.move_by_playing(order, rows, i as u32, q.sort.is_some_and(|(_, desc, _)| desc));
+            }
+        }
+        if !changed {
+            return Patched::Nothing;
+        }
+        populated.playing = self.nonempty != 0;
+        if rebuild { Patched::Order } else { Patched::Cells }
+    }
+
+    fn move_by_playing(&self, order: &mut Vec<u32>, rows: &[Row], i: u32, desc: bool) {
+        let Some(from) = order.iter().position(|x| *x == i) else { return };
+        order.remove(from);
+        let key = self.text(rows, i as usize).to_lowercase();
+        let at = order.partition_point(|&j| {
+            let other = self.text(rows, j as usize).to_lowercase();
+            (if desc { key.cmp(&other) } else { other.cmp(&key) }).then(j.cmp(&i)) == Ordering::Less
+        });
+        order.insert(at, i);
+    }
 }
 
 fn extra_text(r: &Row, key: &str, numeric_int: bool) -> String {
     match r.extra.iter().find(|(k, _)| k == key).map(|(_, v)| v) {
         Some(ExtraValue::Text(s)) => s.clone(),
-        Some(ExtraValue::Int(i)) => if numeric_int { thousands(*i as u64) } else { i.to_string() },
+        Some(ExtraValue::Int(i)) if numeric_int => {
+            let magnitude = thousands(i.unsigned_abs());
+            if *i < 0 { format!("-{magnitude}") } else { magnitude }
+        }
+        Some(ExtraValue::Int(i)) => i.to_string(),
         Some(ExtraValue::Float(f)) => format!("{f}"),
         None => String::new(),
     }
@@ -559,14 +636,21 @@ impl StationTable {
     pub fn new(is_fav: FavFn, cx: &mut Context<Self>) -> StationTable {
         StationTable {
             rows: Arc::new(Vec::new()),
-            haystack: Vec::new(),
+            playing_rows: PlayingRows::default(),
+            haystack: Arc::default(),
             order: Vec::new(),
+            order_rev: 0,
+            order_job_active: false,
+            order_waiting: false,
+            pending_titles: Vec::new(),
+            select_after_prepare: None,
             populated: Populated::default(),
             columns: builtin_columns(),
             extra: Vec::new(),
             sort: None,
             filter: String::new(),
             field_filters: Vec::new(),
+            prepared_fields: Vec::new(),
             selected: Selection::default(),
             scroll: UniformListScrollHandle::new(),
             hscroll: ScrollHandle::new(),
@@ -819,24 +903,12 @@ impl StationTable {
             if i > 0 {
                 s.push(' ');
             }
-            if part.is_ascii() {
-                let start = s.len();
-                s.push_str(part);
-                s[start..].make_ascii_lowercase();
-            } else {
-                s.extend(part.chars().flat_map(char::to_lowercase));
-            }
+            st_core::compat::push_case_folded(&mut s, part);
         }
         for (_, v) in &r.extra {
             if let ExtraValue::Text(t) = v {
                 s.push(' ');
-                if t.is_ascii() {
-                    let start = s.len();
-                    s.push_str(t);
-                    s[start..].make_ascii_lowercase();
-                } else {
-                    s.extend(t.chars().flat_map(char::to_lowercase));
-                }
+                st_core::compat::push_case_folded(&mut s, t);
             }
         }
         s
@@ -863,33 +935,53 @@ impl StationTable {
     }
 
     pub fn set_rows(&mut self, rows: Arc<Vec<Row>>, cx: &mut Context<Self>) {
-        self.haystack = rows.iter().map(Self::search_text).collect();
-        self.populated = Populated::of(&rows);
-        self.selected.rows_replaced(&rows);
         self.rows = rows;
+        self.order.clear();
+        self.haystack = Arc::default();
+        self.playing_rows = PlayingRows::default();
+        self.populated = Populated::default();
+        self.pending_titles.clear();
+        self.select_after_prepare = None;
+        if self.rows.len() < BACKGROUND_ROWS {
+            let (text, playing, populated) = Self::index(&self.rows);
+            self.haystack = text;
+            self.playing_rows = playing;
+            self.populated = populated;
+            self.selected.rows_replaced(&self.rows);
+        }
         self.rebuild(cx);
     }
 
-    /// The list grew at its end: only the new rows need their search text; sort and filter are applied again.
+    /// Keep the existing index when an addition arrives after it was prepared.
     pub fn append_rows(&mut self, rows: Arc<Vec<Row>>, base: usize, cx: &mut Context<Self>) {
-        if base != self.rows.len() || rows.len() < base {
+        if base != self.rows.len() || self.haystack.len() != base || rows.len() < base || self.order_job_active {
             return self.set_rows(rows, cx);
         }
-        self.haystack.extend(rows[base..].iter().map(Self::search_text));
+        Arc::make_mut(&mut self.haystack).extend(rows[base..].iter().map(Self::search_text));
+        self.playing_rows.append(&rows[base..], base);
         self.populated.add(&rows[base..]);
+        self.populated.playing = self.playing_rows.nonempty != 0;
         self.selected.rows_appended(&rows, base);
         self.rows = rows;
         self.rebuild(cx);
     }
 
+    fn index(rows: &[Row]) -> (Arc<Vec<String>>, PlayingRows, Populated) {
+        let text = rows.iter().map(Self::search_text).collect();
+        let mut playing = PlayingRows::default();
+        playing.append(rows, 0);
+        (Arc::new(text), playing, Populated::of(rows))
+    }
+
     pub fn set_filter(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.filter = text.trim().to_lowercase();
+        self.filter = st_core::compat::case_fold(text.trim());
         self.rebuild(cx);
     }
 
     /// Replace the Fields box's filters (empty ones are dropped).
     pub fn set_field_filters(&mut self, filters: Vec<(Col, FieldFilter)>, cx: &mut Context<Self>) {
         self.field_filters = filters.into_iter().filter(|(_, f)| !f.is_empty()).collect();
+        self.prepared_fields = self.field_filters.iter().cloned().map(|(col, f)| (col, prepare_filter(f))).collect();
         self.rebuild(cx);
     }
 
@@ -982,19 +1074,87 @@ impl StationTable {
         }
     }
 
+    fn sort_query(&self) -> Option<(&Col, bool, bool)> {
+        self.sort.as_ref().map(|(col, desc)| (col, *desc, self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric)))
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let sort = self.sort.as_ref().map(|(col, desc)| (col, *desc, self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric)));
-        self.order = build_order(&self.rows, &self.haystack, &Query { filter: &self.filter, fields: &self.field_filters, sort });
+        self.order_rev += 1;
+        if self.rows.len() >= BACKGROUND_ROWS {
+            self.order_waiting = true;
+            self.start_order(cx);
+        } else {
+            self.order_waiting = false;
+            let query = Query { filter: &self.filter, fields: &self.prepared_fields, sort: self.sort_query() };
+            self.order = projected_order(&self.rows, &self.haystack, &query, &self.playing_rows.titles);
+        }
         cx.notify();
+    }
+
+    fn start_order(&mut self, cx: &mut Context<Self>) {
+        if self.order_job_active || !self.order_waiting {
+            return;
+        }
+        self.order_job_active = true;
+        let revision = self.order_rev;
+        let rows = self.rows.clone();
+        let indexed = self.haystack.len() == rows.len();
+        let text = self.haystack.clone();
+        let titles = self.playing_rows.titles.clone();
+        let filter = self.filter.clone();
+        let fields = self.prepared_fields.clone();
+        let sort = self.sort_query().map(|(col, desc, numeric)| (col.clone(), desc, numeric));
+        cx.spawn(async move |this, cx| {
+            let (index, order) = cx.background_executor().spawn(async move {
+                let index = (!indexed).then(|| Self::index(&rows));
+                let text = index.as_ref().map_or(&text, |(new, _, _)| new);
+                let q = Query { filter: &filter, fields: &fields, sort: sort.as_ref().map(|(col, d, n)| (col, *d, *n)) };
+                let order = projected_order(&rows, text, &q, &titles);
+                (index, order)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.order_job_active = false;
+                if this.order_rev == revision {
+                    this.order_waiting = false;
+                    if let Some((text, playing, populated)) = index {
+                        this.haystack = text;
+                        this.playing_rows = playing;
+                        this.populated = populated;
+                        this.selected.rows_replaced(&this.rows);
+                    }
+                    this.order = order;
+                    let titles = std::mem::take(&mut this.pending_titles);
+                    this.set_rows_playing(&titles, cx);
+                    if let Some(place) = this.select_after_prepare.take() {
+                        this.select_displayed_index(place, cx);
+                    }
+                    cx.notify();
+                }
+                this.start_order(cx);
+            });
+        }).detach();
     }
 
     /// New Now Playing texts for rows, by address: `(url, text)`, the last text for an address wins. Only the rows that
     /// carry another text are touched: their search text is made again and, when the list is sorted by Now Playing,
     /// each is moved to its new place. Nothing else is rebuilt, so a song change on a long list costs next to nothing.
     pub fn set_rows_playing(&mut self, patches: &[(String, String)], cx: &mut Context<Self>) {
+        if patches.is_empty() {
+            return;
+        }
+        if self.order_waiting {
+            for (url, title) in patches {
+                if let Some((_, old)) = self.pending_titles.iter_mut().find(|(saved, _)| saved == url) {
+                    old.clone_from(title);
+                } else {
+                    self.pending_titles.push((url.clone(), title.clone()));
+                }
+            }
+            return;
+        }
         let sort = self.sort.as_ref().map(|(col, desc)| (col, *desc, self.columns.iter().find(|c| &c.col == col).is_some_and(|c| c.numeric)));
-        let query = Query { filter: &self.filter, fields: &self.field_filters, sort };
-        match patch_playing(&mut self.rows, &mut self.haystack, &mut self.order, &mut self.populated, &query, patches) {
+        let query = Query { filter: &self.filter, fields: &self.prepared_fields, sort };
+        match self.playing_rows.patch(&self.rows, Arc::make_mut(&mut self.haystack).as_mut_slice(), &mut self.order, &mut self.populated, &query, patches) {
             Patched::Nothing => {}
             Patched::Cells => cx.notify(),
             Patched::Order => self.rebuild(cx),
@@ -1015,7 +1175,7 @@ impl StationTable {
     }
 
     pub fn selected_row(&self) -> Option<Row> {
-        self.rows.get(self.selected.index(&self.rows)?).cloned()
+        Some(self.playing_rows.get(&self.rows, self.selected.index(&self.rows)?).into_owned())
     }
 
     pub fn select_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
@@ -1036,6 +1196,10 @@ impl StationTable {
 
     /// Select the station that took the place of a removed row, or the last one when that place is gone.
     pub fn select_displayed_index(&mut self, old_place: usize, cx: &mut Context<Self>) {
+        if self.order_waiting && self.order.is_empty() {
+            self.select_after_prepare = Some(old_place);
+            return;
+        }
         let Some(i) = place_after_removal(old_place, self.order.len()) else {
             self.select_url(None, cx);
             return;
@@ -1111,7 +1275,7 @@ impl StationTable {
             Some(i) => i,
         };
         let col = self.find_col.clone();
-        let hit = (0..n).map(|k| (start + k) % n).find(|vi| Self::match_text(&self.rows[self.order[*vi] as usize], &col).starts_with(&prefix));
+        let hit = (0..n).map(|k| (start + k) % n).find(|vi| Self::match_text(&self.playing_rows.get(&self.rows, self.order[*vi] as usize), &col).starts_with(&prefix));
         if let Some(vi) = hit {
             let url = self.rows[self.order[vi] as usize].url.clone();
             self.select_url(Some(url), cx);
@@ -1260,7 +1424,8 @@ impl Render for StationTable {
                 let t = tokens(cx).clone();
                 range
                     .map(|vi| {
-                        let r = &this.rows[this.order[vi] as usize];
+                        let effective = this.playing_rows.get(&this.rows, this.order[vi] as usize);
+                        let r = effective.as_ref();
                         let selected = this.selected.url() == Some(r.url.as_str());
                         let url = r.url.clone();
                         let row_for_click = r.clone();

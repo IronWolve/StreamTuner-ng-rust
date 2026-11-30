@@ -28,39 +28,19 @@ impl Litt {
     }
 
     fn load(&self, ctx: &CallContext) -> ProviderResult<Vec<Row>> {
+        self.snap.get_or_load("stations", ctx, || self.fetch_stations(ctx))
+    }
+
+    fn fetch_stations(&self, ctx: &CallContext) -> ProviderResult<Vec<Row>> {
         let origin = "litt::load";
-        let (generation, cached, current) = self.snap.read("stations");
-        if current {
-            if let Some(c) = cached {
-                return Ok(c);
-            }
-        }
         let mut o = ctx.request();
         o.timeout = Duration::from_secs(20);
-        let fetched = ctx.http.get_json(&self.api, &o).map_err(|e| ProviderError::from_net(e, origin));
-        let stations: Vec<Value> = match fetched {
-            Err(e) => {
-                if let Some(newer) = self.snap.after_error("stations", generation) {
-                    return Ok(newer);
-                }
-                return Err(e);
-            }
-            Ok(d) => match &d {
-                Value::Null => Vec::new(),
-                Value::Object(m) => match m.get("data") {
-                    Some(Value::Object(dm)) => match dm.get("stations") {
-                        Some(Value::Array(a)) => a.clone(),
-                        Some(v) if !py_truthy(v) => Vec::new(),
-                        Some(Value::Object(m)) => m.keys().map(|k| Value::String(k.clone())).collect(),
-                        _ => Vec::new(),
-                    },
-                    _ => Vec::new(),
-                },
-                _ => return Err(ProviderError::new("AttributeError", "response has no attribute 'get'", origin)),
-            },
+        let data = ctx.http.get_json(&self.api, &o).map_err(|e| ProviderError::from_net(e, origin))?;
+        let Some(stations) = data.get("data").and_then(|d| d.get("stations")).and_then(Value::as_array) else {
+            return Err(ProviderError::new("ValueError", "station directory is missing a station list", origin));
         };
         let mut rows = Vec::new();
-        for s in &stations {
+        for s in stations {
             let Some(o) = s.as_object() else {
                 return Err(ProviderError::new("AttributeError", "station has no attribute 'get'", origin));
             };
@@ -84,7 +64,7 @@ impl Litt {
             r.listformat = "url".into();
             rows.push(r);
         }
-        Ok(self.snap.publish("stations", generation, rows))
+        Ok(rows)
     }
 }
 

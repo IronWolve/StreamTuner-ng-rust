@@ -210,6 +210,7 @@ impl Provider for Shoutcast {
         m.default_sort = Some(SortSpec { column: "listeners".into(), descending: true });
         m.all_chunked = true;
         m.page_size = Some(600);
+        m.overlapping_pages = true;
         m.overrides_page = true;
         m
     }

@@ -212,7 +212,7 @@ pub struct IconStore {
     dir: PathBuf,
     http: Arc<HttpService>,
     generation: Arc<AtomicU64>,
-    lock: Arc<Mutex<()>>,
+    lock: Arc<Mutex<(usize, u64)>>,
     budget_bytes: u64,
     budget_files: usize,
 }
@@ -222,7 +222,7 @@ impl IconStore {
         let dir = root.join("icons");
         let _ = std::fs::create_dir_all(&dir);
         let _ = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(".nobackup"));
-        IconStore { dir, http, generation: Arc::new(AtomicU64::new(0)), lock: Arc::new(Mutex::new(())), budget_bytes: CACHE_BYTES, budget_files: CACHE_FILES }
+        IconStore { dir, http, generation: Arc::new(AtomicU64::new(0)), lock: Arc::new(Mutex::new((usize::MAX, 0))), budget_bytes: CACHE_BYTES, budget_files: CACHE_FILES }
     }
 
     pub fn with_budgets(mut self, bytes: u64, files: usize) -> IconStore {
@@ -246,7 +246,8 @@ impl IconStore {
 
     /// Options: Clear icon cache. Every regular file except `.nobackup` goes; returns how many.
     pub fn clear(&self) -> usize {
-        let _g = self.lock.lock().unwrap();
+        let mut writes = self.lock.lock().unwrap();
+        *writes = (0, 0);
         self.invalidate();
         let mut n = 0;
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
@@ -273,6 +274,9 @@ impl IconStore {
             })
             .unwrap_or_default();
         let (mut total, mut count) = (files.iter().map(|f| f.1).sum::<u64>(), files.len());
+        if total <= self.budget_bytes && count <= self.budget_files {
+            return;
+        }
         files.sort_by_key(|f| f.2);
         for (p, size, _) in files {
             if total <= self.budget_bytes && count <= self.budget_files {
@@ -288,15 +292,31 @@ impl IconStore {
         }
     }
 
+    // A sweep admits at most a small bounded burst of additional bytes and files. Tiny test budgets still sweep at once.
+    fn account_write(&self, writes: &mut (usize, u64), path: &Path, bytes: usize) {
+        writes.0 = writes.0.saturating_add(1);
+        writes.1 = writes.1.saturating_add(bytes as u64);
+        if writes.0 >= (self.budget_files / 32).clamp(1, 32)
+            || writes.1 >= (self.budget_bytes / 32).clamp(1, 4 << 20)
+        {
+            self.trim(Some(path));
+            *writes = (0, 0);
+        }
+    }
+
     /// Re-encode `data` and commit it as `<stem>.png` unless the cache was cleared meanwhile.
     pub fn store(&self, stem: &str, data: &[u8], small: bool, generation: u64) -> Option<PathBuf> {
+        self.store_checked(stem, data, small, generation, None)
+    }
+
+    fn store_checked(&self, stem: &str, data: &[u8], small: bool, generation: u64, cancel: Option<&CancelToken>) -> Option<PathBuf> {
         if !valid_stem(stem) {
             return None;
         }
         let png = decode_icon(data, small)?;
         let path = self.dir.join(format!("{stem}.png"));
-        let _g = self.lock.lock().unwrap();
-        if generation != self.generation() {
+        let mut writes = self.lock.lock().unwrap();
+        if generation != self.generation() || cancel.is_some_and(CancelToken::is_cancelled) {
             return None;
         }
         let tmp = self.dir.join(format!("icon-{}-{}", std::process::id(), hash16(&format!("{stem}{:?}", SystemTime::now()))));
@@ -305,18 +325,18 @@ impl IconStore {
             let _ = std::fs::remove_file(&tmp);
             return None;
         }
-        self.trim(Some(&path));
+        self.account_write(&mut writes, &path, png.len());
         Some(path)
     }
 
-    fn write_miss(&self, stem: &str, generation: u64) {
-        let _g = self.lock.lock().unwrap();
-        if generation != self.generation() {
+    fn write_miss(&self, stem: &str, generation: u64, cancel: Option<&CancelToken>) {
+        let mut writes = self.lock.lock().unwrap();
+        if generation != self.generation() || cancel.is_some_and(CancelToken::is_cancelled) {
             return;
         }
         let path = self.dir.join(format!("{stem}.miss"));
         if std::fs::write(&path, b"").is_ok() {
-            self.trim(Some(&path));
+            self.account_write(&mut writes, &path, 0);
         }
     }
 
@@ -372,12 +392,15 @@ impl IconStore {
             return (stamp == self.generation()).then_some(p);
         }
         let data = self.fetch_service_icon(homepage, cancel)?;
-        self.store(&stem, &data, small, stamp)
+        self.store_checked(&stem, &data, small, stamp, cancel)
     }
 
     /// Forget a service's cached icon (right-click → Refresh Icon).
-    pub fn forget_service_icon(&self, cid: &str) {
+    pub fn forget_service_icon(&self, cid: &str, cancel: &CancelToken) {
         let _g = self.lock.lock().unwrap();
+        if cancel.is_cancelled() {
+            return;
+        }
         for ext in ["png", "ico"] {
             let _ = std::fs::remove_file(self.dir.join(format!("chan_{cid}.{ext}")));
         }
@@ -399,7 +422,7 @@ impl IconStore {
         if data.len() <= MIN_BODY {
             return None;
         }
-        self.store(&stem, &data, small, stamp)
+        self.store_checked(&stem, &data, small, stamp, cancel)
     }
 
     /// The `icy-url` header of a stream (or of the first stream inside a playlist).
@@ -483,10 +506,10 @@ impl IconStore {
         if cancel.is_some_and(CancelToken::is_cancelled) {
             return None;
         }
-        match data.and_then(|d| self.store(&stem, &d, small, stamp)) {
+        match data.and_then(|d| self.store_checked(&stem, &d, small, stamp, cancel)) {
             Some(p) => Some(p),
             None => {
-                self.write_miss(&stem, stamp);
+                self.write_miss(&stem, stamp, cancel);
                 None
             }
         }
@@ -497,6 +520,9 @@ impl IconStore {
         let hd = if row.url.is_empty() { String::new() } else { hash16(&format!("derived:{}", row.url)) };
         if refetch {
             let _g = self.lock.lock().unwrap();
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                return None;
+            }
             for h in [hd.clone(), if row.favicon.is_empty() { String::new() } else { hash16(&row.favicon) }].iter().filter(|h| !h.is_empty()) {
                 for ext in ["png", "miss"] {
                     let _ = std::fs::remove_file(self.dir.join(format!("st_{h}.{ext}")));

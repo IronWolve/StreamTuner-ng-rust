@@ -162,3 +162,17 @@ pub fn py_truthy(v: &serde_json::Value) -> bool {
         Value::Object(o) => !o.is_empty(),
     }
 }
+/// Unicode default case folding for comparisons and substring searches.
+pub fn case_fold(text: &str) -> String {
+    unicase::UniCase::new(text).to_folded_case()
+}
+
+pub fn push_case_folded(out: &mut String, text: &str) {
+    if text.is_ascii() {
+        let start = out.len();
+        out.push_str(text);
+        out[start..].make_ascii_lowercase();
+    } else {
+        out.push_str(&case_fold(text));
+    }
+}

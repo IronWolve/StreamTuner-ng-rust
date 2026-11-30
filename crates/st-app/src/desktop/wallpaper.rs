@@ -12,6 +12,7 @@ use std::sync::Arc;
 const VAPORWAVE_1: &[u8] = include_bytes!("../../../../assets/wallpapers/vaporwave-1.jpg");
 const VAPORWAVE_2: &[u8] = include_bytes!("../../../../assets/wallpapers/vaporwave-2.jpg");
 
+type LoadRequest = (String, String, Option<PathBuf>);
 type Loaded = (String, Option<Arc<RenderImage>>);
 
 pub(crate) struct WallpaperState {
@@ -21,6 +22,8 @@ pub(crate) struct WallpaperState {
     /// Decoded images by key; custom ones are limited to two.
     cache: Vec<(String, Arc<RenderImage>)>,
     loading: Option<String>,
+    pending: Option<LoadRequest>,
+    release: Vec<Arc<RenderImage>>,
     tx: Sender<Loaded>,
     rx: Receiver<Loaded>,
     /// The explicit custom image that could not be found (reported once).
@@ -34,8 +37,33 @@ pub(crate) struct WallpaperState {
 impl WallpaperState {
     pub fn new() -> WallpaperState {
         let (tx, rx) = channel();
-        WallpaperState { wanted: None, image: None, cache: Vec::new(), loading: None, tx, rx, missing_reported: None, failed: None, label: String::new() }
+        WallpaperState { wanted: None, image: None, cache: Vec::new(), loading: None, pending: None, release: Vec::new(), tx, rx, missing_reported: None, failed: None, label: String::new() }
     }
+
+    fn start_pending(&mut self) {
+        if self.loading.is_some() {
+            return;
+        }
+        let Some((key, spec, file)) = self.pending.take() else { return };
+        self.loading = Some(key.clone());
+        let tx = self.tx.clone();
+        let job = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
+            let img = match (file, spec.as_str()) {
+                (Some(p), _) => read_custom(&p),
+                (None, "synthwave") => Some(to_render_image(synthwave())),
+                (None, "vaporwave-1") => render_image_from_bytes(VAPORWAVE_1),
+                (None, "vaporwave-2") => render_image_from_bytes(VAPORWAVE_2),
+                _ => None,
+            };
+            let _ = tx.send((key, img));
+        });
+        if job.is_err() {
+            if let Some(key) = self.loading.clone() {
+                let _ = self.tx.send((key, None));
+            }
+        }
+    }
+
 }
 
 /// A bare file name inside `themes/wallpapers/` or `themes/`; never an absolute path or one with a directory part, and
@@ -49,6 +77,16 @@ fn resolve_file(themes: &std::path::Path, name: &str) -> Option<PathBuf> {
 
 /// The largest image the picker accepts: the decoder holds the whole file in memory.
 pub(crate) const MAX_WALLPAPER_BYTES: u64 = 32 << 20;
+
+fn read_custom(path: &std::path::Path) -> Option<Arc<RenderImage>> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_WALLPAPER_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_WALLPAPER_BYTES {
+        return None;
+    }
+    decode(&bytes).map(|image| to_render_image(cap_side(image)))
+}
 
 /// `photo.png` -> `photo-2.png`: the number goes before the extension.
 fn numbered_name(name: &str, n: u32) -> String {
@@ -205,6 +243,7 @@ impl RootView {
             Some(format!("builtin:{spec}"))
         };
         self.wp.wanted = key.clone();
+        self.wp.pending = None;
         let Some(key) = key else {
             self.wp.image = None;
             return;
@@ -220,25 +259,14 @@ impl RootView {
         if self.wp.loading.as_deref() == Some(key.as_str()) {
             return;
         }
-        self.wp.loading = Some(key.clone());
         self.wp.label = spec.chars().take(120).collect();
-        let tx = self.wp.tx.clone();
-        let spec2 = spec.clone();
-        std::thread::spawn(move || {
-            let img = match (file, spec2.as_str()) {
-                (Some(p), _) => std::fs::read(&p).ok().and_then(|b| decode(&b).map(|img| to_render_image(cap_side(img)))),
-                (None, "synthwave") => Some(to_render_image(synthwave())),
-                (None, "vaporwave-1") => render_image_from_bytes(VAPORWAVE_1),
-                (None, "vaporwave-2") => render_image_from_bytes(VAPORWAVE_2),
-                _ => None,
-            };
-            let _ = tx.send((key, img));
-        });
+        self.wp.pending = Some((key, spec, file));
+        self.wp.start_pending();
         cx.notify();
     }
 
     /// Pick up a finished decode; true when the picture changed.
-    pub(crate) fn poll_wallpaper(&mut self) -> bool {
+    pub(crate) fn poll_wallpaper(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         while let Ok((key, img)) = self.wp.rx.try_recv() {
             if self.wp.loading.as_deref() == Some(key.as_str()) {
@@ -249,8 +277,11 @@ impl RootView {
                 if key.starts_with("file:") {
                     let customs: Vec<usize> = self.wp.cache.iter().enumerate().filter(|(_, (k, _))| k.starts_with("file:")).map(|(i, _)| i).collect();
                     if customs.len() >= 2 {
-                        self.wp.cache.remove(customs[0]);
+                        self.wp.release.push(self.wp.cache.remove(customs[0]).1);
                     }
+                }
+                if let Some(index) = self.wp.cache.iter().position(|(saved, _)| *saved == key) {
+                    self.wp.release.push(self.wp.cache.remove(index).1);
                 }
                 self.wp.cache.push((key.clone(), img.clone()));
                 if self.wp.wanted.as_deref() == Some(key.as_str()) {
@@ -266,6 +297,14 @@ impl RootView {
                 changed = true;
             }
         }
+        self.wp.start_pending();
+        self.wp.release.retain(|img| {
+            if self.wp.image.as_ref().is_some_and(|visible| Arc::ptr_eq(img, visible)) {
+                return true;
+            }
+            cx.drop_image(img.clone(), Some(window));
+            false
+        });
         changed
     }
 

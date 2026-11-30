@@ -65,8 +65,6 @@ struct Crawl {
     rows: Vec<Row>,
     budget: i32,
     errors: Vec<String>,
-    /// A page came back as the directory's own reply (see `is_directory_answer`).
-    answered: bool,
 }
 
 impl TuneIn {
@@ -135,7 +133,10 @@ impl TuneIn {
                 return Ok(());
             }
         };
-        c.answered |= is_directory_answer(&xml);
+        if !is_directory_answer(&xml) {
+            c.errors.push("TuneIn directory page failed".into());
+            return Ok(());
+        }
         for a in outlines(&xml, "audio") {
             let u = unescape(a.get("URL").copied().unwrap_or(""));
             if !u.contains("Tune.ashx") || c.seen.contains(&u) {
@@ -189,12 +190,8 @@ impl TuneIn {
     }
 
     fn stations(&self, ctx: &CallContext, url: &str, budget: i32, subgenres: bool) -> ProviderResult<(Vec<Row>, Vec<String>)> {
-        let mut c = Crawl { seen: HashSet::new(), pages: HashSet::new(), rows: Vec::new(), budget, errors: Vec::new(), answered: false };
+        let mut c = Crawl { seen: HashSet::new(), pages: HashSet::new(), rows: Vec::new(), budget, errors: Vec::new() };
         self.crawl(ctx, url, &mut c, subgenres)?;
-        if c.rows.is_empty() && c.errors.is_empty() && !c.answered {
-            // no station and no reply from the directory itself: a failed page, not an empty list worth keeping
-            c.errors.push("TuneIn directory page failed".into());
-        }
         Ok((c.rows, c.errors))
     }
 
@@ -236,6 +233,7 @@ impl Provider for TuneIn {
         m.needs_resolve = true;
         m.category_pins = ["Local Radio", ALL_MUSIC, "Talk", "Sports"].iter().map(|s| s.to_string()).collect();
         m.all_category = Some(ALL_MUSIC.into());
+        m.overlapping_pages = true;
         m.overrides_page = true;
         m.extra_columns = vec![ExtraColumn { label: "Reliability".into(), key: "reliability".into(), kind: ExtraKind::Int, shown: false }];
         m

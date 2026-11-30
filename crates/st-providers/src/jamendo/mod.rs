@@ -63,10 +63,6 @@ impl Provider for Jamendo {
         o.timeout = Duration::from_secs(20);
         o.params = vec![("client_id".into(), CLIENT_ID.into()), ("format".into(), "json".into()), ("limit".into(), "200".into())];
         let data = ctx.http.get_json(&format!("{}/radios/", self.api), &o).map_err(|e| ProviderError::from_net(e, origin))?;
-        let radios: Vec<Value> = match data.get("results") {
-            Some(Value::Array(a)) => a.clone(),
-            _ => Vec::new(),
-        };
         // HTTP 200 with a failure header (a blocked client id, a rate limit) is a refusal, not an empty directory
         if let Some(head) = data.get("headers").filter(|h| h.is_object()) {
             let status = head.get("status").map(py_str).unwrap_or_else(|| "success".into());
@@ -76,7 +72,10 @@ impl Provider for Jamendo {
                 return Err(ProviderError::new("ValueError", &format!("Jamendo refused the request: {why}"), origin));
             }
         }
-        let streams = fan_out(ctx, &radios, 8, |rd| {
+        let Some(radios) = data.get("results").and_then(Value::as_array) else {
+            return Err(ProviderError::new("ValueError", "Directory response is missing its station list", origin));
+        };
+        let streams = fan_out(ctx, radios, 8, |rd| {
             let mut o = ctx.request();
             o.timeout = Duration::from_secs(12);
             let id = rd.get("id").map(py_str).unwrap_or_else(|| "None".into());

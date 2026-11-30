@@ -259,6 +259,9 @@ impl HttpService {
         let mut url = url.to_string();
         let mut method = opts.method;
         let mut headers = opts.headers.clone();
+        if !headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("accept-encoding")) {
+            headers.push(("Accept-Encoding".into(), "gzip, deflate".into()));
+        }
         let mut params = opts.params.clone();
         let mut form = opts.form.clone();
         let mut json = opts.json.clone();
@@ -306,6 +309,12 @@ impl HttpService {
                 }
             };
             let mut resp = result.map_err(fail)?;
+            {
+                let mut jar = agent.cookie_jar_lock();
+                if opts.provider.is_none() || jar.iter().take(257).count() > 256 {
+                    jar.clear();
+                }
+            }
             let status = resp.status().as_u16();
             let location = resp.headers().get("location").and_then(|v| v.to_str().ok()).map(str::to_string);
             if opts.follow_redirects
@@ -369,7 +378,14 @@ impl HttpService {
                     None => base,
                 }
             };
-            let mut reader = resp.body_mut().as_reader();
+            let deflate = resp.headers().get("content-encoding").and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("deflate"));
+            let raw = resp.body_mut().as_reader();
+            let mut reader: Box<dyn Read + '_> = if deflate {
+                Box::new(flate2::read::ZlibDecoder::new(raw))
+            } else {
+                Box::new(raw)
+            };
             let mut body = Vec::new();
             let mut buf = [0u8; 8192];
             loop {
@@ -385,11 +401,11 @@ impl HttpService {
                     break;
                 }
                 body.extend_from_slice(&buf[..n]);
-                if opts.stop_when.as_ref().is_some_and(|s| (s.0)(&hdrs, &body)) {
-                    break;
-                }
                 if body.len() as u64 > opts.max_bytes {
                     return Err(NetError::Value("Response exceeds the size limit".into()));
+                }
+                if opts.stop_when.as_ref().is_some_and(|s| (s.0)(&hdrs, &body)) {
+                    break;
                 }
                 if started.elapsed() > elapsed_limit {
                     return Err(NetError::Request(format!("Timeout fetching {}", redact_url(&url))));

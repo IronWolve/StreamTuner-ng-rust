@@ -65,6 +65,7 @@ pub struct RootView {
     pub(crate) table: Entity<StationTable>,
     pub(crate) search: Entity<InputState>,
     pub(crate) volume: Entity<SliderState>,
+    favorite_star: Option<(FavoriteStar, Arc<RenderImage>)>,
     pub(crate) themes: Vec<Theme>,
     pub(crate) theme_id: String,
     pub(crate) last_rev: u64,
@@ -103,6 +104,7 @@ pub struct RootView {
     pub(crate) closing: Option<std::time::Instant>,
     pub(crate) retry_pending: bool,
     pub(crate) shut: bool,
+    pub(crate) closing_engine: Option<std::sync::mpsc::Receiver<()>>,
     /// The last station that started playing. Play with nothing selected resumes it.
     last_row: Option<Row>,
     pub(crate) wp: wallpaper::WallpaperState,
@@ -141,8 +143,17 @@ pub(crate) fn dot(status: Option<Status>) -> Hsla {
     color(c)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FavoriteStar {
+    filled: bool,
+    ink: [u8; 3],
+    alpha: u8,
+    pixels: u32,
+}
+
 impl RootView {
     pub fn new(app: App, themes: Vec<Theme>, theme_id: String, window: &mut Window, cx: &mut Context<Self>) -> RootView {
+        window.set_window_title(identity::APP_NAME);
         let mut app = app;
         app.controller.start();
         // data files the stores kept but could not load: tell the user once, after the first screen is set
@@ -219,8 +230,11 @@ impl RootView {
                     .item(gpui_kit::component::menu::PopupMenuItem::new("Recache icon").on_click(move |_e, _w, cx| {
                         let row = r7.clone();
                         m7.update(cx, |t, cx| {
-                            t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
-                            t.icons.recache(&row);
+                            if t.icons.recache(&row) {
+                                t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
+                            } else {
+                                t.app.controller.set_status(crate::pool::QUEUE_FULL, true, Some(5));
+                            }
                             cx.notify();
                         });
                     }));
@@ -314,7 +328,7 @@ impl RootView {
         let favs_seen = app.controller.deps().bookmarks.favorites();
         let theme_hook = me.clone();
         let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
-        let mut view = RootView { app, table, search, volume, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
+        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -334,18 +348,19 @@ impl RootView {
     }
 
     fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.shut { return; }
         self.ticks += 1;
         // hidden in the tray, or not presented: the 20-minute refresh waits until the window is back
         let shown = !self.window_hidden && window.is_visible();
         self.app.controller.set_window_visible(shown);
         let mut changed = self.app.controller.pump();
         // remember the station that started, without copying it on every tick
-        if self.app.controller.view.playing.as_ref().map(|p| p.row.url.as_str()) != self.last_row.as_ref().map(|r| r.url.as_str()) {
-            if let Some(p) = self.app.controller.view.playing.as_ref() {
+        if let Some(p) = self.app.controller.accepted_station() {
+            if self.last_row.as_ref().is_none_or(|row| row.url != p.row.url) {
                 self.last_row = Some(p.row.clone());
             }
         }
-        if self.poll_wallpaper() {
+        if self.poll_wallpaper(window, cx) {
             // the picture arrived, or it could not be read: the panels follow whether one is really there
             self.reapply_appearance(cx);
             changed = true;
@@ -358,8 +373,8 @@ impl RootView {
             // a backup import changed settings: re-read what the window shows
             self.data_rev_seen = self.app.controller.data_rev;
             self.reapply_appearance(cx);
-            let v = self.app.controller.deps().settings.get_int("volume", 70).clamp(0, 100);
-            self.app.controller.set_volume(v as i32);
+            let volume = self.app.controller.restore_player_settings();
+            self.volume.update(cx, |state, cx| state.set_value(volume as f32, window, cx));
             // a restored backup's thread count applies at once (13.1 #17)
             let threads = self.app.controller.deps().settings.get_int("io_threads", 4).clamp(1, 32) as usize;
             self.app.controller.set_io_threads(threads);
@@ -458,12 +473,15 @@ impl RootView {
             let rows = self.app.controller.view.rows.clone();
             let extra = self.app.controller.view.extra_columns.clone();
             let append_from = (self.app.controller.view.rows_append_rev == rev).then_some(self.app.controller.view.rows_append_base);
+            let titles = self.app.controller.view.live_titles.iter().map(|(url, title)| (url.clone(), title.clone())).collect::<Vec<_>>();
+            self.app.controller.view.row_patch.clear();
             self.table.update(cx, |t, cx| {
                 t.set_extra_columns(extra, cx);
                 match append_from {
                     Some(base) => t.append_rows(rows, base, cx),
                     None => t.set_rows(rows, cx),
                 }
+                t.set_rows_playing(&titles, cx);
                 if let Some(at) = old_place {
                     t.select_displayed_index(at, cx);
                 }
@@ -471,8 +489,6 @@ impl RootView {
             if dropped.is_some() {
                 self.app.controller.view.select_after_drop = None;
             }
-            // the list taken holds every Now Playing text noted so far
-            self.app.controller.view.row_patch.clear();
             changed = true;
         } else if !self.app.controller.view.row_patch.is_empty() {
             // a song changed: only those rows of the table change, nothing is rebuilt
@@ -510,10 +526,12 @@ impl RootView {
                     self.toggle_favorite_row(&p.row, cx);
                 }
             }
-            UiEvent::Favorite(i) => {
+            UiEvent::Favorite(url) => {
                 let favs = self.app.controller.deps().bookmarks.favorites();
-                if let Some(r) = favs.get(i).cloned() {
-                    self.app.controller.play(&r);
+                if let Some(row) = favs.iter().find(|r| r.url == url) {
+                    self.app.controller.play(row);
+                } else {
+                    self.app.controller.set_status("That station is no longer in Favorites", false, Some(4));
                 }
             }
             UiEvent::Media(MediaKey::Next) => self.play_relative(1, cx),
@@ -678,6 +696,9 @@ impl RootView {
             MouseButton::Navigate(NavigationDirection::Forward) => false,
             _ => return,
         };
+        if self.tray_menu.as_ref().is_some_and(|menu| !menu.is_open(cx)) {
+            self.tray_menu = None;
+        }
         if !window.is_window_active() || self.open_menu.is_some() || self.tray_menu.is_some() {
             return;
         }
@@ -714,10 +735,16 @@ impl RootView {
         cx.notify();
     }
 
+    fn tray_favorites(&self) -> Vec<integration::FavoriteEntry> {
+        self.app.controller.deps().bookmarks.favorites().iter().take(25).map(|row| {
+            integration::FavoriteEntry { title: row.title.clone(), url: row.url.clone() }
+        }).collect()
+    }
+
     /// The tray icon, its tooltip and the media-player line. Cheap when nothing changed.
     fn sync_integration(&mut self) {
         let s = self.app.controller.deps().settings.clone();
-        let favs: Vec<String> = self.app.controller.deps().bookmarks.favorites().iter().take(25).map(|r| r.title.clone()).collect();
+        let favs = self.tray_favorites();
         let np = if self.app.controller.view.playing.is_some() { self.app.controller.view.player_text.clone() } else { "Stopped".to_string() };
         self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &favs, self.app.controller.view.muted);
         let playing = self.app.controller.view.playing.as_ref();
@@ -786,7 +813,6 @@ impl Render for RootView {
         let t = tokens(cx).clone();
         // borrowed, not copied: this runs for every repaint, and the elements below take their own copies of what they show
         let v = &self.app.controller.view;
-        window.set_window_title(identity::APP_NAME);
         let services: Vec<AnyElement> = v
             .services
             .iter()
@@ -875,7 +901,15 @@ impl Render for RootView {
                 let disabled = selected.is_none();
                 let text_rgb = self.themes.iter().find(|th| th.id == self.theme_id).map(|th| th.text).unwrap_or([0, 0, 0]);
                 let (ink, alpha) = if fav_state { (st_ui::menuicons::favourite_gold(t.dark), 255) } else { (text_rgb, if disabled { 80 } else { 190 }) };
-                let star = st_ui::wallpaper::to_render_image(st_ui::menuicons::favourite_star(fav_state, ink, alpha, window.scale_factor()));
+                let ratio = window.scale_factor();
+                let key = FavoriteStar { filled: fav_state, ink, alpha, pixels: ((16.0 * ratio).round() as u32).max(1) };
+                if self.favorite_star.as_ref().is_none_or(|(old, _)| *old != key) {
+                    let star = st_ui::wallpaper::to_render_image(st_ui::menuicons::favourite_star(fav_state, ink, alpha, ratio));
+                    if let Some((_, old)) = self.favorite_star.replace((key, star)) {
+                        cx.drop_image(old, Some(window));
+                    }
+                }
+                let star = self.favorite_star.as_ref().unwrap().1.clone();
                 Button::new("fav")
                     .accessibility_label("Favorite")
                     .disabled(disabled)
@@ -978,8 +1012,11 @@ impl Render for RootView {
                     menu = menu.item(PopupMenuItem::new("Recache icon").on_click(move |_e, _w, cx| {
                         let row = r_icon.clone();
                         m_icon.update(cx, |t, cx| {
-                            t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
-                            t.icons.recache(&row);
+                            if t.icons.recache(&row) {
+                                t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
+                            } else {
+                                t.app.controller.set_status(crate::pool::QUEUE_FULL, true, Some(5));
+                            }
                             cx.notify();
                         });
                     }));

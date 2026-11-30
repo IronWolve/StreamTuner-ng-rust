@@ -36,6 +36,7 @@ pub struct FieldsView {
     scroll: ScrollHandle,
     /// False while the box is being built: the values put into the inputs then are not edits.
     pub(crate) live: bool,
+    filter_revision: u64,
 }
 
 fn number_text(n: f64) -> String {
@@ -80,7 +81,7 @@ impl FieldsView {
                 }
                 cx.subscribe(&input, |this, _i, ev: &InputEvent, cx| {
                     if matches!(ev, InputEvent::Change) {
-                        this.push(cx);
+                        this.schedule_push(cx);
                     }
                 })
                 .detach();
@@ -100,7 +101,7 @@ impl FieldsView {
             }
         })
         .detach();
-        FieldsView { root, cid, fields, scroll: ScrollHandle::new(), live: false }
+        FieldsView { root, cid, fields, scroll: ScrollHandle::new(), live: false, filter_revision: 0 }
     }
 
     /// The filters the inputs hold now (empty ones left out).
@@ -123,8 +124,22 @@ impl FieldsView {
         out
     }
 
+    fn schedule_push(&mut self, cx: &mut Context<Self>) {
+        self.filter_revision += 1;
+        let revision = self.filter_revision;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(std::time::Duration::from_millis(160)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.filter_revision == revision {
+                    this.push(cx);
+                }
+            });
+        }).detach();
+    }
+
     /// Hand the current filters to the window; the table narrows at once.
     fn push(&mut self, cx: &mut Context<Self>) {
+        self.filter_revision += 1;
         if !self.live {
             return;
         }

@@ -59,11 +59,11 @@ impl RootView {
         let now = Instant::now();
         if self.closing.is_none() {
             self.save_layout(window, cx);
-            self.app.controller.deps().files.retry_failed();
+            self.app.controller.retry_saves();
             self.closing = Some(now + CLOSE_DEADLINE);
         }
         let deadline = self.closing.unwrap_or(now);
-        if self.app.controller.deps().files.unsaved() {
+        if !self.shut && self.app.controller.unsaved_work() {
             if now < deadline {
                 self.app.controller.set_status("Saving changes before closing\u{2026}", false, None);
                 self.schedule_close_retry(window, cx);
@@ -76,7 +76,14 @@ impl RootView {
         }
         if !self.shut {
             self.shut = true;
-            self.app.controller.shutdown();
+            self.closing_engine = Some(self.app.controller.begin_shutdown());
+        }
+        if self.closing_engine.as_ref().is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))) {
+            self.closing_engine = None;
+        }
+        if now < deadline && (self.closing_engine.is_some() || !self.app.controller.cache_idle()) {
+            self.schedule_close_retry(window, cx);
+            return false;
         }
         true
     }

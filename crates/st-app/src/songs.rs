@@ -3,7 +3,7 @@
 //! block is a length byte (times 16) followed by text such as `StreamTitle='Artist - Song';`. A stream that sends no such
 //! block (HLS, or a server that does not support it) has no song to read.
 
-use st_net::{HttpService, RequestOptions, StopWhen, STREAM_UA};
+use st_net::{CancelToken, HttpService, RequestOptions, StopWhen, STREAM_UA};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,13 +64,17 @@ fn first_stream(text: &str) -> Option<String> {
 
 /// The song a station is announcing now, or `None` when its stream does not say (or cannot be reached).
 pub fn stream_title(http: &HttpService, url: &str) -> Option<String> {
+    stream_title_cancellable(http, url, None)
+}
+
+pub(crate) fn stream_title_cancellable(http: &HttpService, url: &str, cancel: Option<&CancelToken>) -> Option<String> {
     let mut server = url.to_string();
     if url.contains(".pls") || url.contains(".m3u") || url.contains(".asx") || url.contains("tunein-station") || url.contains("Tune.ashx") {
-        let mut o = RequestOptions::default();
+        let mut o = RequestOptions { cancel: cancel.cloned(), ..RequestOptions::default() };
         o.timeout = Duration::from_secs(6);
         server = first_stream(&http.get_text(url, &o).ok()?)?;
     }
-    let mut o = RequestOptions::default();
+    let mut o = RequestOptions { cancel: cancel.cloned(), ..RequestOptions::default() };
     o.timeout = Duration::from_secs(8);
     o.max_bytes = 400_000;
     o.headers = vec![("User-Agent".into(), STREAM_UA.into()), ("Icy-MetaData".into(), "1".into())];

@@ -28,28 +28,16 @@ impl SomaFm {
 
     fn fetch(&self, ctx: &CallContext) -> ProviderResult<Vec<Value>> {
         let origin = "somafm::fetch";
-        let (generation, cached, current) = self.snap.read("channels");
-        if current {
-            if let Some(c) = cached {
-                return Ok(c);
+        self.snap.get_or_load("channels", ctx, || {
+            let payload = ctx.http.get_json(&self.feed, &ctx.request()).map_err(|e| ProviderError::from_net(e, origin))?;
+            let Value::Object(mut payload) = payload else {
+                return Err(ProviderError::new("AttributeError", "feed has no attribute 'get'", origin));
+            };
+            match payload.shift_remove("channels") {
+                Some(Value::Array(channels)) => Ok(channels),
+                _ => Err(ProviderError::new("TypeError", "channels is missing or not a list", origin)),
             }
-        }
-        let got = ctx.http.get_json(&self.feed, &ctx.request()).map_err(|e| ProviderError::from_net(e, origin));
-        let channels = match got {
-            Err(e) => {
-                if let Some(newer) = self.snap.after_error("channels", generation) {
-                    return Ok(newer);
-                }
-                return Err(e);
-            }
-            Ok(Value::Object(m)) => match m.get("channels") {
-                None => Vec::new(),
-                Some(Value::Array(a)) => a.clone(),
-                Some(_) => return Err(ProviderError::new("TypeError", "channels is not a list", origin)),
-            },
-            Ok(_) => return Err(ProviderError::new("AttributeError", "feed has no attribute 'get'", origin)),
-        };
-        Ok(self.snap.publish("channels", generation, channels))
+        })
     }
 
     /// The highest-quality playlist `(url, mime)`.

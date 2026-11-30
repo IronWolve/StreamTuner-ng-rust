@@ -17,6 +17,7 @@ st-providers = { path = "../st-providers" }
 st-player = { path = "../st-player" }
 st-theme = { path = "../st-theme" }
 serde_json = { version = "1", features = ["preserve_order"] }
+serde = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }
 sha1 = "0.11"
 url = "2"
@@ -42,7 +43,7 @@ required-features = ["desktop"]
 tray-icon = "0.26"
 global-hotkey = "0.10"
 raw-window-handle = "0.6"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Pipes", "Win32_UI_WindowsAndMessaging"] }
 
 # Linux: the tray talks the status-notifier protocol and the media keys arrive as a media-player service, both over D-Bus
 [target.'cfg(target_os = "linux")'.dependencies]

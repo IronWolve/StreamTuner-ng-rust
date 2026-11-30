@@ -2,7 +2,7 @@
 //! back as one event that sets the status line (CSV) or the Options message line (backup).
 
 use super::*;
-use st_store::transfer::{allowed_settings, export_backup, export_csv, import_csv, parse_backup};
+use st_store::transfer::{export_backup, export_csv, import_csv, parse_backup};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
@@ -25,13 +25,18 @@ impl ListKind {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum TransferKind {
+    Csv,
+    Backup,
+    Batch,
+}
+
 pub(super) struct TransferDone {
     text: String,
     error: bool,
     /// A backup merge changed settings or lists.
     imported: bool,
-    /// Where the text goes: the Options message line (backup) or the status bar (CSV).
-    to_options: bool,
     /// The favourites changed (CSV import).
     lists: bool,
     /// A batch Add station finished: show Local with this text held in the notice.
@@ -54,23 +59,60 @@ fn unix_now() -> i64 {
 }
 
 impl Controller {
-    fn submit_io(&mut self, job: impl FnOnce() -> TransferDone + Send + 'static) {
+    fn submit_io(&mut self, kind: TransferKind, job: impl FnOnce() -> TransferDone + Send + 'static) {
         let tx = self.tx.clone();
         let wrapped = move || {
-            let _ = tx.send(Event::Transfer(job()));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| TransferDone {
+                text: "The file operation stopped unexpectedly".into(),
+                error: true,
+                imported: false,
+                lists: false,
+                local_added: false,
+            });
+            let _ = tx.send(Event::Transfer(kind, result));
         };
         if self.io.submit(0, wrapped).is_err() {
-            self.data_busy = false;
+            self.finish_transfer(kind);
+            if matches!(kind, TransferKind::Backup) {
+                self.data_msg = crate::pool::QUEUE_FULL.into();
+            }
             self.set_status(crate::pool::QUEUE_FULL, true, None);
+        } else {
+            self.transfer_pending += 1;
         }
+    }
+
+    fn finish_transfer(&mut self, kind: TransferKind) {
+        match kind {
+            TransferKind::Csv => {}
+            TransferKind::Backup => self.data_busy = false,
+            TransferKind::Batch => self.batch_pending = false,
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn export_generated(
+        &mut self,
+        path: PathBuf,
+        success: String,
+        make: impl FnOnce() -> String + Send + 'static,
+    ) {
+        self.submit_io(TransferKind::Csv, move || {
+            let result = write_file(&path, make().as_bytes());
+            let (text, error) = match result {
+                Ok(()) => (success, false),
+                Err(e) => (format!("Could not save the export: {e}"), true),
+            };
+            TransferDone { text, error, imported: false, lists: false, local_added: false }
+        });
     }
 
     /// Export Favorites, History or Local as CSV to `path` (`.csv` appended when missing).
     pub fn export_list_csv(&mut self, kind: ListKind, path: PathBuf) {
-        let rows: Vec<Row> = match kind {
-            ListKind::Favorites => (*self.d.bookmarks.favorites()).clone(),
-            ListKind::History => (*self.d.bookmarks.history()).clone(),
-            ListKind::Local => (*self.d.local.rows()).clone(),
+        let rows = match kind {
+            ListKind::Favorites => self.d.bookmarks.favorites(),
+            ListKind::History => self.d.bookmarks.history(),
+            ListKind::Local => self.d.local.rows(),
         };
         if rows.is_empty() {
             self.set_status("Nothing to export \u{2014} the list is empty.", false, Some(5));
@@ -80,30 +122,29 @@ impl Controller {
         self.set_status(&format!("Exporting {} stations\u{2026}", n(rows.len())), false, None);
         let secrets = self.d.settings.secret_values();
         let host = self.d.host.clone();
-        self.submit_io(move || {
+        self.submit_io(TransferKind::Csv, move || {
             let labels = |key: &str| -> Option<String> { host.ids().iter().filter_map(|id| host.meta(id)).find_map(|m| m.extra_columns.iter().find(|c| c.key == key).map(|c| c.label.clone())) };
             let text = export_csv(&rows, &secrets, &labels);
             let (text, error) = match write_file(&path, text.as_bytes()) {
                 Ok(()) => (format!("Exported {} station(s) \u{2192} {}", n(rows.len()), path.display()), false),
                 Err(e) => (format!("\u{26a0} Export failed: {}", redact_text(&e, &secrets)), true),
             };
-            TransferDone { text, error, imported: false, to_options: false, lists: false, local_added: false }
+            TransferDone { text, error, imported: false, lists: false, local_added: false }
         });
     }
 
     /// Import a Favorites CSV (needs a URL column; invalid rows are skipped and counted).
     pub fn import_favorites_csv(&mut self, path: PathBuf) {
         self.set_status("Reading station file\u{2026}", false, None);
-        let job = self.csv_import_job(path, false);
-        self.submit_io(job);
+        let job = self.csv_import_job(path);
+        self.submit_io(TransferKind::Csv, job);
     }
 
-    /// The work of a Favorites CSV import; the result goes to the status bar, or to the Options message line when
-    /// `to_options` (a CSV given to Options: Import).
-    fn csv_import_job(&self, path: PathBuf, to_options: bool) -> impl FnOnce() -> TransferDone + Send + 'static {
+    /// The work of a Favorites CSV import.
+    fn csv_import_job(&self, path: PathBuf) -> impl FnOnce() -> TransferDone + Send + 'static {
         let (bookmarks, secrets) = (self.d.bookmarks.clone(), self.d.settings.secret_values());
         move || {
-            let done = |text: String, error: bool, lists: bool| TransferDone { text, error, imported: false, to_options, lists, local_added: false };
+            let done = |text: String, error: bool, lists: bool| TransferDone { text, error, imported: false, lists, local_added: false };
             let bytes = match read_limited(&path, st_core::security::MAX_IMPORT_BYTES) {
                 Ok(b) => b,
                 Err(e) => return done(format!("\u{26a0} Import failed: {}", redact_text(&e, &secrets)), true, false),
@@ -131,14 +172,19 @@ impl Controller {
         self.data_msg = "Exporting backup\u{2026}".into();
         let (settings, bookmarks, local) = (self.d.settings.export(), self.d.bookmarks.clone(), self.d.local.clone());
         let secrets = self.d.settings.secret_values();
-        self.submit_io(move || {
+        self.submit_io(TransferKind::Backup, move || {
             let doc = export_backup(&settings, Some(((*bookmarks.favorites()).clone(), (*bookmarks.history()).clone())), Some((*local.rows()).clone()), &secrets, unix_now());
-            let text = serde_json::to_string_pretty(&doc).unwrap_or_default();
-            let (text, error) = match write_file(&path, text.as_bytes()) {
+            let result = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string()).and_then(|bytes| {
+                if bytes.len() as u64 > st_core::security::MAX_IMPORT_BYTES {
+                    return Err("Backup exceeds the supported import size limit".into());
+                }
+                write_file(&path, &bytes)
+            });
+            let (text, error) = match result {
                 Ok(()) => (format!("Exported to {}", path.display()), false),
                 Err(e) => (format!("Export failed: {}", redact_text(&e, &secrets)), true),
             };
-            TransferDone { text, error, imported: false, to_options: true, lists: false, local_added: false }
+            TransferDone { text, error, imported: false, lists: false, local_added: false }
         });
     }
 
@@ -151,15 +197,15 @@ impl Controller {
         // a station list (CSV), not a backup: it is added to Favorites exactly like the Favorites menu's import
         if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
             self.data_msg = "Reading station file\u{2026}".into();
-            let job = self.csv_import_job(path, true);
-            self.submit_io(job);
+            let job = self.csv_import_job(path);
+            self.submit_io(TransferKind::Backup, job);
             return;
         }
         self.data_msg = "Reading and validating backup\u{2026}".into();
         let (settings, bookmarks, local) = (self.d.settings.clone(), self.d.bookmarks.clone(), self.d.local.clone());
         let (files, secrets) = (self.d.files.clone(), self.d.settings.secret_values());
-        self.submit_io(move || {
-            let done = |text: String, error: bool, imported: bool| TransferDone { text, error, imported, to_options: true, lists: imported, local_added: false };
+        self.submit_io(TransferKind::Backup, move || {
+            let done = |text: String, error: bool, imported: bool| TransferDone { text, error, imported, lists: imported, local_added: false };
             let bytes = match read_limited(&path, st_core::security::MAX_IMPORT_BYTES) {
                 Ok(b) => b,
                 Err(e) => return done(format!("Import failed: {}", redact_text(&e, &secrets)), true, false),
@@ -171,51 +217,58 @@ impl Controller {
                     return done(if m.contains("size limit") { m } else { format!("Import failed: {m}") }, true, false);
                 }
             };
-            let (mut fav_added, mut loc_added) = (0usize, 0usize);
+            let (mut fav_added, mut hist_added, mut loc_added) = (0usize, 0usize, 0usize);
             let mut merged = false;
             // Favorites and Local are two files: when a failure comes after one of them took its part, the text says what
             // was saved and the shown lists refresh
-            let partial = |why: &str, fav: usize, loc: usize| TransferDone {
-                text: format!("Import incomplete (+{fav} favorites, +{loc} local saved): {why}"),
+            let partial = |why: &str, fav: usize, hist: usize, loc: usize| TransferDone {
+                text: if hist == 0 {
+                    format!("Import incomplete (+{fav} favorites, +{loc} local saved): {why}")
+                } else {
+                    format!("Import incomplete (+{fav} favorites, +{hist} history, +{loc} local merged): {why}")
+                },
                 error: true,
                 imported: false,
-                to_options: true,
+
                 lists: true,
                 local_added: false,
             };
-            let stopped = |e: &dyn std::fmt::Display, fav: usize, loc: usize| {
+            let stopped = |e: &dyn std::fmt::Display, fav: usize, hist: usize, loc: usize| {
                 let why = redact_text(&e.to_string(), &secrets);
-                if fav + loc == 0 {
+                if fav + hist + loc == 0 {
                     done(format!("Import failed: {}. Nothing was imported.", why.trim_end_matches('.')), true, false)
                 } else {
-                    partial(&why, fav, loc)
+                    partial(&why, fav, hist, loc)
                 }
             };
             for _attempt in 0..5 {
                 let pb = match bookmarks.prepare_import(&imp.favorites, &imp.history) {
                     Ok(p) => p,
-                    Err(e) => return stopped(&e, fav_added, loc_added),
+                    Err(e) => return stopped(&e, fav_added, hist_added, loc_added),
                 };
                 let pl = match local.prepare_many(&imp.stations) {
                     Ok(p) => p,
-                    Err(e) => return stopped(&e, fav_added, loc_added),
+                    Err(e) => return stopped(&e, fav_added, hist_added, loc_added),
                 };
                 // nothing is saved unless every list that has something to take can be written
                 if pb.changed {
                     if let Err(e) = bookmarks.check_writable() {
-                        return stopped(&e, fav_added, loc_added);
+                        return stopped(&e, fav_added, hist_added, loc_added);
                     }
                 }
                 if pl.added > 0 {
                     if let Err(e) = local.check_writable() {
-                        return stopped(&e, fav_added, loc_added);
+                        return stopped(&e, fav_added, hist_added, loc_added);
                     }
                 }
                 // a plan that went stale is made again; what an earlier round saved stays counted
                 match bookmarks.apply_import_plan(&pb) {
-                    Ok(true) => fav_added += pb.favorites_added,
+                    Ok(true) => {
+                        fav_added += pb.favorites_added;
+                        hist_added += pb.history_added;
+                    }
                     Ok(false) => continue,
-                    Err(e) => return stopped(&e, fav_added, loc_added),
+                    Err(e) => return stopped(&e, fav_added, hist_added, loc_added),
                 }
                 match local.apply_many_plan(&pl) {
                     Ok(true) => {
@@ -224,30 +277,32 @@ impl Controller {
                         break;
                     }
                     Ok(false) => {}
-                    Err(e) => return stopped(&e, fav_added, loc_added),
+                    Err(e) => return stopped(&e, fav_added, hist_added, loc_added),
                 }
             }
             if !merged {
-                return if fav_added + loc_added == 0 {
+                return if fav_added + hist_added + loc_added == 0 {
                     done("Import paused because Favorites or Local kept changing; please try again.".into(), true, false)
                 } else {
-                    partial("Favorites or Local kept changing; please try again.", fav_added, loc_added)
+                    partial("Favorites or Local kept changing; please try again.", fav_added, hist_added, loc_added)
                 };
             }
-            for (k, v) in allowed_settings(&imp.settings) {
-                let _ = settings.set(&k, v);
-            }
-            let _ = settings.save();
+            let history = if hist_added == 0 { String::new() } else { format!(", +{hist_added} history") };
+            let settings_error = settings.restore(&imp.settings).err().map(|e| e.to_string());
             let flushed = files.flush(Duration::from_secs(5));
-            let errs = files.drain_errors();
+            let mut errs = ["bookmarks", "local", "settings"].into_iter()
+                .filter(|name| files.has_failed_write(name))
+                .map(|name| format!("{name}.json still needs to be saved"))
+                .collect::<Vec<_>>();
+            errs.extend(settings_error);
             if !errs.is_empty() {
                 let first: Vec<String> = errs.iter().take(2).cloned().collect();
-                return done(format!("Import merged (+{fav_added} favorites, +{loc_added} local), but saving failed: {}", redact_text(&first.join("; "), &secrets)), true, true);
+                return done(format!("Import merged (+{fav_added} favorites{history}, +{loc_added} local), but saving failed: {}", redact_text(&first.join("; "), &secrets)), true, true);
             }
             if !flushed {
-                return done(format!("Import merged (+{fav_added} favorites, +{loc_added} local); save is not confirmed yet."), false, true);
+                return done(format!("Import merged (+{fav_added} favorites{history}, +{loc_added} local); save is not confirmed yet."), false, true);
             }
-            done(format!("Imported +{fav_added} favorites and +{loc_added} local stations; settings saved."), false, true)
+            done(format!("Imported +{fav_added} favorites{history} and +{loc_added} local stations; settings saved."), false, true)
         });
     }
 
@@ -268,9 +323,9 @@ impl Controller {
         self.set_status(&format!("Preparing {} stream URLs for Local\u{2026}", n(urls.len())), false, None);
         let local = self.d.local.clone();
         let secrets = self.d.settings.secret_values();
-        self.submit_io(move || {
+        self.submit_io(TransferKind::Batch, move || {
             let rows = serde_json::Value::Array(urls.iter().map(|u| serde_json::json!({"title": redact_url(u), "url": u})).collect());
-            let fail = |text: String| TransferDone { text, error: true, imported: false, to_options: false, lists: false, local_added: false };
+            let fail = |text: String| TransferDone { text, error: true, imported: false, lists: false, local_added: false };
             for attempt in 0..5 {
                 let plan = match local.prepare_many(&rows) {
                     Ok(p) => p,
@@ -283,7 +338,7 @@ impl Controller {
                             1 => "Added 1 station to Local".to_string(),
                             k => format!("Added {k} stations to Local"),
                         };
-                        return TransferDone { text, error: false, imported: false, to_options: false, lists: false, local_added: plan.added > 0 };
+                        return TransferDone { text, error: false, imported: false, lists: false, local_added: plan.added > 0 };
                     }
                     Ok(false) if attempt < 4 => continue,
                     Ok(false) => return fail("\u{26a0} Local stations changed repeatedly during this batch; nothing was saved. Try again.".into()),
@@ -294,14 +349,14 @@ impl Controller {
         });
     }
 
-    pub(super) fn on_transfer(&mut self, d: TransferDone) {
-        self.data_busy = false;
-        self.batch_pending = false;
+    pub(super) fn on_transfer(&mut self, kind: TransferKind, d: TransferDone) {
+        self.transfer_pending -= 1;
+        self.finish_transfer(kind);
         if d.local_added {
             self.show_local_after_add(&d.text);
             return;
         }
-        if d.to_options {
+        if matches!(kind, TransferKind::Backup) {
             self.data_msg = d.text.clone();
         } else {
             self.set_status(&d.text, d.error, Some(5));

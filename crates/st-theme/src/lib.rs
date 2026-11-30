@@ -270,10 +270,12 @@ pub fn import_theme_file(path: &Path, themes_dir: &Path) -> Result<Theme, String
     let theme = validate_theme(&stem, &v)?;
     std::fs::create_dir_all(themes_dir).map_err(|e| e.to_string())?;
     let dest = themes_dir.join(format!("{stem}.json"));
-    if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("The destination is a symbolic link".into());
-    }
-    std::fs::write(&dest, theme_file_text(&theme)).map_err(|e| e.to_string())?;
+    st_store::files::atomic_write(&dest, theme_file_text(&theme).as_bytes(), true, &mut || {
+        if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(st_store::StoreError::msg("The destination is a symbolic link"));
+        }
+        Ok(())
+    }).map_err(|e| e.to_string())?;
     Ok(theme)
 }
 

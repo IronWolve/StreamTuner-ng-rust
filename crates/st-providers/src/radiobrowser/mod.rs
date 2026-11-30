@@ -17,7 +17,7 @@ use st_host::{CallContext, PageResult, Priority, Provider, ProviderError, Provid
 use st_net::NetError;
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const ID: &str = "radiobrowser";
 const TOP: &str = "\u{2605} Top 1000";
@@ -93,7 +93,8 @@ impl RadioBrowser {
         };
         if let Some(base) = &self.fixed_base {
             let (url, o) = mk(format!("{base}/json/{endpoint}"));
-            return ctx.http.get_json(&url, &o).map_err(|e| ProviderError::from_net(e, origin));
+            let value = ctx.http.get_json(&url, &o).map_err(|e| ProviderError::from_net(e, origin))?;
+            return Self::validate_reply(endpoint, value);
         }
         let (do_discover, pref) = {
             let mut s = self.state.lock().unwrap();
@@ -108,7 +109,7 @@ impl RadioBrowser {
         let _ = pref;
         if do_discover {
             let mut o = ctx.request();
-            o.timeout = Duration::from_secs(5);
+            o.timeout = Duration::from_secs(5).min(ctx.deadline.saturating_duration_since(Instant::now()) / 3);
             match ctx.http.get_json(&self.discovery_url, &o) {
                 Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
                 Err(_) => {}
@@ -141,21 +142,47 @@ impl RadioBrowser {
             }
         };
         let mut last: Option<ProviderError> = None;
-        for srv in order.iter().take(MAX_MIRRORS_PER_CALL) {
+        let attempts = order.len().min(MAX_MIRRORS_PER_CALL);
+        for (index, srv) in order.iter().take(attempts).enumerate() {
             if ctx.cancel.is_cancelled() {
                 return Err(ProviderError { text: "request cancelled".into(), origin: None });
             }
-            let (url, o) = mk(format!("https://{srv}.api.radio-browser.info/json/{endpoint}"));
+            let (url, mut o) = mk(format!("https://{srv}.api.radio-browser.info/json/{endpoint}"));
+            o.timeout = timeout.min(ctx.deadline.saturating_duration_since(Instant::now()) / (attempts - index) as u32);
+            if o.timeout.is_zero() {
+                break;
+            }
             match ctx.http.get_json(&url, &o) {
-                Ok(v) => {
-                    self.state.lock().unwrap().good = Some(srv.clone());
-                    return Ok(v);
-                }
+                Ok(v) => match Self::validate_reply(endpoint, v) {
+                    Ok(valid) => {
+                        self.state.lock().unwrap().good = Some(srv.clone());
+                        return Ok(valid);
+                    }
+                    Err(e) => last = Some(e),
+                },
                 Err(NetError::Cancelled) | Err(NetError::Deadline) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
                 Err(e) => last = Some(ProviderError::from_net(e, origin)),
             }
         }
         Err(last.unwrap_or_else(|| ProviderError::new("RuntimeError", "no radio-browser mirror reachable", origin)))
+    }
+
+    fn validate_reply(endpoint: &str, value: Value) -> ProviderResult<Value> {
+        let valid = value.as_array().is_some_and(|rows| rows.is_empty() || rows.iter().any(|row| {
+            match endpoint {
+                "tags" => row.get("name").is_some(),
+                "countries" => row.get("iso_3166_1").is_some(),
+                _ => ["url", "url_resolved"].iter().any(|key| row.get(*key).and_then(Value::as_str)
+                    .is_some_and(|url| st_core::security::valid_url(url, false, false, false))),
+            }
+        }));
+        if valid {
+            return Ok(value);
+        }
+        if endpoint.starts_with("stations/") {
+            return Err(ProviderError::new("ValueError", "RadioBrowser returned an invalid station page", "radiobrowser::page"));
+        }
+        Err(ProviderError::new("ValueError", "Invalid directory response", "radiobrowser::get"))
     }
 
     fn country_map(&self, ctx: &CallContext, refresh: bool) -> ProviderResult<HashMap<String, String>> {
@@ -318,9 +345,11 @@ impl Provider for RadioBrowser {
         }
         names.sort();
         names.dedup();
-        let mut countries: Vec<String> = match self.country_map(ctx, true) {
+        let mut optional = ctx.clone();
+        optional.deadline = ctx.deadline.min(Instant::now() + Duration::from_secs(5));
+        let mut countries: Vec<String> = match self.country_map(&optional, true) {
             Ok(m) => m.into_keys().collect(),
-            Err(e) if e.text == "request cancelled" => return Err(e),
+            Err(e) if ctx.cancel.is_cancelled() => return Err(e),
             Err(_) => Vec::new(),
         };
         countries.sort();

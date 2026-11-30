@@ -3,7 +3,7 @@
 use crate::messages as msg;
 use crate::provider::{CallContext, OptionSource, PageResult, Provider, ProviderError};
 use indexmap::IndexMap;
-use st_core::row::{station_rows, valid_columns};
+use st_core::row::{station_candidates, valid_columns};
 use st_core::security::{is_secret_key, redact_text, valid_id, valid_url, MAX_ROWS};
 use st_core::{CallResult, ExtraColumn, Row, Status};
 use st_net::{CancelToken, HttpService};
@@ -225,6 +225,10 @@ impl PluginHost {
         self.inner.lock().unwrap().health.get(cid).cloned().unwrap_or_default()
     }
 
+    pub fn status(&self, cid: &str) -> Option<Status> {
+        self.inner.lock().unwrap().health.get(cid).and_then(|h| h.status)
+    }
+
     pub fn is_enabled(&self, cid: &str) -> bool {
         let g = self.inner.lock().unwrap();
         match g.state.get(cid).and_then(|s| s.enabled) {
@@ -244,9 +248,7 @@ impl PluginHost {
             if let Some(h) = g.health.get_mut(cid) {
                 // Switching off by hand clears the trip, so that choice is what gets saved.
                 h.auto_disabled = false;
-                if on {
-                    h.consecutive_errors = 0;
-                }
+                h.consecutive_errors = 0;
             }
         }
         self.persist_state();
@@ -277,11 +279,15 @@ impl PluginHost {
 
     /// Reload/Retry re-enables a provider that was auto-disabled in this session (and only that).
     pub fn reenable_if_auto_disabled(&self, cid: &str) -> bool {
-        let was = self.inner.lock().unwrap().health.get(cid).is_some_and(|h| h.auto_disabled);
-        if was {
-            self.set_enabled(cid, true);
+        {
+            let mut g = self.inner.lock().unwrap();
+            let Some(h) = g.health.get_mut(cid).filter(|h| h.auto_disabled) else { return false };
+            h.auto_disabled = false;
+            h.consecutive_errors = 0;
+            g.state.entry(cid.to_string()).or_default().enabled = Some(true);
         }
-        was
+        self.persist_state();
+        true
     }
 
     fn persist_state(&self) {
@@ -327,17 +333,19 @@ impl PluginHost {
         let cid = req.cid.as_str();
         let counts = req.method != Method::ResolveUrl;
         let mut g = self.inner.lock().unwrap();
+        let manually_off = g.state.get(cid).and_then(|s| s.enabled) == Some(false)
+            && !g.health.get(cid).is_some_and(|h| h.auto_disabled);
         let trip = {
             let h = g.health.entry(cid.to_string()).or_default();
             h.status = Some(result.status);
             h.message = result.message.clone();
             if matches!(result.status, Status::Error | Status::Timeout) {
-                if counts {
+                if counts && !manually_off {
                     h.consecutive_errors += 1;
                 }
                 h.error_count += 1;
                 Self::log(h, &result.message);
-                if counts && h.consecutive_errors >= AUTO_DISABLE_THRESHOLD && !h.auto_disabled {
+                if counts && !manually_off && h.consecutive_errors >= AUTO_DISABLE_THRESHOLD && !h.auto_disabled {
                     h.auto_disabled = true;
                     h.message = msg::auto_disabled(h.consecutive_errors, &result.message);
                     true
@@ -435,6 +443,7 @@ impl PluginHost {
                 st_net::prio::lower_current_thread();
             }
             let out = catch_unwind(AssertUnwindSafe(|| run_method(provider.as_ref(), &ctx, &job)));
+            drop(_hold);
             let _ = tx.send(match out {
                 Ok(r) => r,
                 Err(p) => Err(ProviderError { text: panic_text(p, &origin), origin: None }),
@@ -543,10 +552,9 @@ impl PluginHost {
                     _ => unreachable!(),
                 };
                 let columns = self.columns_for(cid);
-                let json = serde_json::Value::Array(rows.iter().map(Row::to_value).collect());
                 let mut rejected = Vec::new();
                 let mut ignored = BTreeSet::new();
-                let data = station_rows(&json, local, Some(&mut rejected), Some(&columns), Some(&mut ignored));
+                let data = station_candidates(rows.into_iter().map(|r| r.to_value()), local, Some(&mut rejected), Some(&columns), Some(&mut ignored));
                 if !ignored.is_empty() {
                     let mut g = self.inner.lock().unwrap();
                     if let Some(h) = g.health.get_mut(cid) {

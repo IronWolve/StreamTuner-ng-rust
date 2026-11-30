@@ -48,7 +48,8 @@ pub fn open(root: &Path, data: Option<DataDir>, player: Option<Arc<dyn Player>>)
     let _ = Controller::register_builtin(&host, &bookmarks, &local);
     let player: Arc<dyn Player> = player.unwrap_or_else(|| Arc::new(EnginePlayer::new(EngineConfig { audio_driver: NULL_AUDIO.load(Ordering::SeqCst).then(|| "null".to_string()), user_agent: Some(st_net::STREAM_UA.to_string()), buffer_secs: settings.get_int("stream_preroll_secs", st_player::DEFAULT_BUFFER_SECS as i64).clamp(0, st_player::MAX_BUFFER_SECS as i64) as u32, ..EngineConfig::default() })));
     let disk = DiskCache::new(root);
-    let mut controller = Controller::new(Deps { host, player, settings, bookmarks, local, disk, files });
+    let deferred_history = data.is_some();
+    let mut controller = Controller::with_history(Deps { host, player, settings, bookmarks, local, disk, files }, deferred_history);
     controller.set_http(http.clone());
     App { controller, data, load_errors: errs, themes_dir: root.join("themes"), http }
 }

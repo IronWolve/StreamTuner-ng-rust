@@ -65,9 +65,9 @@ impl IHeart {
                 }
                 Err(e) => return Err(ProviderError::from_net(e, "iheart::load")),
                 Ok(d) => {
-                    let Value::Object(d) = d else { return Err(err("ValueError", "iHeart returned an invalid station page")) };
-                    let hits = match d.get("hits") {
-                        Some(Value::Array(h)) if d.contains_key("total") => h.clone(),
+                    let Value::Object(mut d) = d else { return Err(err("ValueError", "iHeart returned an invalid station page")) };
+                    let hits = match d.shift_remove("hits") {
+                        Some(Value::Array(h)) if d.contains_key("total") => h,
                         _ => return Err(err("ValueError", "iHeart station page is missing required fields")),
                     };
                     let raw = d.get("total").filter(|x| py_truthy(x));
@@ -82,21 +82,18 @@ impl IHeart {
     }
 
     fn load(&self, ctx: &CallContext) -> ProviderResult<Vec<Row>> {
-        let (generation, cached, current) = self.snap.read("stations");
-        if current {
-            if let Some(c) = cached {
-                return Ok(c);
-            }
-        }
+        self.snap.get_or_load("stations", ctx, || self.fetch_all(ctx))
+    }
+
+    fn fetch_all(&self, ctx: &CallContext) -> ProviderResult<Vec<Row>> {
         let mut rows: Vec<Row> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        let take = |hits: &[Value], rows: &mut Vec<Row>, seen: &mut HashSet<String>| -> ProviderResult<()> {
-            for r in Self::map(hits)? {
+        let take = |mapped: Vec<Row>, rows: &mut Vec<Row>, seen: &mut HashSet<String>| {
+            for r in mapped {
                 if seen.insert(r.url.clone()) {
                     rows.push(r);
                 }
             }
-            Ok(())
         };
         let (hits, total) = self.fetch_page(ctx, 0)?;
         if total == 0 && !hits.is_empty() {
@@ -106,9 +103,10 @@ impl IHeart {
         if hits.is_empty() && total > 0 {
             return Err(err("ValueError", "iHeart station directory ended before its reported total"));
         }
-        take(&hits, &mut rows, &mut seen)?;
+        take(Self::map(&hits)?, &mut rows, &mut seen);
         let mut offset = hits.len();
-        if hits.len() == PAGE && offset < total {
+        drop(hits);
+        if offset == PAGE && offset < total {
             // a full first page: the rest of the directory goes out together and comes back in page order
             let end = total.min(SAFETY_CAP);
             let mut offsets = Vec::new();
@@ -117,13 +115,16 @@ impl IHeart {
                 offsets.push(at);
                 at += PAGE;
             }
-            let pages = fan_out(ctx, &offsets, 4, |at| self.fetch_page(ctx, *at).map(|(h, _)| h))?;
-            for later in &pages {
-                if later.is_empty() {
+            let pages = fan_out(ctx, &offsets, 4, |at| {
+                let (raw, _) = self.fetch_page(ctx, *at)?;
+                Ok((raw.len(), Self::map(&raw)?))
+            })?;
+            for (count, later) in pages {
+                if count == 0 {
                     return Err(err("ValueError", "iHeart station directory ended before its reported total"));
                 }
-                offset += later.len();
-                take(later, &mut rows, &mut seen)?;
+                offset += count;
+                take(later, &mut rows, &mut seen);
             }
             if offset < total.min(SAFETY_CAP) {
                 return Err(err("ValueError", "iHeart station directory ended before its reported total"));
@@ -135,13 +136,13 @@ impl IHeart {
                     return Err(err("ValueError", "iHeart station directory ended before its reported total"));
                 }
                 offset += hits.len();
-                take(&hits, &mut rows, &mut seen)?;
+                take(Self::map(&hits)?, &mut rows, &mut seen);
             }
         }
         if total > 0 && offset < total {
             return Err(err("ValueError", "iHeart directory exceeds its supported safety limit"));
         }
-        Ok(self.snap.publish("stations", generation, rows))
+        Ok(rows)
     }
 
     fn genre(station: &serde_json::Map<String, Value>) -> ProviderResult<String> {

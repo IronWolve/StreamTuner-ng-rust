@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 /// The public application id (not a credential).
 pub const APP_ID: &str = "1511972697310105722";
 pub const MIN_INTERVAL: Duration = Duration::from_secs(30);
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 const REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A connected IPC channel.
@@ -257,6 +257,88 @@ impl Default for Throttle {
     }
 }
 
+#[cfg(windows)]
+mod pipe {
+    use super::{Read, Write, Instant, Duration, REPLY_TIMEOUT};
+    use std::fs::{File, OpenOptions};
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::ERROR_NO_DATA;
+    use windows_sys::Win32::System::Pipes::{PIPE_NOWAIT, SetNamedPipeHandleState};
+
+    pub struct TimedPipe(File);
+
+    impl TimedPipe {
+        pub fn open(name: &str) -> Result<Self> {
+            let file = OpenOptions::new().read(true).write(true).open(name)?;
+            // This handle belongs to our local pipe client. Byte mode matches the project's framing.
+            let ok = unsafe { SetNamedPipeHandleState(file.as_raw_handle(), &PIPE_NOWAIT, std::ptr::null(), std::ptr::null()) };
+            if ok == 0 {
+                return Err(Error::last_os_error());
+            }
+            Ok(Self(file))
+        }
+
+        fn try_until(&mut self, until: Instant, empty_is_pending: bool, mut io: impl FnMut(&mut File) -> Result<usize>) -> Result<usize> {
+            loop {
+                let now = Instant::now();
+                if now >= until {
+                    return Err(Error::new(ErrorKind::TimedOut, "presence pipe timed out"));
+                }
+                match io(&mut self.0) {
+                    Err(e) if e.raw_os_error() == Some(ERROR_NO_DATA as i32) || e.kind() == ErrorKind::WouldBlock => {}
+                    Ok(0) if empty_is_pending => {}
+                    other => return other,
+                }
+                std::thread::sleep(Duration::from_millis(20).min(until - now));
+            }
+        }
+    }
+
+    impl Read for TimedPipe {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.try_until(Instant::now() + REPLY_TIMEOUT, false, |file| file.read(buf))
+        }
+
+        fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
+            let deadline = Instant::now() + REPLY_TIMEOUT;
+            while !buf.is_empty() {
+                let n = self.try_until(deadline, false, |file| file.read(buf))?;
+                if n == 0 {
+                    return Err(Error::new(ErrorKind::UnexpectedEof, "presence pipe closed"));
+                }
+                buf = &mut buf[n..];
+            }
+            Ok(())
+        }
+    }
+
+    impl Write for TimedPipe {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            self.try_until(Instant::now() + REPLY_TIMEOUT, true, |file| file.write(buf))
+        }
+
+        fn write_all(&mut self, mut buf: &[u8]) -> Result<()> {
+            let deadline = Instant::now() + REPLY_TIMEOUT;
+            while !buf.is_empty() {
+                let n = self.try_until(deadline, true, |file| file.write(buf))?;
+                buf = &buf[n..];
+            }
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+}
+
 /// The platform's IPC: a Unix socket in the runtime folder, or a named pipe on Windows.
 pub fn system_connector() -> Connector {
     Box::new(|| {
@@ -279,7 +361,7 @@ pub fn system_connector() -> Connector {
         #[cfg(windows)]
         {
             for i in 0..10 {
-                if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(format!(r"\\.\pipe\discord-ipc-{i}")) {
+                if let Ok(f) = pipe::TimedPipe::open(&format!(r"\\.\pipe\discord-ipc-{i}")) {
                     return Ok(Box::new(f) as Box<dyn Channel>);
                 }
             }

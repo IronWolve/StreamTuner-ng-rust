@@ -219,7 +219,7 @@ pub fn run(args: &[String], root: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode 
             for _ in 0..40 {
                 std::thread::sleep(Duration::from_millis(100));
                 let s = st_player::Player::snapshot(&p);
-                if s.playing {
+                if s.generation == 1 && s.accepted && s.heard && s.codec.starts_with("pcm") {
                     saw = true;
                     break;
                 }

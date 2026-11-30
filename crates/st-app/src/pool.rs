@@ -34,7 +34,7 @@ impl Pool {
     pub fn new(name: &'static str, max_threads: usize) -> Pool {
         Pool {
             name,
-            max_threads: Arc::new(AtomicUsize::new(max_threads)),
+            max_threads: Arc::new(AtomicUsize::new(max_threads.clamp(1, 32))),
             max_queue: 128,
             state: Arc::new((Mutex::new(State { queue: BTreeMap::new(), len: 0, threads: 0, idle: 0, running: 0, stop: false }), Condvar::new())),
         }
@@ -57,6 +57,10 @@ impl Pool {
         if g.stop || g.len >= self.max_queue {
             return Err(QUEUE_FULL);
         }
+        let initial = g.threads == 0;
+        if initial && !self.spawn_locked(&mut g) {
+            return Err(QUEUE_FULL);
+        }
         let waiting = g.queue.entry(priority).or_default();
         if front {
             waiting.push_front(job);
@@ -64,7 +68,7 @@ impl Pool {
             waiting.push_back(job);
         }
         g.len += 1;
-        if g.idle == 0 && g.threads < self.max_threads.load(Ordering::SeqCst) {
+        if !initial && g.idle == 0 && g.threads < self.max_threads.load(Ordering::SeqCst) {
             self.spawn_locked(&mut g);
         }
         cv.notify_one();
@@ -99,6 +103,15 @@ impl Pool {
 
     pub fn pending(&self) -> usize {
         self.state.0.lock().unwrap().len
+    }
+
+    /// For a pool dedicated to one cancellable workload, release waiting jobs from the superseded request.
+    pub fn discard_pending(&self) {
+        let (lock, cv) = &*self.state;
+        let mut state = lock.lock().unwrap();
+        state.queue.clear();
+        state.len = 0;
+        cv.notify_all();
     }
 
     pub fn shutdown(&self) {

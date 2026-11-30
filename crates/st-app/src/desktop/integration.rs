@@ -32,6 +32,12 @@ pub(crate) struct Playback {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FavoriteEntry {
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum UiEvent {
     ToggleWindow,
     /// Bring the window up and to the front (a media-player "Raise"); unlike `ToggleWindow` it never hides it.
@@ -50,7 +56,7 @@ pub(crate) enum UiEvent {
     ToggleMute,
     /// The tray card's "Favorite this station": the station that is playing, not a row of the Favorites submenu.
     FavoritePlaying,
-    Favorite(usize),
+    Favorite(String),
     Quit,
     Media(MediaKey),
     /// A right-click on the tray icon, at this physical screen position: the app draws its own menu there (Windows;
@@ -81,7 +87,7 @@ pub(crate) fn notify(title: &str, body: &str) {
 
 #[cfg(windows)]
 mod sys {
-    use super::{clip60, MediaKey, Playback, UiEvent};
+    use super::{clip60, FavoriteEntry, MediaKey, Playback, UiEvent};
     use global_hotkey::hotkey::{Code, HotKey};
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
     use std::collections::HashMap;
@@ -173,7 +179,7 @@ mod sys {
         }
 
         // the menu is drawn by the app from the window's own copy of these
-        pub fn set_favorites(&self, _titles: &[String]) {}
+        pub fn set_favorites(&self, _titles: &[FavoriteEntry]) {}
         pub fn set_playback(&self, _pb: &Playback) {}
 
         pub fn poll(&self) -> Vec<UiEvent> {
@@ -202,7 +208,7 @@ use linux as sys;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod sys {
-    use super::{Playback, UiEvent};
+    use super::{FavoriteEntry, Playback, UiEvent};
 
     /// No tray host and no global media keys on this platform: a plain window.
     pub struct Platform;
@@ -218,7 +224,7 @@ mod sys {
         pub fn set_icon(&self, _key: &str) {}
         pub fn set_muted(&self, _on: bool) {}
         pub fn set_now_playing(&self, _text: &str) {}
-        pub fn set_favorites(&self, _titles: &[String]) {}
+        pub fn set_favorites(&self, _titles: &[FavoriteEntry]) {}
         pub fn set_playback(&self, _pb: &Playback) {}
         pub fn poll(&self) -> Vec<UiEvent> {
             Vec::new()
@@ -232,7 +238,7 @@ pub(crate) struct Integration {
     visible: bool,
     icon: String,
     text: String,
-    favs: Vec<String>,
+    favs: Vec<FavoriteEntry>,
     playback: Playback,
     muted: bool,
 }
@@ -256,7 +262,7 @@ impl Integration {
     }
 
     /// Bring the tray in line with the settings and what is playing; cheap when nothing changed.
-    pub fn sync(&mut self, enabled: bool, icon_key: &str, now_playing: &str, favorite_titles: &[String], muted: bool) {
+    pub fn sync(&mut self, enabled: bool, icon_key: &str, now_playing: &str, favorites: &[FavoriteEntry], muted: bool) {
         if enabled != self.visible {
             self.visible = enabled;
             self.p.set_visible(enabled);
@@ -273,8 +279,8 @@ impl Integration {
             self.text = now_playing.to_string();
             self.p.set_now_playing(now_playing);
         }
-        if favorite_titles != self.favs.as_slice() {
-            self.favs = favorite_titles.to_vec();
+        if favorites != self.favs.as_slice() {
+            self.favs = favorites.to_vec();
             self.p.set_favorites(&self.favs);
         }
     }

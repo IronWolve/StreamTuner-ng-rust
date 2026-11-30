@@ -4,7 +4,7 @@
 
 use crate::discord::{self, Action as DiscordAction, DiscordPresence, Throttle};
 use crate::list_providers::{BookmarksProvider, LocalProvider, FAVORITES, LOCAL};
-use crate::memcache::{MemCache, Stamp};
+use crate::memcache::{MemCache, Stamp, row_cost};
 use crate::pool::Pool;
 
 mod transfer;
@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 pub const LISTENERS_CATEGORY: &str = "\u{2605} With Listeners";
 const DISPLAY_CAP: usize = 100_000;
+const MAX_PAGE_REQUESTS: usize = 2048;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(45);
 /// Back and Forward remember this many lists. Opening another drops what was ahead.
 const NAV_LIMIT: usize = 60;
@@ -120,35 +121,49 @@ pub struct View {
     pub sort_epoch: u64,
     pub default_sort: Option<(String, bool)>,
     pub rows_append_rev: u64,
-    /// New Now Playing texts, `(url, text)`, already written into `rows`: the window changes just those rows of the
-    /// table and empties this list. A full list taken in its place (`rows_rev` moved) makes them stale; they are dropped.
+    /// Pending live titles for incremental table updates. The catalog remains immutable.
     pub row_patch: Vec<(String, String)>,
+    pub live_titles: HashMap<String, String>,
     /// A search view is on screen (the Back to category button shows).
     pub in_search: bool,
     /// A row just left the list on screen. The window selects the station that takes its place, then clears this.
     pub select_after_drop: Option<String>,
 }
 
+impl View {
+    pub fn playing_text<'a>(&'a self, row: &'a Row) -> &'a str {
+        self.live_titles.get(&row.url).map_or(row.playing.as_str(), String::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Token {
+    cgen: u64,
     svc: u64,
     view: u64,
     job: u64,
 }
 
 enum Event {
-    CatsDisk { svc: u64, cid: String, hit: Option<(Vec<String>, f64)> },
-    Cats { svc: u64, cid: String, result: st_core::CallResult<CallData>, fresh: bool },
-    RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64)> },
-    Page { token: Token, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool },
+    CatsDisk { cgen: u64, svc: u64, cid: String, hit: Option<(Vec<String>, f64)> },
+    Cats { cgen: u64, svc: u64, cid: String, result: st_core::CallResult<CallData>, fresh: bool },
+    RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64, usize)> },
+    ListenerRows { token: Token, rows: Vec<Row> },
+    Page { token: Token, cid: String, rows: Vec<Row>, cost: usize, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool },
     Resolved { play_gen: u64, row: Row, result: st_core::CallResult<CallData> },
-    Transfer(transfer::TransferDone),
+    Transfer(transfer::TransferKind, transfer::TransferDone),
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
     /// The saved lists a Reload all run was waiting for, with the open list at the time of the request.
     ReloadIndex { id: u64, current: (Option<String>, Option<String>), pairs: Vec<(String, String)> },
-    BgDone { job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String },
+    BgDone { job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, error: String },
     /// A favorite's stream announced (or did not announce) its song.
     SongFound { round: u64, url: String, title: Option<String> },
+    SongsLoaded(Vec<crate::songlog::SongEntry>),
+}
+
+struct CatalogWork {
+    cost: usize,
+    identical_to: Option<Arc<Vec<Row>>>,
 }
 
 /// An all-sources search in progress (plan 5.7).
@@ -162,18 +177,13 @@ struct AllSearch {
     rows: Vec<Row>,
     /// When the window was last given `rows`.
     last_publish: Instant,
+    capped: bool,
 }
 
 struct BgJob {
     cancel: CancelToken,
     /// Which refresh holds the key: a cancelled older one finishing late must not free its successor's slot.
     id: u64,
-}
-
-/// The rows without a repeated address (the first of each is kept, in order).
-fn dedup_rows(rows: Vec<Row>) -> Vec<Row> {
-    let mut seen: HashSet<String> = HashSet::with_capacity(rows.len());
-    rows.into_iter().filter(|r| seen.insert(r.url.clone())).collect()
 }
 
 /// A "Reload all" run: the saved lists still to refresh, those queued or running, and the counts for the status line.
@@ -194,13 +204,13 @@ struct ReloadAll {
 #[derive(Default)]
 struct SongHunt {
     round: u64,
-    /// The round the lookup threads work for; a newer round makes the older threads stop.
-    flag: Arc<std::sync::atomic::AtomicU64>,
+    cancel: CancelToken,
     /// Fetch the songs when the Favorites list has loaded (set by F5).
     wanted: bool,
     total: usize,
     answered: usize,
     found: usize,
+    new_titles: Vec<(String, String)>,
 }
 
 /// Lists refreshed at the same time by a Reload all run: two when nothing is playing, one while music plays.
@@ -222,9 +232,6 @@ struct LoadHandle {
     search: Option<String>,
     retain: bool,
     cacheable: bool,
-    /// The addresses already taken in this load: a station that a later page lists again (Shoutcast lists one under
-    /// each of its genres) is shown once, as in the original.
-    seen: HashSet<String>,
     /// What the pages so far said: any of them partial (not complete, or with errors), the first errors and whether the
     /// display cap cut the list. A clean last page does not make a load whole when an earlier page was not.
     partial: bool,
@@ -232,6 +239,7 @@ struct LoadHandle {
     capped: bool,
     /// Set when a later page listed only stations already collected, so the load ended there.
     note: String,
+    cost: usize,
 }
 
 /// Everything the controller is built from; tests pass fakes.
@@ -249,8 +257,11 @@ pub struct Controller {
     d: Deps,
     tx: SyncSender<Event>,
     rx: Receiver<Event>,
+    resolve_tx: SyncSender<Event>,
+    resolve_rx: Receiver<Event>,
     work: Pool,
     playback: Pool,
+    song_lookups: Pool,
     cache: Pool,
     io: Pool,
     mem: MemCache,
@@ -258,8 +269,10 @@ pub struct Controller {
     svc_gen: u64,
     view_gen: u64,
     play_gen: u64,
+    resolve_cancel: CancelToken,
     job_seq: u64,
     load: Option<LoadHandle>,
+    listeners_job: Option<Token>,
     retain_buf: Vec<Row>,
     /// Rows of a live load not yet published in full (published geometrically, see `on_page`).
     live_buf: Vec<Row>,
@@ -286,6 +299,7 @@ pub struct Controller {
     /// The play about to run is one of those tries, so it does not clear the counter.
     retrying: bool,
     pending_play: bool,
+    play_confirm: Option<Row>,
     /// The audio engine was still starting when last looked at; `sync_engine` watches until it is up or has failed.
     engine_starting: bool,
     /// The station the engine is still playing (with its player line) while another one is looked up or started:
@@ -296,6 +310,8 @@ pub struct Controller {
     /// in the data folder; `song_rev` changes whenever the list does.
     pub song_history: crate::songlog::SongHistory,
     pub song_rev: u64,
+    history_loading: bool,
+    discard_loaded_history: bool,
     /// Writes the history in the background, only ever the newest version; the controller never writes it itself except on quit.
     songs_saver: Arc<crate::songlog::Saver>,
     meter_on: bool,
@@ -325,6 +341,7 @@ pub struct Controller {
     /// The Options "Cache & Data" message line and the busy flag of an export or import.
     pub data_msg: String,
     pub data_busy: bool,
+    transfer_pending: usize,
     /// Bumped when a backup import changed settings or lists, so the window re-reads what it shows.
     pub data_rev: u64,
     /// A batch Add station is running (the Add action is disabled meanwhile).
@@ -413,7 +430,12 @@ fn no_engine_text(why: &str) -> String {
 
 impl Controller {
     pub fn new(d: Deps) -> Controller {
+        Self::with_history(d, false)
+    }
+
+    pub(crate) fn with_history(d: Deps, deferred: bool) -> Controller {
         let (tx, rx) = sync_channel(RESULT_QUEUE);
+        let (resolve_tx, resolve_rx) = sync_channel(4);
         let io_threads = d.settings.get_int("io_threads", 4).clamp(1, 32) as usize;
         let volume = d.settings.get_int("volume", 70).clamp(0, 100) as u8;
         let normalize = d.settings.get_bool("normalize", false);
@@ -456,17 +478,25 @@ impl Controller {
             default_sort: None,
             rows_append_rev: u64::MAX,
             row_patch: Vec::new(),
+            live_titles: HashMap::new(),
             in_search: false,
             select_after_drop: None,
         };
-        let song_history = crate::songlog::SongHistory::from_oldest_first(crate::songlog::load(d.files.root()));
+        let song_history = if deferred {
+            crate::songlog::SongHistory::default()
+        } else {
+            crate::songlog::SongHistory::from_oldest_first(crate::songlog::load(d.files.root()))
+        };
         let songs_saver = crate::songlog::Saver::new(d.files.root());
         let mut c = Controller {
             d,
             tx,
             rx,
+            resolve_tx,
+            resolve_rx,
             work: Pool::new("work", 8),
             playback: Pool::new("playback", 2),
+            song_lookups: Pool::new("song-hunt", SONG_HUNT_WORKERS),
             cache: Pool::new("cache", 1),
             io: Pool::new("io", io_threads),
             mem: MemCache::new(),
@@ -474,8 +504,10 @@ impl Controller {
             svc_gen: 0,
             view_gen: 0,
             play_gen: 0,
+            resolve_cancel: CancelToken::new(),
             job_seq: 0,
             load: None,
+            listeners_job: None,
             retain_buf: Vec::new(),
             live_buf: Vec::new(),
             pump_rows_rev: 0,
@@ -492,11 +524,14 @@ impl Controller {
             retry_due: None,
             retrying: false,
             pending_play: false,
+            play_confirm: None,
             engine_starting,
             switch_from: None,
             last_np: String::new(),
             song_history,
             song_rev: 0,
+            history_loading: false,
+            discard_loaded_history: false,
             songs_saver,
             meter_on: false,
             status_expires: None,
@@ -517,6 +552,7 @@ impl Controller {
             disk_cancel: CancelToken::new(),
             data_msg: String::new(),
             data_busy: false,
+            transfer_pending: 0,
             data_rev: 0,
             batch_pending: false,
             notice_hold: None,
@@ -529,6 +565,17 @@ impl Controller {
             view,
         };
         c.refresh_services();
+        if deferred {
+            let path = c.d.files.root().to_path_buf();
+            let tx = c.tx.clone();
+            c.history_loading = c.cache.submit(0, move || {
+                let rows = crate::songlog::load(&path);
+                let _ = tx.send(Event::SongsLoaded(rows));
+            }).is_ok();
+            if !c.history_loading {
+                c.song_history = crate::songlog::SongHistory::from_oldest_first(crate::songlog::load(c.d.files.root()));
+            }
+        }
         if let Some(e) = no_engine {
             c.set_status(&no_engine_text(&e), false, None);
         }
@@ -561,6 +608,7 @@ impl Controller {
                     }
                     self.view.stream_info.clear();
                     self.play_started = None;
+                    self.play_confirm = None;
                     self.discord_queue(DiscordAction::Clear);
                 }
                 true
@@ -649,7 +697,7 @@ impl Controller {
         let mut list: Vec<ServiceEntry> = Vec::new();
         for id in [FAVORITES, LOCAL] {
             if let Some(m) = host.meta(id) {
-                list.push(ServiceEntry { id: id.into(), title: m.title, icon: m.icon_emoji, status: host.health(id).status });
+                list.push(ServiceEntry { id: id.into(), title: m.title, icon: m.icon_emoji, status: host.status(id) });
             }
         }
         let mut others: Vec<ServiceEntry> = host
@@ -657,7 +705,7 @@ impl Controller {
             .into_iter()
             .filter(|id| id != FAVORITES && id != LOCAL)
             .filter(|id| host.is_enabled(id) && host.is_visible(id))
-            .filter_map(|id| host.meta(&id).map(|m| ServiceEntry { id: id.clone(), title: m.title, icon: m.icon_emoji, status: host.health(&id).status }))
+            .filter_map(|id| host.meta(&id).map(|m| ServiceEntry { id: id.clone(), title: m.title, icon: m.icon_emoji, status: host.status(&id) }))
             .collect();
         others.sort_by_key(|e| e.title.to_lowercase());
         list.extend(others);
@@ -679,6 +727,7 @@ impl Controller {
     // ------------------------------------------------------------------ selecting a service
 
     fn cancel_load(&mut self) {
+        self.listeners_job = None;
         if let Some(l) = self.load.take() {
             l.cancel.cancel();
         }
@@ -725,6 +774,8 @@ impl Controller {
         v.current_category = None;
         v.categories.clear();
         v.rows = Arc::new(Vec::new());
+        v.live_titles.clear();
+        v.row_patch.clear();
         v.rows_rev += 1;
         v.search_text.clear();
         v.notice.clear();
@@ -733,6 +784,7 @@ impl Controller {
         v.extra_columns = self.d.host.columns_for(cid);
         self.reset_sort();
         let svc = self.svc_gen;
+        let cgen = self.cache_gen;
         let cached = self.cat_mem.get(cid).cloned();
         let direct = cid == FAVORITES || cid == LOCAL;
         if direct {
@@ -748,7 +800,7 @@ impl Controller {
             let disk = self.d.disk.clone();
             let cid_s = cid.to_string();
             let stop = self.disk_cancel.clone();
-            let _ = self.cache.submit(0, move || {
+            if self.cache.submit(0, move || {
                 if stop.is_cancelled() {
                     return;
                 }
@@ -759,8 +811,10 @@ impl Controller {
                 if stop.is_cancelled() {
                     return;
                 }
-                let _ = tx.send(Event::CatsDisk { svc, cid: cid_s, hit });
-            });
+                let _ = tx.send(Event::CatsDisk { cgen, svc, cid: cid_s, hit });
+            }).is_err() {
+                self.spawn_categories(svc, cid, Method::UpdateCategories);
+            }
         }
     }
 
@@ -770,17 +824,21 @@ impl Controller {
         let cid_s = cid.to_string();
         let fresh = method == Method::RefreshCategories;
         let cancel = self.cat_cancel.clone();
+        let cgen = self.cache_gen;
         let job = move || {
-            let mut call = Call::new(&cid_s, method);
+            let mut call = Call::new(&cid_s, Method::UpdateCategories);
             call.timeout = LOAD_TIMEOUT;
             call.cancel = Some(cancel.clone());
             let result = call_asking_again(&host, &call, &cancel);
             if cancel.is_cancelled() {
                 return;
             }
-            let _ = tx.send(Event::Cats { svc, cid: cid_s, result, fresh });
+            let _ = tx.send(Event::Cats { cgen, svc, cid: cid_s, result, fresh });
         };
         if self.work.submit(0, job).is_err() {
+            self.view.categories_loading = false;
+            self.view.can_retry = true;
+            self.view.notice = crate::pool::QUEUE_FULL.into();
             self.set_status(crate::pool::QUEUE_FULL, true, None);
         }
     }
@@ -916,7 +974,7 @@ impl Controller {
 
     fn next_token(&mut self) -> Token {
         self.job_seq += 1;
-        Token { svc: self.svc_gen, view: self.view_gen, job: self.job_seq }
+        Token { cgen: self.cache_gen, svc: self.svc_gen, view: self.view_gen, job: self.job_seq }
     }
 
     pub fn select_category(&mut self, cat: &str) {
@@ -931,6 +989,8 @@ impl Controller {
         self.view.notice.clear();
         self.view.can_retry = false;
         self.view.rows = Arc::new(Vec::new());
+        self.view.live_titles.clear();
+        self.view.row_patch.clear();
         self.view.rows_rev += 1;
         let meta = self.meta(&cid);
         let title = self.title_of(&cid);
@@ -938,8 +998,9 @@ impl Controller {
         // the derived listeners view
         if meta.as_ref().and_then(|m| m.listeners_category.as_deref()) == Some(cat) {
             let all = meta.as_ref().and_then(|m| m.all_category.clone()).unwrap_or_default();
-            if let Some(rows) = self.mem.union_for_all(&cid, &all).filter(|_| self.mem.peek_stamp(&cid, &all).is_some()) {
-                self.show_listeners(rows);
+            if self.mem.peek_stamp(&cid, &all).is_some() {
+                let parts = self.mem.parts_for_all(&cid, &all);
+                self.prepare_listeners(parts);
             } else {
                 self.set_status("Loading the full list to find stations with listeners\u{2026}", false, None);
                 self.view.notice = "Loading the full list to find stations with listeners\u{2026}".into();
@@ -971,19 +1032,24 @@ impl Controller {
         let disk = self.d.disk.clone();
         let (cid_s, cat_s) = (cid.clone(), cat.to_string());
         let stop = self.disk_cancel.clone();
-        let _ = self.cache.submit(0, move || {
+        if self.cache.submit(0, move || {
             if stop.is_cancelled() {
                 return;
             }
             let hit = disk.load(&cid_s, &cat_s).and_then(|(p, age)| match p {
-                Payload::Rows(r) => Some((r, age)),
+                Payload::Rows(r) => {
+                    let cost = r.iter().map(row_cost).sum();
+                    Some((r, age, cost))
+                }
                 _ => None,
             });
             if stop.is_cancelled() {
                 return;
             }
             let _ = tx.send(Event::RowsDisk { token, cid: cid_s, cat: cat_s, hit });
-        });
+        }).is_err() {
+            self.start_load(&cid, cat, None, false, true);
+        }
     }
 
     /// What an empty list says (plan 4.8): Favorites, History and Local have their own texts.
@@ -996,14 +1062,23 @@ impl Controller {
         }
     }
 
-    fn show_listeners(&mut self, rows: Vec<Row>) {
-        let mut v: Vec<Row> = rows.into_iter().filter(|r| r.listeners > 0).collect();
-        v.sort_by(|a, b| b.listeners.cmp(&a.listeners));
-        let count = v.len();
-        self.view.rows = Arc::new(v);
-        self.view.rows_rev += 1;
-        self.view.notice.clear();
-        self.set_status(&format!("{} stations with listeners", n(count)), false, None);
+    fn prepare_listeners(&mut self, parts: Vec<Arc<Vec<Row>>>) {
+        let token = self.next_token();
+        let tx = self.tx.clone();
+        if self.cache.submit(0, move || {
+            let views = if parts.len() == 1 { parts[0].iter().collect() } else { MemCache::merge_parts(&parts) };
+            let mut rows: Vec<Row> = views.into_iter().filter(|r| r.listeners > 0).cloned().collect();
+            rows.sort_by(|a, b| b.listeners.cmp(&a.listeners));
+            let _ = tx.send(Event::ListenerRows { token, rows });
+        }).is_err() {
+            self.view.loading = false;
+            self.view.can_retry = true;
+            self.view.notice = crate::pool::QUEUE_FULL.into();
+            return;
+        }
+        self.listeners_job = Some(token);
+        self.view.loading = true;
+        self.view.can_cancel = true;
     }
 
     /// Start a live paged load. `retain` keeps the old rows on screen until the whole fresh load completes.
@@ -1012,12 +1087,15 @@ impl Controller {
         let token = self.next_token();
         let cancel = CancelToken::new();
         let meta = self.meta(cid);
+        let stop_on_repeat = search.is_none() && !meta.as_ref().is_some_and(|m| m.overlapping_pages);
         let (ps, pb) = meta.as_ref().map_or((None, None), |m| (m.page_size, m.page_batch_size));
-        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), seen: HashSet::new(), partial: false, errors: Vec::new(), capped: false, note: String::new() });
+        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), partial: false, errors: Vec::new(), capped: false, note: String::new(), cost: 0 });
         self.view.loading = true;
         self.view.can_cancel = true;
         self.view.can_retry = false;
         if !retain {
+            self.view.live_titles.clear();
+            self.view.row_patch.clear();
             self.view.rows = Arc::new(Vec::new());
             self.view.rows_rev += 1;
             self.view.notice = match search {
@@ -1037,7 +1115,7 @@ impl Controller {
             let mut failed_once = false;
             let mut sent_any = false;
             let mut seen: HashSet<String> = HashSet::new();
-            let mut kept = 0usize;
+            let mut requests = 0usize;
             loop {
                 if cancel.is_cancelled() {
                     return;
@@ -1049,19 +1127,16 @@ impl Controller {
                 call.search = search_s.clone();
                 call.timeout = LOAD_TIMEOUT;
                 call.cancel = Some(cancel.clone());
+                requests += 1;
                 let r = call_asking_again(&host, &call, &cancel);
                 if cancel.is_cancelled() {
                     return;
                 }
-                let rows = match &r.data {
-                    Some(CallData::Rows(rows)) => rows.clone(),
-                    _ => Vec::new(),
-                };
                 if !r.ok() {
                     // a failed continuation page is retried once after a second
                     if sent_any && !failed_once {
                         failed_once = true;
-                        let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: false, retrying: true, repeated: false });
+                        let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), cost: 0, status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: false, retrying: true, repeated: false });
                         for _ in 0..20 {
                             if cancel.is_cancelled() {
                                 return;
@@ -1071,37 +1146,40 @@ impl Controller {
                         limit = pb.or(Some(inf)).filter(|l| *l != inf);
                         continue;
                     }
-                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true, retrying: false, repeated: false });
+                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), cost: 0, status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true, retrying: false, repeated: false });
                     return;
                 }
                 sent_any = true;
-                let mut added = 0usize;
-                if kept < DISPLAY_CAP {
-                    for row in &rows {
-                        if kept + added >= DISPLAY_CAP {
-                            break;
-                        }
-                        if seen.insert(row.url.clone()) {
-                            added += 1;
-                        }
-                    }
-                }
+                let mut rows = match r.data {
+                    Some(CallData::Rows(rows)) => rows,
+                    _ => Vec::new(),
+                };
                 let mut more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
-                // a later page of stations that were all listed already: the service is ignoring the offset
-                let repeated = more && offset > 0 && !rows.is_empty() && added == 0 && kept < DISPLAY_CAP;
-                if repeated {
-                    more = false;
+                let had_rows = !rows.is_empty();
+                let mut capped = false;
+                rows.retain(|row| {
+                    if seen.len() >= DISPLAY_CAP && !seen.contains(&row.url) {
+                        capped = true;
+                        return false;
+                    }
+                    seen.insert(row.url.clone())
+                });
+                capped |= more && (seen.len() >= DISPLAY_CAP || requests >= MAX_PAGE_REQUESTS);
+                let repeated = stop_on_repeat && more && offset > 0 && had_rows && rows.is_empty() && !capped;
+                more &= !repeated && !capped;
+                let mut errors = r.errors;
+                if capped {
+                    errors.insert(0, "Display or paging limit reached; narrow the category or search".into());
                 }
-                kept += added;
-                // a long answer goes out in slices that read like pages the provider itself cut: `complete` is the call's
-                // on every slice, the errors ride on the first (`on_page` collects them once), and only the final slice
-                // of the final call says `last`
+                if repeated {
+                    errors.insert(0, "Paging stopped: a page repeated stations already listed".into());
+                }
                 let mut rest = rows.into_iter();
-                let mut errors = r.errors.clone();
                 loop {
                     let slice: Vec<Row> = rest.by_ref().take(SLICE).collect();
                     let end = rest.len() == 0;
-                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: slice, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete, last: end && !more, retrying: false, repeated: end && repeated });
+                    let cost = slice.iter().map(row_cost).sum();
+                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: slice, cost, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete && !capped && !repeated, last: end && !more, retrying: false, repeated: end && repeated });
                     if end {
                         break;
                     }
@@ -1117,14 +1195,17 @@ impl Controller {
             }
         };
         if self.work.submit(if retain { 10 } else { 0 }, job).is_err() {
-            self.view.loading = false;
+            self.cancel_load();
+            self.view.in_search = search.is_some();
+            self.view.can_retry = true;
+            self.view.notice = crate::pool::QUEUE_FULL.into();
             self.set_status(crate::pool::QUEUE_FULL, true, None);
         }
     }
 
     pub fn cancel_loading(&mut self) {
         // an all-sources search keeps its record after it has finished, so only one with services still pending counts
-        if self.load.is_some() || self.all.as_ref().is_some_and(|a| !a.pending.is_empty()) {
+        if self.load.is_some() || self.listeners_job.is_some() || self.all.as_ref().is_some_and(|a| !a.pending.is_empty()) {
             self.cancel_load();
             self.view_gen += 1;
             self.view.notice.clear();
@@ -1241,6 +1322,8 @@ impl Controller {
         self.retain_buf.clear();
         self.live_buf.clear();
         let ids = self.all_search_candidates();
+        self.view.live_titles.clear();
+        self.view.row_patch.clear();
         self.view.rows = Arc::new(Vec::new());
         self.view.rows_rev += 1;
         self.view.in_search = true;
@@ -1256,7 +1339,7 @@ impl Controller {
         self.view.can_cancel = true;
         self.view.notice = msg.clone();
         self.set_status(&msg, false, None);
-        self.all = Some(AllSearch { view: self.view_gen, query: query.to_string(), cancel, pending: ids.clone(), failures: Vec::new(), seen: HashSet::new(), rows: Vec::new(), last_publish: Instant::now() });
+        self.all = Some(AllSearch { view: self.view_gen, query: query.to_string(), cancel, pending: ids.clone(), failures: Vec::new(), seen: HashSet::new(), rows: Vec::new(), last_publish: Instant::now(), capped: false });
         for cid in ids {
             self.spawn_all_pages(&cid);
         }
@@ -1275,10 +1358,13 @@ impl Controller {
         let job = move || {
             let mut offset = 0usize;
             let mut limit = ps.filter(|p| *p > 0);
+            let mut seen = HashSet::new();
+            let mut pages = 0;
             loop {
                 if cancel.is_cancelled() {
                     return;
                 }
+                pages += 1;
                 let mut call = Call::new(&cid_s, Method::UpdateStreamsPage);
                 call.category = category.clone();
                 call.offset = offset;
@@ -1294,12 +1380,39 @@ impl Controller {
                     let _ = tx.send(Event::AllPage { view, cid: cid_s, rows: Vec::new(), status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true });
                     return;
                 }
-                let rows = match &r.data {
-                    Some(CallData::Rows(rows)) => rows.clone(),
+                let mut rows = match r.data {
+                    Some(CallData::Rows(rows)) => rows,
                     _ => Vec::new(),
                 };
-                let more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
-                let _ = tx.send(Event::AllPage { view, cid: cid_s.clone(), rows, status: r.status, message: r.message.clone(), errors: r.errors.clone(), complete: r.complete, last: !more });
+                let mut more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
+                let mut capped = false;
+                rows.retain(|row| {
+                    if seen.len() >= DISPLAY_CAP && !seen.contains(&row.url) {
+                        capped = true;
+                        return false;
+                    }
+                    seen.insert(row.url.clone())
+                });
+                capped |= more && (seen.len() >= DISPLAY_CAP || pages >= MAX_PAGE_REQUESTS);
+                more &= !capped;
+                let mut errors = r.errors;
+                if capped {
+                    errors.push("Result or paging limit reached; refine the search".into());
+                }
+                let mut rest = rows.into_iter();
+                loop {
+                    if cancel.is_cancelled() {
+                        return;
+                    }
+                    let slice = rest.by_ref().take(SLICE).collect();
+                    let end = rest.len() == 0;
+                    if tx.send(Event::AllPage { view, cid: cid_s.clone(), rows: slice, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete && !capped, last: end && !more }).is_err() {
+                        return;
+                    }
+                    if end {
+                        break;
+                    }
+                }
                 if !more {
                     return;
                 }
@@ -1308,7 +1421,7 @@ impl Controller {
             }
         };
         if self.work.submit(0, job).is_err() {
-            self.set_status(crate::pool::QUEUE_FULL, true, None);
+            self.on_all_page(view, cid.to_string(), Vec::new(), Status::Busy, crate::pool::QUEUE_FULL.into(), Vec::new(), false, true);
         }
     }
 
@@ -1348,12 +1461,13 @@ impl Controller {
                 a.failures.retain(|(c, _)| *c != cid);
                 a.failures.push((cid.clone(), why));
             }
-            if hit_cap {
-                a.failures.retain(|(c, _)| *c != cid);
-                a.failures.push((cid.clone(), "Result limit reached; refine the search".into()));
+            if last {
                 a.pending.retain(|c| *c != cid);
-            } else if last {
-                a.pending.retain(|c| *c != cid);
+            }
+            if hit_cap || (a.rows.len() >= DISPLAY_CAP && !a.pending.is_empty()) {
+                a.capped = true;
+                a.cancel.cancel();
+                a.pending.clear();
             }
         }
         // summary
@@ -1370,14 +1484,10 @@ impl Controller {
         } else if pending == 0 && total == 0 {
             text = "No matching stations \u{2014} try a different search".into();
         }
-        let (failed, still) = (!a.failures.is_empty(), pending > 0);
-        // like a live load, the window gets a new list when the first rows arrive, when the search ends and when the
-        // results have grown by an eighth (at least 1,000); `pump` shows a smaller rest after a moment. A page that adds
-        // nothing, or too little, copies nothing: one copy per page of a growing list made 100 pages cost 50 times the rows.
-        let published = self.view.rows.len();
-        if total != published && (published == 0 || !still || total.saturating_sub(published) >= (published / 8).max(1000)) {
-            self.publish_all_rows();
+        if a.capped {
+            text.push_str(" — result limit reached; refine the search");
         }
+        let (failed, still) = (!a.capped && !a.failures.is_empty(), pending > 0);
         self.view.notice = text.clone();
         self.view.notice_tip = tip.join("\n");
         self.view.can_cancel = still;
@@ -1390,9 +1500,12 @@ impl Controller {
     fn publish_all_rows(&mut self) {
         let Some(a) = self.all.as_mut() else { return };
         let base = self.view.rows.len();
-        self.view.rows = Arc::new(a.rows.clone());
+        let chained = self.view.rows_append_rev == self.view.rows_rev && self.view.rows_rev > self.pump_rows_rev;
+        self.view.rows = Arc::new(if a.pending.is_empty() { std::mem::take(&mut a.rows) } else { a.rows.clone() });
         a.last_publish = Instant::now();
-        self.view.rows_append_base = base;
+        if !chained {
+            self.view.rows_append_base = base;
+        }
         self.view.rows_rev += 1;
         self.view.rows_append_rev = self.view.rows_rev;
     }
@@ -1400,12 +1513,13 @@ impl Controller {
     /// Retry re-runs only the failed services of an all-sources search (re-enabling auto-disabled ones).
     fn retry_all_failed(&mut self) {
         let Some(a) = &mut self.all else { return };
-        if !a.pending.is_empty() || a.failures.is_empty() {
+        if a.capped || !a.pending.is_empty() || a.failures.is_empty() {
             return;
         }
         let failed: Vec<String> = a.failures.iter().map(|(c, _)| c.clone()).collect();
         a.failures.clear();
         a.pending = failed.clone();
+        a.rows = (*self.view.rows).clone();
         let msg = format!("Retrying {} services; keeping previous results\u{2026}", failed.len());
         self.view.can_retry = false;
         self.view.can_cancel = true;
@@ -1447,6 +1561,7 @@ impl Controller {
             return false;
         }
         let key = (cid.clone(), cat.clone());
+        let stop_on_repeat = !meta.overlapping_pages;
         if self.bg.contains_key(&key) || self.load.as_ref().is_some_and(|l| l.cid == cid && l.category == cat) {
             return false;
         }
@@ -1455,13 +1570,19 @@ impl Controller {
         let cancel = CancelToken::new();
         self.job_seq += 1;
         let job_id = self.job_seq;
-        self.bg.insert(key, BgJob { cancel: cancel.clone(), id: job_id });
+        self.bg.insert(key.clone(), BgJob { cancel: cancel.clone(), id: job_id });
         let host = self.d.host.clone();
         let tx = self.tx.clone();
         let (ps, pb) = (meta.page_size, meta.page_batch_size);
+        let previous = self.mem.peek_rows(&cid, &cat);
         let job = move || {
             let done = |cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: &str| {
-                let _ = tx.send(Event::BgDone { job: job_id, run, cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, complete, error: error.to_string() });
+                let prepared = CatalogWork {
+                    cost: rows.iter().map(row_cost).sum(),
+                    identical_to: previous.as_ref().filter(|old| old.as_slice() == rows.as_slice()).cloned(),
+                };
+                let rows = prepared.identical_to.clone().unwrap_or_else(|| Arc::new(rows));
+                let _ = tx.send(Event::BgDone { job: job_id, run, cid: cid.clone(), cat: cat.clone(), epoch, cgen, cats, rows, prepared, complete, error: error.to_string() });
             };
             let mut cats = None;
             if with_categories {
@@ -1484,6 +1605,7 @@ impl Controller {
             let mut rows: Vec<Row> = Vec::new();
             let mut seen: HashSet<String> = HashSet::new();
             let (mut offset, mut limit, mut complete, mut error) = (0usize, ps.filter(|p| *p > 0), true, String::new());
+            let mut requests = 0;
             loop {
                 if cancel.is_cancelled() {
                     return done(cats, Vec::new(), false, "Refresh cancelled");
@@ -1506,20 +1628,32 @@ impl Controller {
                     complete = false;
                     error = r.errors.join("; ");
                 }
-                if let Some(CallData::Rows(page)) = &r.data {
+                requests += 1;
+                let (before, mut had_rows) = (rows.len(), false);
+                if let Some(CallData::Rows(page)) = r.data {
+                    had_rows = !page.is_empty();
                     for row in page {
+                        if seen.contains(&row.url) {
+                            continue;
+                        }
                         if rows.len() >= DISPLAY_CAP {
                             complete = false;
                             error = "Catalog limit reached".into();
                             break;
                         }
-                        if seen.insert(row.url.clone()) {
-                            rows.push(row.clone());
-                        }
+                        seen.insert(row.url.clone());
+                        rows.push(row);
                     }
                 }
                 let more = r.has_more == Some(true) && r.next_offset.is_some_and(|nx| nx as usize > offset);
-                if !more || rows.len() >= DISPLAY_CAP {
+                if !more {
+                    break;
+                }
+                if rows.len() >= DISPLAY_CAP || requests >= MAX_PAGE_REQUESTS
+                    || (stop_on_repeat && offset > 0 && had_rows && rows.len() == before)
+                {
+                    complete = false;
+                    error = "Catalog paging stopped before the end".into();
                     break;
                 }
                 offset = r.next_offset.unwrap_or(0) as usize;
@@ -1528,7 +1662,7 @@ impl Controller {
             done(cats, rows, complete, &error)
         };
         if self.work.submit(10, job).is_err() {
-            self.bg.retain(|_, _| false);
+            self.bg.remove(&key);
             return false;
         }
         true
@@ -1557,34 +1691,41 @@ impl Controller {
     /// announcing now. Only streams that carry titles in the stream (ICY) can answer; the rest keep their column empty.
     fn start_song_hunt(&mut self) {
         self.hunt.wanted = false;
+        self.hunt.cancel.cancel();
+        self.song_lookups.discard_pending();
+        self.hunt.cancel = CancelToken::new();
+        self.hunt.round += 1;
         let Some(http) = self.http.clone() else { return };
         let mut seen: HashSet<String> = HashSet::new();
         let urls: Vec<String> = self.view.rows.iter().filter(|r| r.url.starts_with("http") && seen.insert(r.url.clone())).take(SONG_HUNT_MAX).map(|r| r.url.clone()).collect();
         if urls.is_empty() {
             return;
         }
-        self.hunt.round += 1;
         let round = self.hunt.round;
-        self.hunt.flag.store(round, std::sync::atomic::Ordering::SeqCst);
         self.hunt.total = urls.len();
         self.hunt.answered = 0;
         self.hunt.found = 0;
+        self.hunt.new_titles.clear();
         // a few threads of their own at a low priority take the addresses one by one: three at a time, two while music
         // plays; a newer round (or the end of the list) makes them stop
         let queue = Arc::new(std::sync::Mutex::new(urls.into_iter().collect::<VecDeque<String>>()));
         let workers = (if self.view.playing.is_some() { SONG_HUNT_WORKERS - 1 } else { SONG_HUNT_WORKERS }).min(self.hunt.total);
+        self.song_lookups.set_max_threads(workers);
         let mut started = 0;
         for _ in 0..workers {
-            let (tx, http, queue, flag) = (self.tx.clone(), http.clone(), queue.clone(), self.hunt.flag.clone());
-            let spawned = std::thread::Builder::new().name("song-hunt".into()).spawn(move || {
+            let (tx, http, queue, cancel) = (self.tx.clone(), http.clone(), queue.clone(), self.hunt.cancel.clone());
+            let job = move || {
                 st_net::prio::lower_current_thread();
-                while flag.load(std::sync::atomic::Ordering::SeqCst) == round {
+                while !cancel.is_cancelled() {
                     let Some(url) = queue.lock().ok().and_then(|mut q| q.pop_front()) else { break };
-                    let title = crate::songs::stream_title(&http, &url);
+                    let title = crate::songs::stream_title_cancellable(&http, &url, Some(&cancel));
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     let _ = tx.send(Event::SongFound { round, url, title });
                 }
-            });
-            if spawned.is_ok() {
+            };
+            if self.song_lookups.submit(0, job).is_ok() {
                 started += 1;
             }
         }
@@ -1616,20 +1757,15 @@ impl Controller {
         self.hunt.answered += 1;
         if let Some(t) = title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty()) {
             self.hunt.found += 1;
+            self.hunt.new_titles.push((url.clone(), t.clone()));
             self.fav_songs.insert(url, t);
         }
         let finished = self.hunt.answered >= self.hunt.total;
-        if self.view.current_service.as_deref() == Some(FAVORITES) && (finished || self.hunt.answered % 10 == 0) && !self.fav_songs.is_empty() {
-            // the songs found so far go into the rows that show something else; those rows alone change
-            let mut stale: Vec<(String, String)> = Vec::new();
-            for r in self.view.rows.iter() {
-                if let Some(song) = self.fav_songs.get(&r.url).filter(|s| **s != r.playing) {
-                    if !stale.iter().any(|(u, _)| *u == r.url) {
-                        stale.push((r.url.clone(), song.clone()));
-                    }
-                }
+        if finished || self.hunt.answered % 10 == 0 {
+            let patches = std::mem::take(&mut self.hunt.new_titles);
+            if self.view.current_service.as_deref() == Some(FAVORITES) {
+                self.patch_rows_playing(&patches);
             }
-            self.patch_rows_playing(&stale);
         }
         if finished || self.hunt.answered % 5 == 0 {
             self.hunt_status();
@@ -1822,20 +1958,20 @@ impl Controller {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_bg_done(&mut self, job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
+    fn on_bg_done(&mut self, job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, error: String) {
         let failed = !complete || rows.is_empty();
         let key = (cid.clone(), cat.clone());
         // only the refresh that holds the key frees it; a cancelled one finishing late finds a newer one there
         if self.bg.get(&key).is_some_and(|b| b.id == job) {
             self.bg.remove(&key);
         }
-        self.apply_bg_result(cid, cat, epoch, cgen, cats, rows, complete, error);
+        self.apply_bg_result(cid, cat, epoch, cgen, cats, rows, prepared, complete, error);
         let in_run = self.ra.as_ref().is_some_and(|r| r.id == run);
         self.ra_step(&key, failed, in_run);
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn apply_bg_result(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Vec<Row>, complete: bool, error: String) {
+    fn apply_bg_result(&mut self, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, error: String) {
         if epoch != *self.epochs.get(&cid).unwrap_or(&0) || cgen != self.cache_gen {
             return;
         }
@@ -1855,19 +1991,13 @@ impl Controller {
         }
         if let Some(names) = cats {
             self.cat_mem.insert(cid.clone(), (Arc::new(names.clone()), Stamp::At(Instant::now())));
-            let (disk, c2) = (self.d.disk.clone(), cid.clone());
-            let _ = self.cache.submit(1, move || {
-                let _ = disk.save(&c2, CATEGORIES_KEY, &Payload::Categories(names));
-            });
+            self.save_categories(cid.clone(), names);
         }
         // Compare with the saved snapshot, not the screen: the screen's Now Playing text is filled in live.
-        let unchanged = self.mem.get(&cid, &cat).is_some_and(|(prev, _)| prev.as_ref() == rows.as_slice());
-        let arc = Arc::new(rows);
-        self.mem.put(&cid, &cat, arc.clone(), Stamp::At(Instant::now()));
-        let (disk, c2, k2, r2) = (self.d.disk.clone(), cid.clone(), cat.clone(), arc.clone());
-        let _ = self.cache.submit(1, move || {
-            let _ = disk.save(&c2, &k2, &Payload::Rows((*r2).clone()));
-        });
+        let unchanged = prepared.identical_to.as_ref().zip(self.mem.peek_rows(&cid, &cat)).is_some_and(|(old, current)| Arc::ptr_eq(old, &current));
+        let arc = rows;
+        self.mem.put_prepared(&cid, &cat, arc.clone(), Stamp::At(Instant::now()), prepared.cost);
+        self.save_station_rows(cid, cat.clone(), arc.clone());
         if quiet {
             self.view.can_retry = false;
             self.view.notice.clear();
@@ -1885,11 +2015,14 @@ impl Controller {
     /// If the background queue is full the version waits and `tick_1s` queues the job again; nothing is written here
     /// (quitting saves it directly, see `shutdown`).
     fn save_songs(&self) {
-        self.songs_saver.submit(&self.cache, self.song_history.snapshot(), self.song_rev);
+        if !self.history_loading {
+            self.songs_saver.submit(&self.cache, self.song_history.snapshot(), self.song_rev);
+        }
     }
 
     /// Forget every song.
     pub fn clear_song_history(&mut self) {
+        self.discard_loaded_history = self.history_loading;
         self.song_history.clear();
         self.song_rev += 1;
         self.save_songs();
@@ -1901,6 +2034,22 @@ impl Controller {
             self.song_rev += 1;
             self.save_songs();
         }
+    }
+
+    fn save_categories(&self, cid: String, names: Vec<String>) {
+        let disk = self.d.disk.clone();
+        let revision = disk.revision();
+        let _ = self.cache.submit(1, move || {
+            let _ = disk.save_at(&cid, CATEGORIES_KEY, &Payload::Categories(names), revision);
+        });
+    }
+
+    fn save_station_rows(&self, cid: String, cat: String, rows: Arc<Vec<Row>>) {
+        let disk = self.d.disk.clone();
+        let revision = disk.revision();
+        let _ = self.cache.submit(1, move || {
+            let _ = disk.save_rows_at(&cid, &cat, &rows, revision);
+        });
     }
 
     /// Options: Clear icon cache. Every regular file directly inside `icons/` goes except `.nobackup`.
@@ -1936,6 +2085,13 @@ impl Controller {
     pub fn pump(&mut self) -> bool {
         self.run_due_refresh();
         let mut changed = self.sync_engine();
+        changed |= self.sync_play_start();
+        while let Ok(event) = self.resolve_rx.try_recv() {
+            if !self.stale_event(&event) {
+                self.handle(event);
+                changed = true;
+            }
+        }
         if let Some(t) = self.status_expires {
             if Instant::now() >= t {
                 self.status_expires = None;
@@ -1947,6 +2103,12 @@ impl Controller {
         self.pump_rows_rev = self.view.rows_rev;
         let (started, mut rows_done) = (Instant::now(), 0usize);
         while let Ok(ev) = self.rx.try_recv() {
+            if self.stale_event(&ev) {
+                if started.elapsed() >= PUMP_BUDGET {
+                    break;
+                }
+                continue;
+            }
             changed = true;
             rows_done += self.weight(&ev);
             self.handle(ev);
@@ -1955,9 +2117,24 @@ impl Controller {
             }
         }
         self.last_pump_rows = rows_done;
-        if self.all.as_ref().is_some_and(|a| a.rows.len() != self.view.rows.len() && a.last_publish.elapsed() >= ALL_PUBLISH_STALE) {
+        if self.load.as_ref().is_some_and(|load| !load.retain) {
+            let published = self.view.rows.len();
+            let growth = self.live_buf.len().saturating_sub(published);
+            if growth > 0 && (published == 0 || growth >= (published / 8).max(1000)) {
+                self.publish_foreground(false);
+                changed = true;
+            }
+        }
+        if self.all.as_ref().is_some_and(|a| {
+            let published = self.view.rows.len();
+            a.rows.len() > published
+                && (published == 0 || a.pending.is_empty() || a.rows.len() - published >= (published / 8).max(1000)
+                    || a.last_publish.elapsed() >= ALL_PUBLISH_STALE)
+        }) {
             self.publish_all_rows();
             changed = true;
+        } else if let Some(search) = self.all.as_mut().filter(|search| search.pending.is_empty()) {
+            search.rows = Vec::new();
         }
         if let Some((text, until)) = self.notice_hold.clone() {
             if Instant::now() >= until {
@@ -1975,7 +2152,7 @@ impl Controller {
             changed = true;
         }
         // the meter reads the adapter's cached snapshot, only while a visualisation is on and a stream plays
-        let want = self.view.playing.is_some() && self.view.visualization != "off";
+        let want = self.window_shown && self.view.playing.is_some() && self.view.visualization != "off";
         if want != self.meter_on {
             self.meter_on = want;
             self.d.player.set_meter(want);
@@ -1994,24 +2171,38 @@ impl Controller {
         changed
     }
 
+    fn stale_event(&self, event: &Event) -> bool {
+        match event {
+            Event::Page { token, .. } => !self.load.as_ref().is_some_and(|load| load.token == *token),
+            Event::ListenerRows { token, .. } => self.listeners_job != Some(*token),
+            Event::RowsDisk { token, .. } => token.svc != self.svc_gen || token.view != self.view_gen,
+            Event::CatsDisk { svc, .. } | Event::Cats { svc, .. } => *svc != self.svc_gen,
+            Event::AllPage { view, .. } => *view != self.view_gen || self.all.as_ref().is_none_or(|a| a.cancel.is_cancelled()),
+            Event::Resolved { play_gen, .. } => *play_gen != self.play_gen,
+            Event::SongFound { round, .. } => *round != self.hunt.round,
+            _ => false,
+        }
+    }
+
     /// What applying a message costs the window, in rows; a page of a load that is no longer the open one is dropped
     /// at once and counts as one, as does everything that is not a list.
     fn weight(&self, ev: &Event) -> usize {
         match ev {
             Event::Page { token, rows, .. } if self.load.as_ref().is_some_and(|l| l.token.job == token.job) => rows.len().max(1),
-            Event::RowsDisk { hit: Some((rows, _)), .. } => rows.len().max(1),
-            Event::AllPage { rows, .. } | Event::BgDone { rows, .. } => rows.len().max(1),
+            Event::RowsDisk { hit: Some((rows, _, _)), .. } | Event::ListenerRows { rows, .. } => rows.len().max(1),
+            Event::AllPage { rows, .. } => rows.len().max(1),
+            Event::BgDone { rows, .. } => rows.len().max(1),
             _ => 1,
         }
     }
 
     fn handle(&mut self, ev: Event) {
         match ev {
-            Event::CatsDisk { svc, cid, hit } => {
+            Event::CatsDisk { cgen, svc, cid, hit } => {
                 if svc != self.svc_gen {
                     return;
                 }
-                match hit {
+                match hit.filter(|_| self.cache_gen == cgen) {
                     Some((names, age)) => {
                         let stamp = Stamp::aged(age);
                         let arc = Arc::new(names);
@@ -2025,7 +2216,7 @@ impl Controller {
                     None => self.spawn_categories(svc, &cid, Method::UpdateCategories),
                 }
             }
-            Event::Cats { svc, cid, result, fresh } => {
+            Event::Cats { cgen, svc, cid, result, fresh } => {
                 self.refresh_services();
                 if svc != self.svc_gen {
                     return;
@@ -2033,13 +2224,11 @@ impl Controller {
                 match (&result.data, result.ok()) {
                     (Some(CallData::Categories(names)), true) if !names.is_empty() => {
                         let names = names.clone();
-                        self.cat_mem.insert(cid.clone(), (Arc::new(names.clone()), Stamp::At(Instant::now())));
-                        let disk = self.d.disk.clone();
-                        let (c2, n2) = (cid.clone(), names.clone());
-                        if cid != FAVORITES && cid != LOCAL {
-                            let _ = self.cache.submit(1, move || {
-                                let _ = disk.save(&c2, CATEGORIES_KEY, &Payload::Categories(n2));
-                            });
+                        if cgen == self.cache_gen {
+                            self.cat_mem.insert(cid.clone(), (Arc::new(names.clone()), Stamp::At(Instant::now())));
+                            if cid != FAVORITES && cid != LOCAL {
+                                self.save_categories(cid.clone(), names.clone());
+                            }
                         }
                         if self.view.categories != arrange_categories(&self.meta(&cid).unwrap_or_else(|| ProviderMeta::new(&cid, &cid)), &names) || fresh {
                             self.show_categories(&cid, &names);
@@ -2067,12 +2256,11 @@ impl Controller {
                     return;
                 }
                 let title = self.title_of(&cid);
-                match hit {
-                    Some((rows, age)) => {
+                match hit.filter(|_| token.cgen == self.cache_gen) {
+                    Some((rows, age, cost)) => {
                         let stamp = Stamp::aged(age);
-                        // lists saved by earlier versions may repeat a station
-                        let arc = Arc::new(dedup_rows(rows));
-                        self.mem.put(&cid, &cat, arc.clone(), stamp);
+                        let arc = Arc::new(rows);
+                        self.mem.put_prepared(&cid, &cat, arc.clone(), stamp, cost);
                         self.view.rows = arc.clone();
                         self.view.rows_rev += 1;
                         self.view.loading = false;
@@ -2088,16 +2276,26 @@ impl Controller {
                     }
                 }
             }
-            Event::Page { token, cid, rows, status, message, errors, complete, last, retrying, repeated } => {
+            Event::ListenerRows { token: _, rows } => {
+                let count = rows.len();
+                self.listeners_job = None;
+                self.view.loading = false;
+                self.view.can_cancel = false;
+                self.view.rows = Arc::new(rows);
+                self.view.rows_rev += 1;
+                self.view.notice.clear();
+                self.set_status(&format!("{} stations with listeners", n(count)), false, None);
+            }
+            Event::Page { token, cid, rows, cost, status, message, errors, complete, last, retrying, repeated } => {
                 self.pages_applied += 1;
-                self.on_page(token, cid, rows, status, message, errors, complete, last, retrying, repeated);
+                self.on_page(token, cid, rows, cost, status, message, errors, complete, last, retrying, repeated);
                 if self.ra.is_some() && last {
                     // the open list is loaded: its feed's other lists may go now, and a run that has nothing left
                     // ends here, so its summary is the last word
                     self.pump_reload_all();
                 }
             }
-            Event::Transfer(done) => self.on_transfer(done),
+            Event::Transfer(kind, done) => self.on_transfer(kind, done),
             Event::ReloadIndex { id, current, pairs } => {
                 if self.ra_index == Some(id) {
                     self.ra_index = None;
@@ -2105,8 +2303,22 @@ impl Controller {
                 }
             }
             Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
-            Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, complete, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, complete, error),
+            Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error),
             Event::SongFound { round, url, title } => self.on_song_found(round, url, title),
+            Event::SongsLoaded(mut rows) => {
+                self.history_loading = false;
+                let dirty = self.song_rev != 0;
+                if !self.discard_loaded_history {
+                    let new = self.song_history.snapshot();
+                    let first_is_repeat = rows.last().zip(new.first()).is_some_and(|(a, b)| a.song == b.song && a.station == b.station);
+                    rows.extend(new.iter().skip(usize::from(first_is_repeat)).cloned());
+                    self.song_history = crate::songlog::SongHistory::from_oldest_first(rows);
+                }
+                self.song_rev += 1;
+                if dirty {
+                    self.save_songs();
+                }
+            }
             Event::Resolved { play_gen, row, result } => {
                 if play_gen != self.play_gen {
                     return;
@@ -2133,8 +2345,17 @@ impl Controller {
         }
     }
 
+    fn publish_foreground(&mut self, last: bool) {
+        let base = self.view.rows.len();
+        self.view.rows = Arc::new(if last { std::mem::take(&mut self.live_buf) } else { self.live_buf.clone() });
+        self.view.rows_append_base = base;
+        self.view.rows_rev += 1;
+        self.view.rows_append_rev = self.view.rows_rev;
+        self.view.notice.clear();
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn on_page(&mut self, token: Token, cid: String, mut rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool) {
+    fn on_page(&mut self, token: Token, cid: String, mut rows: Vec<Row>, cost: usize, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool) {
         let Some(l) = &self.load else { return };
         if l.token.job != token.job || token.svc != self.svc_gen || token.view != self.view_gen {
             return;
@@ -2144,7 +2365,6 @@ impl Controller {
             if repeated {
                 l.note = "Paging stopped: a page repeated stations already listed".into();
             }
-            rows.retain(|r| l.seen.insert(r.url.clone()));
         }
         if cid == FAVORITES {
             self.overlay_songs(&mut rows);
@@ -2157,6 +2377,7 @@ impl Controller {
             return;
         }
         if let Some(l) = self.load.as_mut() {
+            l.cost += cost;
             l.partial |= !complete || !errors.is_empty();
             let room = 3usize.saturating_sub(l.errors.len());
             l.errors.extend(errors.iter().take(room).cloned());
@@ -2178,19 +2399,8 @@ impl Controller {
                     self.live_buf.truncate(DISPLAY_CAP);
                     capped = true;
                 }
-                let published = self.view.rows.len();
-                let grown = self.live_buf.len().saturating_sub(published);
-                if published == 0 || grown >= (published / 8).max(1000) || last {
-                    // lists made in one pump reach the window as one change: it extends its table from where it stood
-                    // before the first of them, not from the one before the last (which it never saw)
-                    let chained = self.view.rows_append_rev == self.view.rows_rev && self.view.rows_rev > self.pump_rows_rev;
-                    self.view.rows = Arc::new(self.live_buf.clone());
-                    if !chained {
-                        self.view.rows_append_base = published;
-                    }
-                    self.view.rows_rev += 1;
-                    self.view.rows_append_rev = self.view.rows_rev;
-                    self.view.notice.clear();
+                if last {
+                    self.publish_foreground(true);
                 }
             }
         }
@@ -2208,13 +2418,18 @@ impl Controller {
         let Some(done) = self.load.take() else { return };
         self.view.loading = false;
         self.view.can_cancel = false;
+        self.live_buf = Vec::new();
         let ok = matches!(status, Status::Ok | Status::Empty | Status::Partial);
         let incomplete = done.partial || done.capped || !ok;
         let errors = done.errors;
+        let derived = self.meta(&cid).and_then(|m| m.listeners_category)
+            .is_some_and(|cat| search.is_none() && self.view.current_category.as_deref() == Some(cat.as_str()));
         let final_rows: Arc<Vec<Row>> = if retain && ok && !incomplete {
             let v = Arc::new(std::mem::take(&mut self.retain_buf));
-            self.view.rows = v.clone();
-            self.view.rows_rev += 1;
+            if !derived {
+                self.view.rows = v.clone();
+                self.view.rows_rev += 1;
+            }
             v
         } else {
             self.view.rows.clone()
@@ -2267,16 +2482,12 @@ impl Controller {
             self.start_song_hunt();
         }
         if cacheable && cid != FAVORITES && cid != LOCAL && search.is_none() {
-            self.mem.put(&cid, &category, final_rows.clone(), Stamp::At(Instant::now()));
-            let disk = self.d.disk.clone();
-            let (c2, k2, r2) = (cid.clone(), category.clone(), final_rows.clone());
-            let _ = self.cache.submit(1, move || {
-                let _ = disk.save(&c2, &k2, &Payload::Rows((*r2).clone()));
-            });
-            // the derived view re-renders after its All load
-            let meta = self.meta(&cid);
-            if meta.as_ref().and_then(|m| m.listeners_category.clone()).is_some() && self.view.current_category == meta.as_ref().and_then(|m| m.listeners_category.clone()) {
-                self.show_listeners((*final_rows).clone());
+            if token.cgen == self.cache_gen {
+                self.mem.put_prepared(&cid, &category, final_rows.clone(), Stamp::At(Instant::now()), done.cost);
+                self.save_station_rows(cid.clone(), category, final_rows.clone());
+            }
+            if derived {
+                self.prepare_listeners(vec![final_rows]);
             }
         }
     }
@@ -2354,6 +2565,14 @@ impl Controller {
         std::mem::take(&mut self.notifications)
     }
 
+    #[cfg(feature = "desktop")]
+    pub(crate) fn accepted_station(&self) -> Option<&Playing> {
+        if self.pending_play || self.play_confirm.is_some() {
+            return self.switch_from.as_ref().map(|(station, _)| station);
+        }
+        self.view.playing.as_ref()
+    }
+
     /// The track title the station announced last (empty before the first one); meaningful while something plays.
     pub fn track_title(&self) -> &str {
         &self.last_np
@@ -2390,7 +2609,7 @@ impl Controller {
         if !from_retry {
             self.keep_playing_for_now();
         }
-        self.play_gen += 1;
+        self.cancel_resolve();
         let pgen = self.play_gen;
         self.pending_play = true;
         let source = self.source_of(&row);
@@ -2400,14 +2619,21 @@ impl Controller {
             self.view.player_text = format!("Resolving {}\u{2026}", row.title);
             self.set_status(&format!("Resolving {}\u{2026}", row.title), false, None);
             let host = self.d.host.clone();
-            let tx = self.tx.clone();
+            let tx = self.resolve_tx.clone();
             let r2 = row.clone();
+            let cancel = self.resolve_cancel.clone();
             let job = move || {
+                if cancel.is_cancelled() {
+                    return;
+                }
                 let mut call = Call::new(&source, Method::ResolveUrl);
                 call.row = Some(r2.clone());
                 call.timeout = RESOLVE_TIMEOUT;
-                let result = host.call(&call);
-                let _ = tx.send(Event::Resolved { play_gen: pgen, row: r2, result });
+                call.cancel = Some(cancel.clone());
+                let result = call_asking_again(&host, &call, &cancel);
+                if !cancel.is_cancelled() {
+                    let _ = tx.send(Event::Resolved { play_gen: pgen, row: r2, result });
+                }
             };
             if self.playback.submit(0, job).is_err() {
                 // nothing is looking the station up, so nothing may keep waiting for it
@@ -2424,7 +2650,7 @@ impl Controller {
     /// A new station is about to take the player line. If the engine is playing one now, remember it; a lookup that is
     /// still running (`pending_play`) means the engine's station was remembered already.
     fn keep_playing_for_now(&mut self) {
-        if !self.pending_play {
+        if !self.pending_play && self.play_confirm.is_none() {
             self.switch_from = self.view.playing.clone().map(|p| (p, self.view.player_text.clone()));
         }
     }
@@ -2461,8 +2687,51 @@ impl Controller {
             self.fall_back();
             return;
         }
-        self.switch_from = None;
         self.play_started = Some(Instant::now());
+        self.play_confirm = Some(original.clone());
+        self.view.player_text = format!("Connecting — {}", original.title);
+        self.set_status(&format!("Connecting to {}", original.title), false, None);
+        self.sync_play_start();
+    }
+
+    fn sync_play_start(&mut self) -> bool {
+        if self.play_confirm.is_none() {
+            return false;
+        }
+        let snap = self.d.player.snapshot();
+        if snap.generation != self.play_gen {
+            return false;
+        }
+        if snap.accepted && !snap.retained_playback {
+            let original = self.play_confirm.take().unwrap();
+            self.accept_playback(&original);
+            return true;
+        }
+        if !snap.error.is_empty() && (snap.retained_playback || !snap.playing)
+            || (!snap.playing && self.play_started.is_some_and(|at| at.elapsed() > Duration::from_secs(1)))
+        {
+            self.play_confirm = None;
+            self.play_started = None;
+            if !(snap.retained_playback && self.fall_back()) {
+                self.switch_from = None;
+                if self.schedule_retry() {
+                    return true;
+                }
+                self.fall_back();
+                self.d.player.stop();
+                self.view.player_text = "Connection failed".into();
+                self.view.stream_info.clear();
+                self.discord_queue(DiscordAction::Clear);
+            }
+            let error = if snap.error.is_empty() { "Audio playback is unavailable" } else { &snap.error };
+            self.set_status(&format!("⚠ {}", self.redact(error)), true, None);
+            return true;
+        }
+        false
+    }
+
+    fn accept_playback(&mut self, original: &Row) {
+        self.switch_from = None;
         self.last_np.clear();
         let mut hist = original.clone();
         hist.playing.clear();
@@ -2470,8 +2739,6 @@ impl Controller {
             hist.source = Some(self.view.playing.as_ref().map(|p| p.source.clone()).unwrap_or_default()).filter(|s| st_core::security::valid_id(s));
         }
         let _ = self.d.bookmarks.add_history(&hist);
-        self.view.player_text = format!("Connecting \u{2014} {}", original.title);
-        self.set_status(&format!("Connecting to {}", original.title), false, None);
         self.last_notified.clear();
         let blurb = [original.genre.as_str(), original.description.as_str()].into_iter().find(|t| !t.is_empty()).unwrap_or("Now playing").to_string();
         self.notify(&original.title, &blurb);
@@ -2498,15 +2765,23 @@ impl Controller {
         if !from_retry {
             self.keep_playing_for_now();
         }
-        self.play_gen += 1;
+        self.cancel_resolve();
         self.view.playing = Some(Playing { row: row.clone(), source: self.view.current_service.clone().unwrap_or_default() });
         self.start_playback(row.clone(), &row);
         Ok(())
     }
 
+    fn cancel_resolve(&mut self) {
+        self.resolve_cancel.cancel();
+        self.playback.discard_pending();
+        self.resolve_cancel = CancelToken::new();
+        self.play_confirm = None;
+        self.play_gen += 1;
+    }
+
     pub fn stop(&mut self) {
         self.cancel_retry();
-        self.play_gen += 1;
+        self.cancel_resolve();
         self.pending_play = false;
         self.switch_from = None;
         self.d.player.stop();
@@ -2514,6 +2789,7 @@ impl Controller {
         self.view.stream_info.clear();
         self.view.playing = None;
         self.play_started = None;
+        self.last_np.clear();
         self.set_status("Stopped", false, None);
         self.discord_queue(DiscordAction::Clear);
     }
@@ -2546,6 +2822,19 @@ impl Controller {
             self.set_status(&format!("Volume {v}%"), false, Some(2));
         }
         let _ = self.d.settings.set("volume", Value::Number(v.into()));
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn restore_player_settings(&mut self) -> u8 {
+        let s = &self.d.settings;
+        let volume = s.get_int("volume", 70).clamp(0, 100) as u8;
+        let normalize = s.get_bool("normalize", false);
+        self.view.volume = volume;
+        self.view.normalize = normalize;
+        self.view.visualization = s.get_str("visualization", "vu");
+        self.d.player.set_volume(volume as i32);
+        self.d.player.set_normalize(normalize);
+        volume
     }
 
     /// Mute or restore the sound. The saved volume is left as it is, and the choice is not saved.
@@ -2611,6 +2900,7 @@ impl Controller {
     /// The 1 s status poll: playback text, the end-of-stream check and the writer's error list.
     pub fn tick_1s(&mut self) {
         self.sync_engine();
+        self.sync_play_start();
         self.bg_secs += 1;
         if self.ra.is_some() {
             self.pump_reload_all();
@@ -2636,7 +2926,7 @@ impl Controller {
             }
         }
         let snap = self.d.player.snapshot();
-        if self.view.playing.is_some() && !self.pending_play && self.retry_due.is_none() {
+        if self.view.playing.is_some() && !self.pending_play && self.play_confirm.is_none() && self.retry_due.is_none() {
             if snap.heard {
                 self.heard = true;
             }
@@ -2692,7 +2982,8 @@ impl Controller {
         self.discord_tick();
         // a song history version the full background queue refused earlier
         self.songs_saver.retry(&self.cache);
-        let errs = self.d.files.drain_errors();
+        let mut errs = self.d.files.drain_errors();
+        errs.extend(self.songs_saver.take_error());
         if !errs.is_empty() {
             let m = self.redact(&errs.join("; "));
             self.set_status(&format!("\u{26a0} Data could not be saved: {m}"), true, None);
@@ -2733,22 +3024,13 @@ impl Controller {
         }
     }
 
-    /// New Now Playing texts, `(url, text)`, for the loaded rows with those addresses. They are written into `view.rows`
-    /// in place and noted in `view.row_patch`, so the window changes those rows of the table and does not take the whole
-    /// list again (a list can hold 100,000 stations; the table would make every row's search text and sort them all).
-    /// `view.rows` stays complete, so a full list taken later agrees. If the list is shared (the table holds it) it is
-    /// copied once, then it is the controller's own again.
+    /// Publish live text separately so a song change never copies the catalog.
     fn patch_rows_playing(&mut self, patches: &[(String, String)]) {
-        let todo: Vec<&(String, String)> = patches.iter().filter(|(url, text)| self.view.rows.iter().any(|r| r.url == *url && r.playing != *text)).collect();
-        if todo.is_empty() {
-            return;
-        }
-        for r in Arc::make_mut(&mut self.view.rows).iter_mut() {
-            if let Some((_, text)) = todo.iter().rev().find(|(url, _)| *url == r.url) {
-                r.playing = text.clone();
+        for (url, text) in patches {
+            if self.view.live_titles.get(url) == Some(text) {
+                continue;
             }
-        }
-        for (url, text) in todo {
+            self.view.live_titles.insert(url.clone(), text.clone());
             match self.view.row_patch.iter_mut().find(|(u, _)| u == url) {
                 Some(entry) => entry.1 = text.clone(),
                 None => self.view.row_patch.push((url.clone(), text.clone())),
@@ -2819,8 +3101,6 @@ impl Controller {
 
     /// After a Local add: the Local service is selected (its list is re-filled when it already is) and the result stays.
     pub(crate) fn show_local_after_add(&mut self, text: &str) {
-        self.cache_gen += 1;
-        self.mem.clear();
         if self.view.current_service.as_deref() == Some(LOCAL) {
             self.select_category("My Stations");
         } else {
@@ -2894,16 +3174,63 @@ impl Controller {
         self.cat_cancel.cancel();
     }
 
-    pub fn shutdown(&mut self) {
+    fn cancel_for_shutdown(&mut self) {
         self.engine_starting = false; // the player reports itself stopped from here on; that is not a failed start
         if let Some(d) = self.discord.take() {
             d.close();
         }
         self.cancel_load();
         self.stop_background_work();
+        self.hunt.cancel.cancel();
+        self.cancel_resolve();
         // nothing reads the results from here on: dropping the receiver lets a worker waiting for room go on its way
         self.rx = sync_channel(1).1;
+        self.resolve_rx = sync_channel(1).1;
         self.d.player.stop();
+    }
+
+    fn shut_down_pools(&self) {
+        self.d.files.shutdown();
+        self.work.shutdown();
+        self.playback.shutdown();
+        self.song_lookups.shutdown();
+        self.cache.shutdown();
+        self.io.shutdown();
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn retry_saves(&self) {
+        self.d.files.retry_failed();
+        self.songs_saver.retry_failed(&self.cache);
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn unsaved_work(&self) -> bool {
+        self.transfer_pending != 0 || (self.history_loading && self.song_rev != 0)
+            || self.d.files.unsaved() || self.songs_saver.unsaved()
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn begin_shutdown(&mut self) -> Receiver<()> {
+        self.cancel_for_shutdown();
+        self.shut_down_pools();
+        let player = self.d.player.clone();
+        let (tx, rx) = sync_channel(1);
+        let _ = std::thread::Builder::new().name("audio-shutdown".into()).spawn(move || {
+            player.shutdown();
+            let _ = tx.send(());
+        });
+        rx
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn cache_idle(&self) -> bool {
+        self.cache.wait_idle(Duration::ZERO)
+    }
+
+    /// Blocking shutdown for callers without a window event loop.
+    pub fn shutdown(&mut self) {
+        self.cancel_for_shutdown();
         self.d.player.shutdown();
         if self.song_rev > 0 {
             // the last song heard must not depend on a background job finishing before the process ends
@@ -2911,13 +3238,9 @@ impl Controller {
         }
         self.d.files.retry_failed();
         self.d.files.flush(Duration::from_secs(5));
-        self.d.files.shutdown();
-        self.work.shutdown();
-        self.playback.shutdown();
-        self.cache.shutdown();
+        self.shut_down_pools();
         // in-flight list saves finish, or the wait ends and the process may cut them (plan 5.9, 5 s)
         let _ = self.cache.wait_idle(Duration::from_secs(5));
-        self.io.shutdown();
     }
 
     /// Test hook: the rows the last `pump` applied (it stops at `ROW_BUDGET`, or earlier on time).

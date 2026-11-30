@@ -284,14 +284,25 @@ pub fn station_row(value: &Value, local: bool, columns: Option<&[ExtraColumn]>) 
 pub fn station_rows(
     value: &Value,
     local: bool,
+    rejected: Option<&mut Vec<String>>,
+    columns: Option<&[ExtraColumn]>,
+    ignored: Option<&mut BTreeSet<String>>,
+) -> Vec<Row> {
+    let Value::Array(list) = value else { return Vec::new() };
+    station_candidates(list, local, rejected, columns, ignored)
+}
+
+pub fn station_candidates<T: std::borrow::Borrow<Value>>(
+    candidates: impl IntoIterator<Item = T>,
+    local: bool,
     mut rejected: Option<&mut Vec<String>>,
     columns: Option<&[ExtraColumn]>,
     mut ignored: Option<&mut BTreeSet<String>>,
 ) -> Vec<Row> {
-    let Value::Array(list) = value else { return Vec::new() };
     let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for cand in list.iter().take(MAX_ROWS) {
+    let mut seen = std::collections::HashSet::new();
+    for candidate in candidates.into_iter().take(MAX_ROWS) {
+        let cand = candidate.borrow();
         let row = station_row(cand, local, columns);
         if let (Some(ign), Some(cols), Some(Value::Object(extra))) =
             (ignored.as_deref_mut(), columns, cand.get("extra"))

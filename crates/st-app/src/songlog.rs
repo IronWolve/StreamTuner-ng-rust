@@ -5,13 +5,12 @@
 //! is held oldest first (a new song is a push at the end) behind an `Arc` that the save job and the history window share.
 
 use serde_json::{json, Value};
-use st_store::files::atomic_write;
+use st_store::files::atomic_write_with;
 use st_store::StoreError;
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
+use std::io::{BufReader, BufWriter, ErrorKind, Write};
 use std::ops::Index;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::pool::Pool;
@@ -164,30 +163,47 @@ fn keep_aside(root: &Path) {
 /// save can never replace it. An entry that cannot be read inside a good list is skipped.
 pub fn load(root: &Path) -> Vec<SongEntry> {
     written().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
-    let raw = match std::fs::read_to_string(root.join(FILE)) {
-        Ok(raw) => raw,
+    let file = match std::fs::File::open(root.join(FILE)) {
+        Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
         Err(_) => {
             keep_aside(root);
             return Vec::new();
         }
     };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&raw) else {
-        keep_aside(root);
-        return Vec::new();
-    };
-    items
-        .iter()
-        .rev()
-        .filter_map(|v| {
-            let o = v.as_object()?;
+    let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
+    use serde::Deserializer as _;
+    match deserializer.deserialize_seq(HistoryVisitor).and_then(|rows| deserializer.end().map(|()| rows)) {
+        Ok(rows) => rows,
+        Err(_) => {
+            drop(deserializer);
+            keep_aside(root);
+            Vec::new()
+        }
+    }
+}
+
+struct HistoryVisitor;
+
+impl<'de> serde::de::Visitor<'de> for HistoryVisitor {
+    type Value = Vec<SongEntry>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an array of song history entries")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut entries = Vec::new();
+        while let Some(entry) = seq.next_element::<Value>()? {
+            let Some(o) = entry.as_object() else { continue };
             let song = text(o, "song");
-            if song.is_empty() {
-                return None;
+            if !song.is_empty() {
+                entries.push(SongEntry { song, station: text(o, "station"), source: text(o, "source"), cid: text(o, "cid"), url: text(o, "url"), listformat: text(o, "lf"), at: o.get("at").and_then(Value::as_i64).unwrap_or(0) });
             }
-            Some(SongEntry { song, station: text(o, "station"), source: text(o, "source"), cid: text(o, "cid"), url: text(o, "url"), listformat: text(o, "lf"), at: o.get("at").and_then(Value::as_i64).unwrap_or(0) })
-        })
-        .collect()
+        }
+        entries.reverse();
+        Ok(entries)
+    }
 }
 
 /// The newest version written so far for each data folder: a save of an older version (a background job that ran
@@ -215,10 +231,20 @@ pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()>
         }
         stuck().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     }
-    let items: Vec<Value> = entries.iter().rev().map(|e| json!({ "song": e.song, "station": e.station, "source": e.source, "cid": e.cid, "url": e.url, "lf": e.listformat, "at": e.at })).collect();
-    let body = serde_json::to_string(&Value::Array(items)).unwrap_or_else(|_| "[]".into());
     let target = root.join(FILE);
-    atomic_write(&target, body.as_bytes(), true, &mut || {
+    atomic_write_with(&target, true, |file| {
+        let mut out = BufWriter::new(file);
+        out.write_all(b"[")?;
+        for (index, e) in entries.iter().rev().enumerate() {
+            if index != 0 {
+                out.write_all(b",")?;
+            }
+            let entry = json!({ "song": e.song, "station": e.station, "source": e.source, "cid": e.cid, "url": e.url, "lf": e.listformat, "at": e.at });
+            serde_json::to_writer(&mut out, &entry).map_err(|e| StoreError::msg(e.to_string()))?;
+        }
+        out.write_all(b"]")?;
+        Ok(out.flush()?)
+    }, &mut || {
         if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
         }
@@ -231,60 +257,91 @@ pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()>
 
 /// Saves the history in the background without ever making the caller wait or write: only the newest version is kept
 /// for the worker, so a burst of songs (or a busy queue) costs one write of the latest list, never one per song.
+type SongWrite = dyn Fn(&[SongEntry], u64) -> std::io::Result<()> + Send + Sync;
+
+#[derive(Default)]
+struct SaveState {
+    latest: Option<(Arc<Vec<SongEntry>>, u64)>,
+    queued: bool,
+    failed: bool,
+    error: Option<String>,
+}
+
 pub struct Saver {
-    write: Box<dyn Fn(&[SongEntry], u64) + Send + Sync>,
-    /// The newest version no job has taken yet: the list as stored (oldest first) and its revision.
-    latest: Mutex<Option<(Arc<Vec<SongEntry>>, u64)>>,
-    /// A job is queued or running and will look at `latest` once more before it ends.
-    queued: AtomicBool,
+    write: Box<SongWrite>,
+    state: Mutex<SaveState>,
 }
 
 impl Saver {
-    /// A saver that writes `song_history.json` in `root` (see `save`).
     pub fn new(root: &Path) -> Arc<Saver> {
         let root = root.to_path_buf();
-        Saver::with_writer(Box::new(move |list, rev| {
-            let _ = save(&root, list, rev);
-        }))
+        Arc::new(Saver { write: Box::new(move |list, rev| save(&root, list, rev)), state: Mutex::default() })
     }
 
-    pub fn with_writer(write: Box<dyn Fn(&[SongEntry], u64) + Send + Sync>) -> Arc<Saver> {
-        Arc::new(Saver { write, latest: Mutex::new(None), queued: AtomicBool::new(false) })
+    #[cfg(test)]
+    fn with_writer(write: Box<dyn Fn(&[SongEntry], u64) + Send + Sync>) -> Arc<Saver> {
+        Arc::new(Saver {
+            write: Box::new(move |list, rev| {
+                write(list, rev);
+                Ok(())
+            }),
+            state: Mutex::default(),
+        })
     }
 
-    /// Make `list` version `rev` the one to write next, and see that a job on `pool` will write it. Never writes itself:
-    /// when the queue is full the version waits, and `retry` queues the job later.
     pub fn submit(self: &Arc<Saver>, pool: &Pool, list: Arc<Vec<SongEntry>>, rev: u64) {
-        *self.latest.lock().unwrap_or_else(|e| e.into_inner()) = Some((list, rev));
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.latest = Some((list, rev));
+            state.failed = false;
+        }
         self.retry(pool);
     }
 
-    /// Queue the job for a version that is waiting and has none (the queue was full); cheap when there is nothing to do.
+    pub fn retry_failed(self: &Arc<Saver>, pool: &Pool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).failed = false;
+        self.retry(pool);
+    }
+
+    pub fn unsaved(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.queued || state.latest.is_some()
+    }
+
+    pub fn take_error(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).error.take()
+    }
+
     pub fn retry(self: &Arc<Saver>, pool: &Pool) {
-        if self.latest.lock().unwrap_or_else(|e| e.into_inner()).is_none() || self.queued.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let me = self.clone();
-        if pool.submit(1, move || me.run()).is_err() {
-            self.queued.store(false, Ordering::SeqCst);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.latest.is_some() && !state.queued && !state.failed {
+            let me = self.clone();
+            state.queued = pool.submit(1, move || me.run()).is_ok();
         }
     }
 
-    /// The job: write what is newest, again until nothing newer arrived. `queued` is cleared under the same lock that
-    /// finds `latest` empty, so a version stored just after is never left without a job.
     fn run(&self) {
         loop {
-            let next = {
-                let mut latest = self.latest.lock().unwrap_or_else(|e| e.into_inner());
-                let next = latest.take();
-                if next.is_none() {
-                    self.queued.store(false, Ordering::SeqCst);
-                }
+            let (list, rev) = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(next) = state.latest.take() else {
+                    state.queued = false;
+                    return;
+                };
                 next
             };
-            let Some((list, rev)) = next else { return };
-            // a panic in the writer must not leave `queued` set, or nothing would ever be saved again
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.write)(&list, rev)));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.write)(&list, rev)))
+                .unwrap_or_else(|_| Err(std::io::Error::other("song history writer stopped")));
+            if let Err(error) = result {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.error = Some(format!("song_history.json save failed: {error}"));
+                if state.latest.is_none() {
+                    state.latest = Some((list, rev));
+                    state.failed = true;
+                    state.queued = false;
+                    return;
+                }
+            }
         }
     }
 }

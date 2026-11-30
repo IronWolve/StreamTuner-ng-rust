@@ -47,6 +47,8 @@ pub struct ProviderMeta {
     pub needs_resolve: bool,
     pub page_size: Option<usize>,
     pub page_batch_size: Option<usize>,
+    /// A continuation can repeat only stations found in other groups while still advancing.
+    pub overlapping_pages: bool,
     pub category_sort: bool,
     pub category_pins: Vec<String>,
     pub all_category: Option<String>,
@@ -82,6 +84,7 @@ impl ProviderMeta {
             needs_resolve: false,
             page_size: None,
             page_batch_size: None,
+            overlapping_pages: false,
             category_sort: true,
             category_pins: Vec::new(),
             all_category: None,

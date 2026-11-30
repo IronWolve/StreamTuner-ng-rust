@@ -69,6 +69,10 @@ impl MemCache {
     /// Insert; a list over the row or byte limit is rejected and the previous snapshot kept.
     pub fn put(&mut self, cid: &str, cat: &str, rows: Arc<Vec<Row>>, stamp: Stamp) -> bool {
         let cost: usize = rows.iter().map(row_cost).sum();
+        self.put_prepared(cid, cat, rows, stamp, cost)
+    }
+
+    pub(crate) fn put_prepared(&mut self, cid: &str, cat: &str, rows: Arc<Vec<Row>>, stamp: Stamp, cost: usize) -> bool {
         if rows.len() > MAX_ROWS || cost > MAX_BYTES {
             return false;
         }
@@ -102,6 +106,10 @@ impl MemCache {
         self.entries.iter().find(|e| e.key.0 == cid && e.key.1 == cat).map(|e| e.stamp)
     }
 
+    pub(crate) fn peek_rows(&self, cid: &str, cat: &str) -> Option<Arc<Vec<Row>>> {
+        self.entries.iter().find(|e| e.key.0 == cid && e.key.1 == cat).map(|e| e.rows.clone())
+    }
+
     /// Mark every snapshot of a source stale (Reload keeps the rows but they count as expired).
     pub fn mark_stale(&mut self, cid: &str) {
         for e in self.entries.iter_mut().filter(|e| e.key.0 == cid) {
@@ -124,6 +132,11 @@ impl MemCache {
     /// The union of a source's category snapshots at least as new as `all`'s, ordered by stamp, de-duplicated by URL
     /// (the later row replaces the earlier at its first-seen position).
     pub fn union_for_all(&self, cid: &str, all_cat: &str) -> Option<Vec<Row>> {
+        let parts = self.parts_for_all(cid, all_cat);
+        (!parts.is_empty()).then(|| Self::merge_parts(&parts).into_iter().cloned().collect())
+    }
+
+    pub(crate) fn parts_for_all(&self, cid: &str, all_cat: &str) -> Vec<Arc<Vec<Row>>> {
         let all_stamp = self.entries.iter().find(|e| e.key.0 == cid && e.key.1 == all_cat).map(|e| e.stamp);
         let mut parts: Vec<&Entry> = self
             .entries
@@ -136,27 +149,28 @@ impl MemCache {
                 (None, _) => true,
             })
             .collect();
-        if parts.is_empty() {
-            return None;
-        }
         parts.sort_by_key(|e| match e.stamp {
             Stamp::At(t) => Some(t),
             Stamp::Stale => None,
         });
+        parts.into_iter().map(|entry| entry.rows.clone()).collect()
+    }
+
+    pub(crate) fn merge_parts(parts: &[Arc<Vec<Row>>]) -> Vec<&Row> {
         let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-        let mut out: Vec<Row> = Vec::new();
+        let mut out = Vec::new();
         for e in parts {
-            for r in e.rows.iter() {
+            for r in e.iter() {
                 match index.get(r.url.as_str()) {
-                    Some(&i) => out[i] = r.clone(),
+                    Some(&i) => out[i] = r,
                     None => {
                         index.insert(r.url.as_str(), out.len());
-                        out.push(r.clone());
+                        out.push(r);
                     }
                 }
             }
         }
-        Some(out)
+        out
     }
 }
 

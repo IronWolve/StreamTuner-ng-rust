@@ -7,7 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 st-core = { path = "../st-core" }
-ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip", "cookies"] }
+flate2 = "1"
 url = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 encoding_rs = "0.8"

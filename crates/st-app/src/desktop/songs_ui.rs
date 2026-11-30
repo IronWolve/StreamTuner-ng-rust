@@ -76,7 +76,7 @@ pub(crate) fn split_when(local: &str) -> (String, String) {
 
 /// The local day and time of an entry.
 fn local_parts(at: i64) -> (String, String) {
-    split_when(&st_ui::table::local_time(&utc_text(at)))
+    split_when(&st_ui::table::local_seconds(at).unwrap_or_else(|| utc_text(at)))
 }
 
 fn ymd(day: &str) -> Option<(i64, u32, u32)> {
@@ -108,35 +108,31 @@ pub(crate) fn day_label(day: &str, today: &str) -> String {
 
 /// The full local moment of an entry for the clipboard, tooltips and CSV: `2026-11-08 3:09 PM` (no figure space).
 pub(crate) fn full_time(at: i64) -> String {
-    st_ui::table::local_time(&utc_text(at)).replace('\u{2007}', "")
+    st_ui::table::local_seconds(at).unwrap_or_else(|| utc_text(at)).replace('\u{2007}', "")
 }
 
 // ---------------------------------------------------------------- filter, text
 
 /// The words typed in the filter box, lower case; an empty list means no filter.
 pub(crate) fn filter_words(text: &str) -> Vec<String> {
-    text.split_whitespace().map(|w| w.to_lowercase()).collect()
+    text.split_whitespace().map(st_core::compat::case_fold).collect()
 }
 
-/// Does the entry carry every word in its song, station or feed name (any case)?
-pub(crate) fn entry_matches(e: &SongEntry, words: &[String]) -> bool {
-    if words.is_empty() {
-        return true;
-    }
+fn song_search_text(e: &SongEntry) -> String {
     let mut hay = String::with_capacity(e.song.len() + e.station.len() + e.source.len() + 2);
     for (i, part) in [&e.song, &e.station, &e.source].into_iter().enumerate() {
         if i > 0 {
             hay.push(' ');
         }
-        if part.is_ascii() {
-            let start = hay.len();
-            hay.push_str(part);
-            hay[start..].make_ascii_lowercase();
-        } else {
-            hay.extend(part.chars().flat_map(char::to_lowercase));
-        }
+        st_core::compat::push_case_folded(&mut hay, part);
     }
-    words.iter().all(|w| hay.contains(w.as_str()))
+    hay
+}
+
+#[cfg(test)]
+pub(crate) fn entry_matches(e: &SongEntry, words: &[String]) -> bool {
+    let hay = song_search_text(e);
+    words.iter().all(|w| hay.contains(w))
 }
 
 /// One CSV cell: the shared helper (the one station exports use) first makes a leading `=`, `+`, `-`, `@`, tab or line
@@ -231,26 +227,45 @@ fn successor_key(lines: &[Line], entries: &[SongEntry], line: usize) -> Option<E
 
 /// The lines for a snapshot held oldest first, listed newest first: a heading starts each day, and an entry line holds
 /// the entry's index in the snapshot. Only the entries that match the filter words are listed.
+struct EntryText {
+    day: String,
+    time: String,
+    searchable: String,
+}
+
+impl From<&SongEntry> for EntryText {
+    fn from(entry: &SongEntry) -> Self {
+        let (day, time) = local_parts(entry.at);
+        Self { day, time, searchable: song_search_text(entry) }
+    }
+}
+
+#[cfg(test)]
 fn build_lines(entries: &[SongEntry], words: &[String], today: &str) -> Vec<Line> {
+    build_index(&entries.iter().map(EntryText::from).collect::<Vec<_>>(), words, today).0
+}
+
+fn build_index(entries: &[EntryText], words: &[String], today: &str) -> (Vec<Line>, Vec<usize>) {
+    let mut visible = Vec::new();
     let mut lines: Vec<Line> = Vec::new();
     let mut day_now = String::new();
     let mut heading_at: Option<usize> = None;
     for (i, e) in entries.iter().enumerate().rev() {
-        if !entry_matches(e, words) {
+        if !words.iter().all(|word| e.searchable.contains(word)) {
             continue;
         }
-        let (day, _) = local_parts(e.at);
-        if day != day_now || heading_at.is_none() {
-            day_now = day.clone();
+        if e.day != day_now || heading_at.is_none() {
+            day_now.clone_from(&e.day);
             heading_at = Some(lines.len());
-            lines.push(Line::Heading { label: day_label(&day, today), count: 0 });
+            lines.push(Line::Heading { label: day_label(&e.day, today), count: 0 });
         }
         if let Some(Line::Heading { count, .. }) = heading_at.and_then(|h| lines.get_mut(h)) {
             *count += 1;
         }
+        visible.push(lines.len());
         lines.push(Line::Entry(i));
     }
-    lines
+    (lines, visible)
 }
 
 pub struct SongHistoryView {
@@ -262,6 +277,8 @@ pub struct SongHistoryView {
     filter: Entity<InputState>,
     words: Vec<String>,
     lines: Vec<Line>,
+    visible: Vec<usize>,
+    entry_text: Vec<EntryText>,
     /// The line of the selected entry.
     selected: Option<usize>,
     scroll: UniformListScrollHandle,
@@ -287,7 +304,8 @@ impl SongHistoryView {
         .detach();
         // the main view redraws when a song is announced; the list follows when the history has changed
         cx.observe(&root, |this, _root, cx| this.follow_history(None, cx)).detach();
-        let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), selected: None, scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
+        let entry_text = entries.iter().map(EntryText::from).collect();
+        let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), visible: Vec::new(), entry_text, selected: None, scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
         v.rebuild(cx);
         v
     }
@@ -305,7 +323,11 @@ impl SongHistoryView {
             return;
         }
         let keep = keep.or_else(|| self.selected_entry().map(entry_key));
-        self.entries = self.root.read(cx).app.controller.song_history.snapshot();
+        let entries = self.root.read(cx).app.controller.song_history.snapshot();
+        let common = self.entries.iter().zip(entries.iter()).take_while(|(a, b)| a == b).count();
+        self.entry_text.truncate(common);
+        self.entry_text.extend(entries[common..].iter().map(EntryText::from));
+        self.entries = entries;
         self.rev = rev;
         self.rebuild_keeping(keep, cx);
     }
@@ -320,14 +342,14 @@ impl SongHistoryView {
     /// still shows it.
     fn rebuild_keeping(&mut self, keep: Option<EntryKey>, cx: &mut Context<Self>) {
         let (today, _) = local_parts(now_secs());
-        self.lines = build_lines(&self.entries, &self.words, &today);
+        (self.lines, self.visible) = build_index(&self.entry_text, &self.words, &today);
         self.selected = keep.and_then(|k| line_of(&self.lines, &self.entries, &k));
         cx.notify();
     }
 
     /// `(entries shown, entries in all)`.
     fn counts(&self) -> (usize, usize) {
-        (self.lines.iter().filter(|l| matches!(l, Line::Entry(_))).count(), self.entries.len())
+        (self.visible.len(), self.entries.len())
     }
 
     /// The entries shown now, in order.
@@ -349,11 +371,11 @@ impl SongHistoryView {
 
     /// Move the selection by `delta` entries (headings are skipped); clamped, no wrap. The row scrolls into view.
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let entries: Vec<usize> = self.lines.iter().enumerate().filter(|(_, l)| matches!(l, Line::Entry(_))).map(|(i, _)| i).collect();
+        let entries = &self.visible;
         if entries.is_empty() {
             return;
         }
-        let cur = self.selected.and_then(|s| entries.iter().position(|e| *e == s));
+        let cur = self.selected.and_then(|s| entries.binary_search(&s).ok());
         let last = entries.len() as isize - 1;
         // with nothing selected a move down starts above the first row and a move up below the last, so Down and
         // Page Down land on the first rows, Up on the last, End on the last and Home on the first
@@ -417,19 +439,22 @@ impl SongHistoryView {
 
     /// Export the shown entries as CSV: the platform's save dialog, then the file.
     fn export_csv(&self, cx: &mut App) {
-        let shown = self.shown();
-        if shown.is_empty() {
+        let indices: Vec<usize> = self.visible.iter().filter_map(|line| match self.lines[*line] {
+            Line::Entry(index) => Some(index),
+            Line::Heading { .. } => None,
+        }).collect();
+        if indices.is_empty() {
             return;
         }
-        let n = shown.len();
-        let csv = csv_text(&shown);
+        let entries = self.entries.clone();
+        let n = indices.len();
         self.root.update(cx, |r, cx| {
             r.pick_save("song-history.csv", cx, move |r, path, cx| {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                match std::fs::write(&path, csv) {
-                    Ok(()) => r.app.controller.set_status(&format!("{} {} saved to {name}", thousands(n as u64), songs(n)), false, Some(5)),
-                    Err(e) => r.app.controller.set_status(&format!("\u{26a0} Could not save {name}: {e}"), true, Some(8)),
-                }
+                r.app.controller.export_generated(path, format!("{} {} saved to {name}", thousands(n as u64), songs(n)), move || {
+                    let shown = indices.into_iter().map(|index| &entries[index]).collect::<Vec<_>>();
+                    csv_text(&shown)
+                });
                 cx.notify();
             });
         });
@@ -632,7 +657,7 @@ impl Render for SongHistoryView {
                             Line::Entry(i) => {
                                 let e = this.entries[i].clone();
                                 let selected = this.selected == Some(li);
-                                let (_, time) = local_parts(e.at);
+                                let time = this.entry_text[i].time.clone();
                                 let (artist, title) = e.artist_title();
                                 let (artist, title) = (artist.to_string(), title.to_string());
                                 let dim = if selected { t.on_text } else { t.dim };

@@ -370,7 +370,7 @@ impl OptionsView {
                     let Some(theme) = r.themes.iter().find(|x| x.id == id).cloned() else { return };
                     r.pick_save(&format!("{id}.json"), cx, move |this, path, cx| {
                         let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { path } else { std::path::PathBuf::from(format!("{}.json", path.display())) };
-                        if let Err(e) = std::fs::write(&path, st_theme::theme_file_text(&theme)) {
+                        if let Err(e) = st_store::files::atomic_write(&path, st_theme::theme_file_text(&theme).as_bytes(), true, &mut || Ok(())) {
                             this.info_dialog("Export failed", &e.to_string(), cx);
                         }
                     });
@@ -575,14 +575,15 @@ impl OptionsView {
                         this.set_data_msg(format!("Cleared {} station-cache file(s).", st_core::compat::thousands(n as u64)), cx);
                         this.refresh_usage(cx);
                     })))
-                    .child(Button::new("clr-icons").label("Clear icon cache").on_click(cx.listener(move |this, _e, _w, cx| {
-                        let n = r2.update(cx, |r, cx| {
-                            let n = r.icons.clear_all();
-                            cx.notify();
-                            n
-                        });
-                        this.set_data_msg(format!("Cleared {} icon-cache file(s).", st_core::compat::thousands(n as u64)), cx);
-                        this.refresh_usage(cx);
+                    .child(Button::new("clr-icons").label("Clear icon cache").on_click(cx.listener(move |_this, _e, _w, cx| {
+                        let icons = r2.read(cx).icons.clone();
+                        cx.spawn(async move |this, cx| {
+                            let n = cx.background_executor().spawn(async move { icons.clear_all() }).await;
+                            let _ = this.update(cx, |this, cx| {
+                                this.set_data_msg(format!("Cleared {} icon-cache file(s).", st_core::compat::thousands(n as u64)), cx);
+                                this.refresh_usage(cx);
+                            });
+                        }).detach();
                     }))),
             )
             .child(hint(t, "Cached station lists make relaunch instant; clearing just re-fetches them."))

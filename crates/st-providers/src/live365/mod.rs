@@ -78,7 +78,8 @@ impl Live365 {
         o.timeout = Duration::from_secs(4);
         o.header_only = true;
         let resp = match ctx.http.request(&url, &o) {
-            Ok(r) => r,
+            Ok(r) if (200..300).contains(&r.status) => r,
+            Ok(_) => return Ok(None),
             Err(NetError::Cancelled) => return Err(ProviderError { text: "request cancelled".into(), origin: None }),
             Err(NetError::Deadline) => return Err(ProviderError { text: "timed out".into(), origin: None }),
             Err(_) => return Ok(None), // a dead or blocked stream is just skipped
@@ -109,6 +110,9 @@ impl Live365 {
             return Err(ProviderError::new("ValueError", "Live365's page no longer lists stations in the expected form (the page changed)", "live365::featured"));
         }
         let mut rows: Vec<Row> = fan_out(ctx, &ids, 12, |sid| self.probe(ctx, sid))?.into_iter().flatten().collect();
+        if rows.is_empty() {
+            return Err(ProviderError::new("OSError", "No featured streams responded", "live365::featured"));
+        }
         rows.sort_by_key(|r| r.title.to_lowercase());
         Ok(rows)
     }

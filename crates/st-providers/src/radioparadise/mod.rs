@@ -71,10 +71,8 @@ impl Provider for RadioParadise {
         let mut o = ctx.request();
         o.timeout = Duration::from_secs(15);
         let data = ctx.http.get_json(&self.list, &o).map_err(|e| ProviderError::from_net(e, origin))?;
-        // a payload that is not a list leaves only the always-appended channel
-        let mut chans: Vec<Value> = match data {
-            Value::Array(a) => a,
-            _ => Vec::new(),
+        let Value::Array(mut chans) = data else {
+            return Err(ProviderError::new("ValueError", "Directory response is missing its channel list", origin));
         };
         chans.push(serde_json::json!({"chan": "2050", "slug": "radio2050", "title": "Radio 2050"}));
         let q = search.filter(|s| !s.is_empty()).map(str::to_lowercase);

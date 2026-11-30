@@ -3,7 +3,7 @@
 //! behaviour, including the edge cases the acceptance tests pin.
 
 use crate::compat::{self, cut};
-use crate::urlparse::{parse_qsl, quote, urlencode, urlsplit, urlunsplit};
+use crate::urlparse::{parse_qsl, quote, unquote, urlencode, urlsplit, urlunsplit};
 use serde_json::{Map, Value};
 
 pub const NETWORK_SCHEMES: [&str; 4] = ["http", "https", "icy", "mmsh"];
@@ -296,6 +296,11 @@ pub fn redact_text(value: &str, secrets: &[String]) -> String {
 /// The address as drawn in the table, Station Info and the click status line. The path and query stay.
 /// A `user:password` is dropped. The value of a credential-looking parameter is replaced, and the key is kept.
 /// A query that has a part with no `=` is hidden whole. Copying the address does not use this.
+fn private_parameter(key: &str) -> bool {
+    is_secret_key(key)
+        || ["key", "auth", "sig", "signature", "jwt", "session", "ticket"].iter().any(|p| key.eq_ignore_ascii_case(p))
+}
+
 pub fn display_url(value: &str) -> String {
     let value = tokenized_url(value);
     match urlsplit(&value) {
@@ -313,8 +318,8 @@ pub fn display_url(value: &str) -> String {
                 let Some((key, val)) = part.split_once('=') else {
                     return urlunsplit(&url.scheme, host, &url.path, "REDACTED", "");
                 };
-                let kl = key.to_lowercase();
-                let private = is_secret_key(key) || ["key", "auth", "sig", "signature", "jwt", "session", "ticket"].contains(&kl.as_str());
+                let decoded = unquote(&key.replace('+', " "));
+                let private = private_parameter(&decoded);
                 if private && !val.is_empty() {
                     parts.push(format!("{key}=[redacted]"));
                 } else {
@@ -340,9 +345,7 @@ pub fn export_url(value: &str) -> String {
             }
             let mut pairs = Vec::new();
             for (k, v) in parse_qsl(&url.query) {
-                let kl = k.to_lowercase();
-                let private = is_secret_key(&k)
-                    || ["key", "auth", "sig", "signature", "jwt", "session", "ticket"].contains(&kl.as_str());
+                let private = private_parameter(&k);
                 let nv = if private || v.is_empty() { "[redacted]".to_string() } else { v };
                 pairs.push((k, nv));
             }
