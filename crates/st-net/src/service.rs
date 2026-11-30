@@ -145,7 +145,9 @@ impl Response {
         decode_text(&self.body, self.header("content-type"))
     }
     pub fn json(&self) -> Result<Value, NetError> {
-        serde_json::from_slice(&self.body).map_err(|e| NetError::Value(format!("JSONDecodeError: {e}")))
+        // a byte-order mark in front of the document is not part of it
+        let body = self.body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&self.body);
+        serde_json::from_slice(body).map_err(|e| NetError::Value(format!("JSONDecodeError: {e}")))
     }
 }
 
