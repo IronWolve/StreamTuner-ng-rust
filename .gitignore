@@ -56,6 +56,13 @@
 !/crates/st-app/src/cli.rs
 !/crates/st-app/src/controller.rs
 !/crates/st-app/src/controller/browse.rs
+!/crates/st-app/src/controller/closing.rs
+!/crates/st-app/src/controller/events.rs
+!/crates/st-app/src/controller/favorites.rs
+!/crates/st-app/src/controller/outward.rs
+!/crates/st-app/src/controller/setup.rs
+!/crates/st-app/src/controller/songtitles.rs
+!/crates/st-app/src/controller/stored.rs
 !/crates/st-app/src/controller/pager.rs
 !/crates/st-app/src/controller/playback.rs
 !/crates/st-app/src/controller/refresh.rs
