@@ -51,6 +51,7 @@
 !/crates/st-app/build.rs
 !/crates/st-app/src/bootstrap.rs
 !/crates/st-app/src/controller.rs
+!/crates/st-app/src/controller/playback.rs
 !/crates/st-app/src/controller/transfer.rs
 !/crates/st-app/src/desktop/dialogs.rs
 !/crates/st-app/src/desktop/dialogwin.rs
