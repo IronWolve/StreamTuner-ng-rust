@@ -78,6 +78,16 @@ pub(super) fn shown_selection(sel: &Selection, rows: &[Row], haystack: &[String]
     row_shown(&playing.get(rows, i), haystack.get(i)?, q).then_some(i)
 }
 
+impl ListModel {
+    /// The selected row a command may act on. While a long list is still being put in order the screen shows the order
+    /// from before, so the row must be in that one too: a search that was just widened does not hand a command a
+    /// station that is not on screen yet.
+    pub(super) fn acting_selection(&self) -> Option<usize> {
+        let at = shown_selection(&self.selected, &self.rows, &self.index.haystack, &self.index.playing, &self.narrow.query())?;
+        (!self.waiting || self.order.contains(&(at as u32))).then_some(at)
+    }
+}
+
 impl StationTable {
     /// `(displayed rows, all rows)`.
     pub fn counts(&self) -> (usize, usize) {
@@ -95,7 +105,7 @@ impl StationTable {
     /// The selected station, or None when there is none or the list as shown does not hold it.
     pub fn selected_row(&self) -> Option<Row> {
         let list = &self.list;
-        let at = shown_selection(&list.selected, &list.rows, &list.index.haystack, &list.index.playing, &list.narrow.query())?;
+        let at = list.acting_selection()?;
         Some(list.index.playing.get(&list.rows, at).into_owned())
     }
 
