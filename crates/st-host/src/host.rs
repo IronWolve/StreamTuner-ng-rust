@@ -246,9 +246,11 @@ impl PluginHost {
             let mut g = self.inner.lock().unwrap();
             g.state.entry(cid.to_string()).or_default().enabled = Some(on);
             if let Some(h) = g.health.get_mut(cid) {
-                // Switching off by hand clears the trip, so that choice is what gets saved.
+                // Switching off by hand clears the trip, so that choice is what gets saved. The dot goes grey both
+                // ways: what it showed belongs to before the switch.
                 h.auto_disabled = false;
                 h.consecutive_errors = 0;
+                h.status = Some(Status::Disabled);
             }
         }
         self.persist_state();
@@ -284,6 +286,7 @@ impl PluginHost {
             let Some(h) = g.health.get_mut(cid).filter(|h| h.auto_disabled) else { return false };
             h.auto_disabled = false;
             h.consecutive_errors = 0;
+            h.status = Some(Status::Disabled);
             g.state.entry(cid.to_string()).or_default().enabled = Some(true);
         }
         self.persist_state();
