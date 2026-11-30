@@ -13,7 +13,7 @@ use serde_json::Value;
 use st_core::compat::{py_str, py_truthy, strip, title_case};
 use st_core::urlparse::quote;
 use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
-use st_host::{CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, SortSpec};
+use st_host::{CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use st_net::NetError;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -98,7 +98,7 @@ impl RadioBrowser {
             let value = ctx.http.get_json(&url, &o).map_err(|e| ProviderError::from_net(e, origin))?;
             return Self::validate_reply(endpoint, value);
         }
-        let (do_discover, pref) = {
+        let do_discover = {
             let mut s = self.state.lock().unwrap();
             if !s.primed {
                 s.primed = true;
@@ -106,9 +106,8 @@ impl RadioBrowser {
             }
             let d = !s.discovered;
             s.discovered = true; // set before the attempt: a failed discovery is never retried
-            (d, ())
+            d
         };
-        let _ = pref;
         if do_discover {
             let mut o = ctx.request();
             o.timeout = Duration::from_secs(5).min(ctx.deadline.saturating_duration_since(Instant::now()) / 3);
@@ -321,7 +320,6 @@ impl Provider for RadioBrowser {
             ExtraColumn { label: "Trend".into(), key: "trend".into(), kind: ExtraKind::Int, shown: false },
             ExtraColumn { label: "Last checked".into(), key: "lastcheck".into(), kind: ExtraKind::Date, shown: false },
         ];
-        let _ = SortSpec { column: String::new(), descending: false };
         m
     }
 

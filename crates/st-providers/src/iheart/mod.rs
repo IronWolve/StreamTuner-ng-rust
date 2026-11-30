@@ -52,7 +52,7 @@ impl IHeart {
             o.timeout = Duration::from_secs(20);
             match ctx.http.get_json(&format!("{}?limit={PAGE}&offset={offset}", self.api), &o) {
                 Err(e @ (NetError::Cancelled | NetError::Deadline)) => return Err(ProviderError::from_net(e, "iheart::load")),
-                Err(e) if attempt == 0 => {
+                Err(_) if attempt == 0 => {
                     attempt = 1;
                     for _ in 0..6 {
                         if ctx.cancel.is_cancelled() {
@@ -60,7 +60,6 @@ impl IHeart {
                         }
                         std::thread::sleep(Duration::from_millis(50));
                     }
-                    let _ = e;
                     continue;
                 }
                 Err(e) => return Err(ProviderError::from_net(e, "iheart::load")),
@@ -195,7 +194,7 @@ impl IHeart {
                 },
                 Some(_) => return Err(err("KeyError", "0")),
             };
-            let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).map(py_str_opt).unwrap_or_default();
+            let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).map(py_str).unwrap_or_default();
             let city = mk.get("city").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
             let state = mk.get("stateAbbreviation").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
             // the national "Digital" market carries the placeholder `states/US-NAT`: a station list with no state
@@ -204,7 +203,7 @@ impl IHeart {
             let loc_state = if national { String::new() } else { state.clone() };
             let loc = [city.clone(), loc_state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
             let tag = st_core::compat::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
-            let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters")).map(py_str_opt).unwrap_or_default();
+            let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters")).map(py_str).unwrap_or_default();
             let mut r = Row::make(&name, &url);
             r.homepage = format!("https://www.iheart.com/live/{}/", get(o, "id"));
             r.genre = Self::genre(o)?;
@@ -231,10 +230,6 @@ impl IHeart {
         }
         Ok(out)
     }
-}
-
-fn py_str_opt(v: &Value) -> String {
-    py_str(v)
 }
 
 impl Default for IHeart {

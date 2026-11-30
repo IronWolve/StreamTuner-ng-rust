@@ -12,7 +12,6 @@
 use html_escape::decode_html_entities;
 use indexmap::IndexMap;
 use regex::Regex;
-use st_core::compat::cut;
 use st_core::urlparse::{quote_safe, urlsplit};
 use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
@@ -299,7 +298,7 @@ impl Provider for TuneIn {
             let line = st_core::compat::strip(line);
             if line.starts_with("http") {
                 let mut r = row.clone();
-                r.url = cut(line, usize::MAX);
+                r.url = line.to_string();
                 return Ok(r);
             }
         }

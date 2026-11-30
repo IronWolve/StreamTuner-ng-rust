@@ -8,7 +8,7 @@
 
 use serde_json::Value;
 use st_core::compat::{py_str, py_truthy};
-use st_core::{to_count, Row};
+use st_core::Row;
 use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use st_net::NetError;
 use std::time::Duration;
@@ -110,7 +110,6 @@ impl Provider for Jamendo {
             r.favicon = first_text(rd, "image").or_else(|| first_text(res, "image")).unwrap_or_default();
             r.format = "audio/mpeg".into();
             r.listformat = "url".into();
-            let _ = to_count(None);
             rows.push(r);
         }
         if !radios.is_empty() && rows.is_empty() && q.is_none() {
