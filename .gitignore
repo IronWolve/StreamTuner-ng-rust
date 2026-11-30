@@ -103,6 +103,10 @@
 !/crates/st-app/src/desktop/smoke.rs
 !/crates/st-app/src/desktop/songs_select.rs
 !/crates/st-app/src/desktop/songs_ui.rs
+!/crates/st-app/src/desktop/songs_ui/
+!/crates/st-app/src/desktop/songs_ui/lines.rs
+!/crates/st-app/src/desktop/songs_ui/render.rs
+!/crates/st-app/src/desktop/songs_ui/text.rs
 !/crates/st-app/src/desktop/station_menu.rs
 !/crates/st-app/src/desktop/stations.rs
 !/crates/st-app/src/desktop/tick.rs
