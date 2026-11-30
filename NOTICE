@@ -13,5 +13,7 @@ Separately licensed runtime components include:
   - Root certificates (webpki-roots): MPL-2.0 / CDLA-Permissive-2.0.
   - Other Rust crates: their respective licences (see Cargo.lock for the exact set).
 
+A packaged release carries the licence texts of these components in THIRD-PARTY-LICENCES.txt.
+
 Nothing in the application licence restricts modifications or reverse engineering permitted by the licences of these
 components.
