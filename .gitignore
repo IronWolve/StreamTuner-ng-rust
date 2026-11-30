@@ -112,6 +112,9 @@
 !/crates/st-app/src/desktop/tick.rs
 !/crates/st-app/src/desktop/toolbar.rs
 !/crates/st-app/src/desktop/traymenu.rs
+!/crates/st-app/src/desktop/traymenu/
+!/crates/st-app/src/desktop/traymenu/card.rs
+!/crates/st-app/src/desktop/traymenu/layout.rs
 !/crates/st-app/src/desktop/viz_ui.rs
 !/crates/st-app/src/desktop/wallpaper.rs
 !/crates/st-app/src/presence.rs
