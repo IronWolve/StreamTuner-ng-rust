@@ -344,13 +344,18 @@ impl RootView {
         let mut spec = self.dialog_spec("plugin-log", format!("{title} \u{2014} log"), (780.0, 520.0), (460.0, 300.0));
         spec.scroll = false;
         spec.reuse = Reuse::Replace;
-        dialogwin::open(cx, spec, move |_window, cx| -> Builder {
-            let shown = cx.new(|_| Problem { text: original });
+        dialogwin::open(cx, spec, move |window, cx| -> Builder {
+            // read-only text that can be selected, not wrapped, with its own scroll bars
+            let empty = "(nothing logged \u{2014} errors, timeouts, partial results and rejected rows appear here)";
+            let shown = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(false).placeholder(empty));
+            shown.update(cx, |s, cx| {
+                s.set_value(original, window, cx);
+                // newest entries are last: open at the end (the offset is clamped to the text)
+                s.set_scroll_offset(point(px(0.0), px(-1.0e7)), cx);
+            });
             Box::new(move |_w, cx| {
                 let t = tokens(cx).clone();
-                let empty = "(nothing logged \u{2014} errors, timeouts, partial results and rejected rows appear here)";
-                let text = shown.read(cx).text.clone();
-                let body = div().id("plugin-log").size_full().overflow_scroll().font_family("monospace").text_color(t.text).whitespace_nowrap().child(if text.is_empty() { empty.to_string() } else { text.clone() });
+                let body = div().size_full().font_family("monospace").text_color(t.text).child(Textarea::new(&shown).readonly(true).h(relative(1.0)));
                 let (shown_copy, shown_clear, host_clear, cid_clear) = (shown.clone(), shown.clone(), host.clone(), cid.clone());
                 Parts {
                     body: body.into_any_element(),
@@ -358,15 +363,15 @@ impl RootView {
                         Button::new("pl-copy")
                             .label("Copy")
                             .on_click(move |_, _w, cx| {
-                                let t = shown_copy.read(cx).text.clone();
+                                let t = shown_copy.read(cx).value().to_string();
                                 cx.write_to_clipboard(ClipboardItem::new_string(t));
                             })
                             .into_any_element(),
                         Button::new("pl-clear")
                             .label("Clear")
-                            .on_click(move |_, _w, cx| {
+                            .on_click(move |_, window, cx| {
                                 host_clear.clear_log(&cid_clear);
-                                set_problem(&shown_clear, "", cx);
+                                shown_clear.update(cx, |s, cx| s.set_value("", window, cx));
                             })
                             .into_any_element(),
                         close_button("pl-close").into_any_element(),
