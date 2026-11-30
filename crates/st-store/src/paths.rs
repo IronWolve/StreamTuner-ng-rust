@@ -50,6 +50,21 @@ pub struct Location {
     pub private: bool,
 }
 
+/// Resolving a program's path on Windows gives the extended form (`\\?\C:\...`, `\\?\UNC\server\...`). The shell does
+/// not open such a path and it is not what a person knows the folder as, so the prefix is taken off again. Any other
+/// path, a volume given by its identifier included, is returned as it is.
+pub fn plain_path(path: PathBuf) -> PathBuf {
+    let Some(rest) = path.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else { return path };
+    if let Some(share) = rest.strip_prefix(r"UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return PathBuf::from(rest);
+    }
+    path
+}
+
 /// Resolve the data folder from the running executable, never from the working directory.
 pub fn resolve(data_override: Option<&Path>, exe: &Path, env: &Env, platform: Platform) -> Result<Location> {
     if let Some(d) = data_override {
@@ -144,3 +159,6 @@ impl DataDir {
         self.root.join(name)
     }
 }
+
+#[cfg(test)]
+include!("paths.tests.rs");

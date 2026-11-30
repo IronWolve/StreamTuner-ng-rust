@@ -84,7 +84,7 @@ fn main() -> ExitCode {
             return fail("verification options require --selftest", 2);
         }
     }
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).unwrap_or_else(|_| PathBuf::from("."));
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map(paths::plain_path).unwrap_or_else(|_| PathBuf::from("."));
     let loc = match paths::resolve(data_override.as_deref(), &exe, &Env::from_process(), Platform::current()) {
         Ok(l) => l,
         Err(e) => return fail(&e.to_string(), e.exit_code() as u8),
