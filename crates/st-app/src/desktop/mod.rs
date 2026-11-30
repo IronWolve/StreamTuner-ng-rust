@@ -99,6 +99,8 @@ pub struct RootView {
     /// The right-click menu of the player bar is open: its hover tip stays away so it does not cover the first items.
     np_menu: bool,
     data_rev_seen: u64,
+    /// The service and category the search box belongs to; leaving them empties it.
+    list_seen: Shown,
     extra_cid: Option<String>,
     /// Whether the columns now applied are those of a list that mixes services.
     mixed_seen: bool,
@@ -335,7 +337,7 @@ impl RootView {
         let favs_seen = app.controller.deps().bookmarks.favorites();
         let theme_hook = me.clone();
         let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
-        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, mixed_seen: false, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
+        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, list_seen: (None, None), extra_cid: None, mixed_seen: false, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -395,6 +397,16 @@ impl RootView {
         if !Arc::ptr_eq(&favs, &self.favs_seen) {
             self.favs_seen = favs;
             self.table.update(cx, |_, cx| cx.notify());
+        }
+        // another service or category: the search box and its filter belonged to the list that was left
+        let view = &self.app.controller.view;
+        if view.current_service != self.list_seen.0 || view.current_category != self.list_seen.1 {
+            let now = (view.current_service.clone(), view.current_category.clone());
+            let was = std::mem::replace(&mut self.list_seen, now);
+            if left_the_list(&was, &self.list_seen) {
+                self.empty_search_box(window, cx);
+                changed = true;
+            }
         }
         // a search of every service changes what the same sidebar entry offers
         if self.app.controller.view.current_service != self.extra_cid || self.feed_is_mixed() != self.mixed_seen {
@@ -676,14 +688,20 @@ impl RootView {
         cx.notify();
     }
 
+    /// Empty the search box and the table's filter with it (the box does not report a value set from here).
+    fn empty_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.table.update(cx, |t, cx| t.set_filter("", cx));
+        if self.match_report == Some(MatchReport::Search) {
+            self.match_report = None;
+        }
+        self.filter_seq += 1;
+    }
+
     /// Esc: empty the search box from anywhere in the window; the notice keeps its previous text.
     fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
-        if self.search_scope == Scope::Loaded {
-            self.table.update(cx, |t, cx| t.set_filter("", cx));
-            self.match_report = None;
-            self.filter_seq += 1;
-        } else {
+        self.empty_search_box(window, cx);
+        if self.search_scope != Scope::Loaded {
             self.app.controller.back_to_category();
         }
         cx.notify();
@@ -1091,7 +1109,7 @@ impl Render for RootView {
                     .text_color(t.text)
                     .child(notice)
                     .when(v.in_search, |d| d.child(Button::new("back").label("Back to category").small().on_click(cx.listener(|this, _e, _w, cx| {
-                        this.search.update(cx, |s, cx| s.set_value("", _w, cx));
+                        this.empty_search_box(_w, cx);
                         this.app.controller.back_to_category();
                         cx.notify();
                     }))))
@@ -1475,6 +1493,15 @@ fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
 
 #[allow(dead_code)]
 fn _row_unused(_: &Row) {}
+
+/// The service and category on screen.
+type Shown = (Option<String>, Option<String>);
+
+/// Whether going from `was` to `now` leaves a list. A service's first category arriving does not: what was typed while
+/// the categories loaded stays.
+fn left_the_list(was: &Shown, now: &Shown) -> bool {
+    was.0 != now.0 || (was.1.is_some() && was.1 != now.1)
+}
 
 /// Which narrowing the status line still has to report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
