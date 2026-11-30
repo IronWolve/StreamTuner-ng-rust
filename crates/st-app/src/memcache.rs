@@ -9,10 +9,11 @@ const MAX_ENTRIES: usize = 24;
 const MAX_ROWS: usize = 100_000;
 const MAX_BYTES: usize = 128 << 20;
 
-/// When a snapshot was fetched: a monotonic stamp, or none (never fetched / expired by a Reload).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// When a snapshot was fetched: a monotonic stamp, an aged disk-cache stamp, or none (never fetched / expired by a Reload).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stamp {
     At(Instant),
+    Aged { recorded: Instant, prior_age: Duration },
     Stale,
 }
 
@@ -23,18 +24,20 @@ impl Stamp {
         if age_secs.is_nan() {
             return Stamp::Stale;
         }
-        let Ok(age) = Duration::try_from_secs_f64(age_secs.max(0.0)) else { return Stamp::Stale };
-        match Instant::now().checked_sub(age) {
-            Some(t) => Stamp::At(t),
-            None => Stamp::Stale,
+        let Ok(prior_age) = Duration::try_from_secs_f64(age_secs.max(0.0)) else { return Stamp::Stale };
+        Stamp::Aged { recorded: Instant::now(), prior_age }
+    }
+
+    fn age_at(&self, now: Instant) -> Option<Duration> {
+        match *self {
+            Stamp::At(recorded) => Some(now.saturating_duration_since(recorded)),
+            Stamp::Aged { recorded, prior_age } => Some(prior_age.saturating_add(now.saturating_duration_since(recorded))),
+            Stamp::Stale => None,
         }
     }
 
     pub fn age(&self) -> Option<Duration> {
-        match self {
-            Stamp::At(t) => Some(t.elapsed()),
-            Stamp::Stale => None,
-        }
+        self.age_at(Instant::now())
     }
 
     /// Fresh enough to serve without a background refresh (under six hours).
@@ -137,22 +140,20 @@ impl MemCache {
     }
 
     pub(crate) fn parts_for_all(&self, cid: &str, all_cat: &str) -> Vec<Arc<Vec<Row>>> {
-        let all_stamp = self.entries.iter().find(|e| e.key.0 == cid && e.key.1 == all_cat).map(|e| e.stamp);
+        let now = Instant::now();
+        let all_age = self.entries.iter().find(|e| e.key.0 == cid && e.key.1 == all_cat).map(|e| e.stamp.age_at(now));
         let mut parts: Vec<&Entry> = self
             .entries
             .iter()
             .filter(|e| e.key.0 == cid && !e.key.1.starts_with('\u{2605}') || (e.key.0 == cid && e.key.1 == all_cat))
-            .filter(|e| match (all_stamp, e.stamp) {
-                (Some(Stamp::At(a)), Stamp::At(s)) => s >= a,
-                (Some(Stamp::Stale), _) => true,
-                (_, Stamp::Stale) => false,
-                (None, _) => true,
+            .filter(|e| match (all_age, e.stamp.age_at(now)) {
+                (Some(Some(a)), Some(s)) => s <= a,
+                (Some(None), _) => true,
+                (_, None) => false,
+                (None, Some(_)) => true,
             })
             .collect();
-        parts.sort_by_key(|e| match e.stamp {
-            Stamp::At(t) => Some(t),
-            Stamp::Stale => None,
-        });
+        parts.sort_by_key(|e| e.stamp.age_at(now).map(std::cmp::Reverse));
         parts.into_iter().map(|entry| entry.rows.clone()).collect()
     }
 

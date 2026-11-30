@@ -27,7 +27,8 @@ pub struct Pool {
     /// The live limit; the workers read it too, so lowering it retires the surplus.
     max_threads: Arc<AtomicUsize>,
     max_queue: usize,
-    state: Arc<(Mutex<State>, Condvar)>,
+    /// Shared queue state, worker wake-up condvar, and idle-waiter condvar.
+    state: Arc<(Mutex<State>, Condvar, Condvar)>,
 }
 
 impl Pool {
@@ -36,7 +37,11 @@ impl Pool {
             name,
             max_threads: Arc::new(AtomicUsize::new(max_threads.clamp(1, 32))),
             max_queue: 128,
-            state: Arc::new((Mutex::new(State { queue: BTreeMap::new(), len: 0, threads: 0, idle: 0, running: 0, stop: false }), Condvar::new())),
+            state: Arc::new((
+                Mutex::new(State { queue: BTreeMap::new(), len: 0, threads: 0, idle: 0, running: 0, stop: false }),
+                Condvar::new(),
+                Condvar::new(),
+            )),
         }
     }
 
@@ -52,7 +57,7 @@ impl Pool {
     }
 
     fn enqueue(&self, priority: i32, job: Job, front: bool) -> Result<(), &'static str> {
-        let (lock, cv) = &*self.state;
+        let (lock, work_cv, _) = &*self.state;
         let mut g = lock.lock().unwrap();
         if g.stop || g.len >= self.max_queue {
             return Err(QUEUE_FULL);
@@ -72,7 +77,7 @@ impl Pool {
         if !initial && g.len > g.idle && g.threads < self.max_threads.load(Ordering::SeqCst) {
             self.spawn_locked(&mut g);
         }
-        cv.notify_one();
+        work_cv.notify_one();
         Ok(())
     }
 
@@ -93,13 +98,13 @@ impl Pool {
     pub fn set_max_threads(&self, n: usize) {
         let n = n.clamp(1, 32);
         self.max_threads.store(n, Ordering::SeqCst);
-        let (lock, cv) = &*self.state;
+        let (lock, work_cv, _) = &*self.state;
         let mut g = lock.lock().unwrap();
         let mut want = g.len.saturating_sub(g.idle);
         while want > 0 && g.threads < n && self.spawn_locked(&mut g) {
             want -= 1;
         }
-        cv.notify_all();
+        work_cv.notify_all();
     }
 
     pub fn pending(&self) -> usize {
@@ -108,22 +113,24 @@ impl Pool {
 
     /// For a pool dedicated to one cancellable workload, release waiting jobs from the superseded request.
     pub fn discard_pending(&self) {
-        let (lock, cv) = &*self.state;
+        let (lock, _, idle_cv) = &*self.state;
         let mut state = lock.lock().unwrap();
         state.queue.clear();
         state.len = 0;
-        cv.notify_all();
+        if state.running == 0 {
+            idle_cv.notify_all();
+        }
     }
 
     pub fn shutdown(&self) {
-        let (lock, cv) = &*self.state;
-        lock.lock().unwrap().stop = true;
-        cv.notify_all();
+        let (lock, work_cv, _) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).stop = true;
+        work_cv.notify_all();
     }
 
     /// Wait until nothing is queued or running, or until `limit` passes. False when work was still going.
     pub fn wait_idle(&self, limit: Duration) -> bool {
-        let (lock, cv) = &*self.state;
+        let (lock, _, idle_cv) = &*self.state;
         let mut g = lock.lock().unwrap();
         let deadline = Instant::now() + limit;
         while g.len > 0 || g.running > 0 {
@@ -131,7 +138,7 @@ impl Pool {
             if now >= deadline {
                 return false;
             }
-            let (next, timeout) = cv.wait_timeout(g, deadline - now).unwrap();
+            let (next, timeout) = idle_cv.wait_timeout(g, deadline - now).unwrap();
             g = next;
             if timeout.timed_out() && (g.len > 0 || g.running > 0) {
                 return false;
@@ -141,18 +148,24 @@ impl Pool {
     }
 }
 
-fn worker(st: Arc<(Mutex<State>, Condvar)>, max: Arc<AtomicUsize>) {
-    let (lock, cv) = &*st;
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn worker(st: Arc<(Mutex<State>, Condvar, Condvar)>, max: Arc<AtomicUsize>) {
+    let (lock, work_cv, idle_cv) = &*st;
     loop {
         let job = {
-            let mut g = lock.lock().unwrap();
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 // A lowered limit is checked here, under the lock, before any job is taken: it covers a worker that just
                 // finished a job and one that was asleep. The limit is at least 1, so another worker always remains.
                 if g.threads > max.load(Ordering::SeqCst) {
                     g.threads -= 1;
                     if g.len > 0 {
-                        cv.notify_one(); // the wake-up that reached this worker was meant for a queued job
+                        work_cv.notify_one(); // the wake-up that reached this worker was meant for a queued job
                     }
                     return;
                 }
@@ -163,19 +176,22 @@ fn worker(st: Arc<(Mutex<State>, Condvar)>, max: Arc<AtomicUsize>) {
                     break Some(job);
                 }
                 if g.stop {
+                    g.threads = g.threads.saturating_sub(1);
                     break None;
                 }
                 g.idle += 1;
-                g = cv.wait(g).unwrap();
+                g = work_cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 g.idle -= 1;
             }
         };
         match job {
             Some(j) => {
                 let _ = catch_unwind(AssertUnwindSafe(j));
-                let mut g = lock.lock().unwrap();
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                 g.running = g.running.saturating_sub(1);
-                cv.notify_all();
+                if g.len == 0 && g.running == 0 {
+                    idle_cv.notify_all();
+                }
             }
             None => return,
         }

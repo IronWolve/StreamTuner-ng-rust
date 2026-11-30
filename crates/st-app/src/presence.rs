@@ -56,8 +56,13 @@ enum Item {
     Close,
 }
 
+struct QueueState {
+    item: Option<Item>,
+    closed: bool,
+}
+
 struct Queue {
-    item: Mutex<Option<Item>>,
+    state: Mutex<QueueState>,
     cv: Condvar,
 }
 
@@ -67,21 +72,31 @@ pub struct Presence {
     connector: Arc<Connector>,
     queue: Arc<Queue>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
-    closed: Mutex<bool>,
 }
 
 impl Presence {
     pub fn new(client_id: &str, connector: Connector) -> Presence {
-        Presence { client_id: client_id.trim().to_string(), connector: Arc::new(connector), queue: Arc::new(Queue { item: Mutex::new(None), cv: Condvar::new() }), thread: Mutex::new(None), closed: Mutex::new(false) }
+        Presence {
+            client_id: client_id.trim().to_string(),
+            connector: Arc::new(connector),
+            queue: Arc::new(Queue { state: Mutex::new(QueueState { item: None, closed: false }), cv: Condvar::new() }),
+            thread: Mutex::new(None),
+        }
     }
 
     fn submit(&self, item: Item) {
-        if *self.closed.lock().unwrap() && item != Item::Close || self.client_id.is_empty() {
+        if self.client_id.is_empty() {
             return;
         }
-        *self.queue.item.lock().unwrap() = Some(item);
-        self.queue.cv.notify_one();
-        let mut t = self.thread.lock().unwrap();
+        let mut t = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut q = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                return;
+            }
+            q.item = Some(item);
+            self.queue.cv.notify_one();
+        }
         if t.is_none() {
             let (q, c, id) = (self.queue.clone(), self.connector.clone(), self.client_id.clone());
             *t = std::thread::Builder::new().name("presence".into()).spawn(move || run(q, c, id)).ok();
@@ -97,16 +112,22 @@ impl Presence {
     }
 
     pub fn close(&self) {
-        let mut closed = self.closed.lock().unwrap();
-        if *closed {
+        let t = self.thread.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
             return;
         }
-        *closed = true;
-        drop(closed);
-        if self.thread.lock().unwrap().is_some() {
-            *self.queue.item.lock().unwrap() = Some(Item::Close);
+        q.closed = true;
+        if t.is_some() {
+            q.item = Some(Item::Close);
             self.queue.cv.notify_one();
         }
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -117,8 +138,8 @@ struct Live {
 fn connect(connector: &Connector, client_id: &str) -> std::io::Result<Live> {
     let mut ch = connector()?;
     ch.write_all(&frame(0, &json!({"v": 1, "client_id": client_id})))?;
-    let (_, reply) = read_frame(&mut *ch)?;
-    if reply.get("code").is_some() {
+    let (op, reply) = read_frame(&mut *ch)?;
+    if op == 2 || reply.get("code").is_some() {
         return Err(std::io::Error::other("Invalid Client ID"));
     }
     Ok(Live { ch })
@@ -126,11 +147,21 @@ fn connect(connector: &Connector, client_id: &str) -> std::io::Result<Live> {
 
 fn send(live: &mut Live, args: Value) -> std::io::Result<()> {
     live.ch.write_all(&frame(1, &json!({"cmd": "SET_ACTIVITY", "args": args, "nonce": nonce()})))?;
-    let (_, reply) = read_frame(&mut *live.ch)?;
-    if reply.get("evt").and_then(Value::as_str) == Some("ERROR") {
-        return Err(std::io::Error::other("presence rejected"));
+    for _ in 0..8 {
+        let (op, reply) = read_frame(&mut *live.ch)?;
+        match op {
+            1 => {
+                if reply.get("evt").and_then(Value::as_str) == Some("ERROR") {
+                    return Err(std::io::Error::other("presence rejected"));
+                }
+                return Ok(());
+            }
+            2 => return Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "presence closed by peer")),
+            3 => live.ch.write_all(&frame(4, &reply))?,
+            _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "unexpected presence opcode")),
+        }
     }
-    Ok(())
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "too many presence control frames"))
 }
 
 fn run(queue: Arc<Queue>, connector: Arc<Connector>, client_id: String) {
@@ -138,11 +169,11 @@ fn run(queue: Arc<Queue>, connector: Arc<Connector>, client_id: String) {
     let (mut live, mut started, mut last): (Option<Live>, Option<u64>, Option<(Option<String>, Option<String>, u64)>) = (None, None, None);
     loop {
         let item = {
-            let mut g = queue.item.lock().unwrap();
-            while g.is_none() {
-                g = queue.cv.wait(g).unwrap();
+            let mut g = queue.state.lock().unwrap_or_else(|e| e.into_inner());
+            while g.item.is_none() {
+                g = queue.cv.wait(g).unwrap_or_else(|e| e.into_inner());
             }
-            g.take().unwrap()
+            g.item.take().unwrap()
         };
         let closing = item == Item::Close;
         let result: std::io::Result<bool> = (|| {
@@ -223,10 +254,13 @@ impl Throttle {
     }
 
     /// Queue an action; returns what to write now (a clear, or an update when the window has passed).
-    pub fn queue(&mut self, action: Action, now: Instant) -> Option<Action> {
+    pub fn queue(&mut self, mut action: Action, now: Instant) -> Option<Action> {
         if action == Action::Clear {
             self.pending = None;
             return Some(Action::Clear);
+        }
+        if let (Some(Action::Update { reset: true, .. }), Action::Update { reset, .. }) = (&self.pending, &mut action) {
+            *reset = true;
         }
         self.pending = Some(action);
         self.due(now)
@@ -262,13 +296,22 @@ mod pipe;
 #[cfg(any(windows, test))]
 mod timed;
 
+#[cfg(any(unix, test))]
+fn unix_ipc_base(xdg_runtime_dir: Option<std::ffi::OsString>, tmpdir: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    xdg_runtime_dir
+        .filter(|v| !v.is_empty())
+        .or_else(|| tmpdir.filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+}
+
 /// The platform's IPC: a Unix socket in the runtime folder, or a named pipe on Windows.
 pub fn system_connector() -> Connector {
     Box::new(|| {
         #[cfg(unix)]
         {
             use std::os::unix::net::UnixStream;
-            let base = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from).or_else(|| std::env::var_os("TMPDIR").map(std::path::PathBuf::from)).unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+            let base = unix_ipc_base(std::env::var_os("XDG_RUNTIME_DIR"), std::env::var_os("TMPDIR"));
             for sub in [".", "snap.discord", "app/com.discordapp.Discord", "app/com.discordapp.DiscordCanary"] {
                 for i in 0..10 {
                     let path = base.join(sub).join(format!("discord-ipc-{i}"));

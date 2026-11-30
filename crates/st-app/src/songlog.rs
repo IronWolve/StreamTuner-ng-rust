@@ -39,12 +39,14 @@ pub struct SongEntry {
 impl SongEntry {
     /// `(artist, title)`: split at the first ` - `, en dash or em dash. A song without one has no artist.
     pub fn artist_title(&self) -> (&str, &str) {
-        for sep in [" - ", " \u{2013} ", " \u{2014} "] {
-            if let Some((a, t)) = self.song.split_once(sep) {
-                return (a.trim(), t.trim());
-            }
+        let best = [" - ", " \u{2013} ", " \u{2014} "]
+            .into_iter()
+            .filter_map(|sep| self.song.find(sep).map(|i| (i, sep.len())))
+            .min_by_key(|&(i, _)| i);
+        match best {
+            Some((i, len)) => (self.song[..i].trim(), self.song[i + len..].trim()),
+            None => ("", self.song.trim()),
         }
-        ("", self.song.trim())
     }
 }
 
@@ -309,7 +311,14 @@ fn load_file(root: &Path) -> Loaded {
     written().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     stuck().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     unread().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
-    let file = match std::fs::File::open(root.join(FILE)) {
+    let path = root.join(FILE);
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) if meta.file_type().is_symlink() => return cannot_read(root, &"song_history.json is a symlink"),
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::default(),
+        Err(e) => return cannot_read(root, &e),
+    }
+    let file = match std::fs::File::open(&path) {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::default(),
         Err(e) => return cannot_read(root, &e),
@@ -397,6 +406,214 @@ struct Found {
     original: bool,
 }
 
+/// Zero-copy borrowing serializer for one entry in `song_history.json`.
+struct WireSong<'a>(&'a SongEntry);
+
+impl serde::Serialize for WireSong<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("WireSong", 7)?;
+        s.serialize_field("song", &self.0.song)?;
+        s.serialize_field("station", &self.0.station)?;
+        s.serialize_field("source", &self.0.source)?;
+        s.serialize_field("cid", &self.0.cid)?;
+        s.serialize_field("url", &self.0.url)?;
+        s.serialize_field("lf", &self.0.listformat)?;
+        s.serialize_field("at", &self.0.at)?;
+        s.end()
+    }
+}
+
+enum SongField {
+    Song,
+    Station,
+    Source,
+    Cid,
+    Url,
+    Lf,
+    At,
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for SongField {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl serde::de::Visitor<'_> for V {
+            type Value = SongField;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a song entry field name")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "song" => SongField::Song,
+                    "station" => SongField::Station,
+                    "source" => SongField::Source,
+                    "cid" => SongField::Cid,
+                    "url" => SongField::Url,
+                    "lf" => SongField::Lf,
+                    "at" => SongField::At,
+                    _ => SongField::Other,
+                })
+            }
+        }
+        deserializer.deserialize_str(V)
+    }
+}
+
+/// Deserialize any valid JSON value, keeping only strings and discarding any other type.
+struct OptString(Option<String>);
+
+impl<'de> serde::Deserialize<'de> for OptString {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptString;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v.to_string())))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OptString(Some(v)))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptString(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptString(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// Deserialize any valid JSON value, keeping only integers that fit in `i64`.
+struct OptI64(Option<i64>);
+
+impl<'de> serde::Deserialize<'de> for OptI64 {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = OptI64;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OptI64(Some(v)))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OptI64(i64::try_from(v).ok()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptI64(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptI64(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OptI64(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+/// One element of a `song_history.json` array: valid objects with a non-empty `song` become `Some`, while non-objects
+/// and entries with a missing or empty `song` are silently skipped without building intermediate DOM maps.
+struct MaybeSongEntry(Option<SongEntry>);
+
+impl<'de> serde::Deserialize<'de> for MaybeSongEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = MaybeSongEntry;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a song history element")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let (mut song, mut station, mut source, mut cid, mut url, mut listformat, mut at) =
+                    (String::new(), String::new(), String::new(), String::new(), String::new(), String::new(), 0i64);
+                while let Some(key) = map.next_key::<SongField>()? {
+                    match key {
+                        SongField::Song => song = map.next_value::<OptString>()?.0.unwrap_or_default(),
+                        SongField::Station => station = map.next_value::<OptString>()?.0.unwrap_or_default(),
+                        SongField::Source => source = map.next_value::<OptString>()?.0.unwrap_or_default(),
+                        SongField::Cid => cid = map.next_value::<OptString>()?.0.unwrap_or_default(),
+                        SongField::Url => url = map.next_value::<OptString>()?.0.unwrap_or_default(),
+                        SongField::Lf => listformat = map.next_value::<OptString>()?.0.unwrap_or_default(),
+                        SongField::At => at = map.next_value::<OptI64>()?.0.unwrap_or(0),
+                        SongField::Other => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(MaybeSongEntry((!song.is_empty()).then_some(SongEntry { song, station, source, cid, url, listformat, at })))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(MaybeSongEntry(None))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(MaybeSongEntry(None))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(MaybeSongEntry(None))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(MaybeSongEntry(None))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(MaybeSongEntry(None))
+            }
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybeSongEntry(None))
+            }
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(MaybeSongEntry(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(MaybeSongEntry(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
 struct HistoryVisitor;
 
 impl<'de> serde::de::Visitor<'de> for HistoryVisitor {
@@ -423,11 +640,9 @@ impl<'de> serde::de::Visitor<'de> for HistoryVisitor {
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let mut entries = Vec::new();
-        while let Some(entry) = seq.next_element::<Value>()? {
-            let Some(o) = entry.as_object() else { continue };
-            let song = text(o, "song");
-            if !song.is_empty() {
-                entries.push(SongEntry { song, station: text(o, "station"), source: text(o, "source"), cid: text(o, "cid"), url: text(o, "url"), listformat: text(o, "lf"), at: o.get("at").and_then(Value::as_i64).unwrap_or(0) });
+        while let Some(MaybeSongEntry(entry)) = seq.next_element::<MaybeSongEntry>()? {
+            if let Some(entry) = entry {
+                entries.push(entry);
             }
         }
         entries.reverse();
@@ -486,8 +701,7 @@ fn write_list<E: Borrow<SongEntry>>(target: &Path, entries: &[E]) -> std::io::Re
             if index != 0 {
                 out.write_all(b",")?;
             }
-            let entry = json!({ "song": e.song, "station": e.station, "source": e.source, "cid": e.cid, "url": e.url, "lf": e.listformat, "at": e.at });
-            serde_json::to_writer(&mut out, &entry).map_err(|e| StoreError::msg(e.to_string()))?;
+            serde_json::to_writer(&mut out, &WireSong(e)).map_err(|e| StoreError::msg(e.to_string()))?;
         }
         out.write_all(b"]")?;
         Ok(out.flush()?)

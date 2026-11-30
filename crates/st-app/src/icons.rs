@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime};
 pub const ICON_PX: u32 = 64;
 pub const FULL_PX: u32 = 1024;
 pub const MAX_ICON_BYTES: u64 = 16 << 20;
+pub const MAX_ICON_EDGE: u32 = 4096;
 pub const MAX_PIXELS: u64 = 16_000_000;
+const MAX_DECODE_ALLOC: u64 = 32 << 20;
 pub const CACHE_BYTES: u64 = 128 << 20;
 pub const CACHE_FILES: usize = 4096;
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
@@ -55,26 +57,114 @@ fn is_svg(data: &[u8]) -> bool {
     data.starts_with(b"<svg") || data.starts_with(b"<?xml")
 }
 
+fn icon_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_ICON_EDGE);
+    limits.max_image_height = Some(MAX_ICON_EDGE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits
+}
+
+/// Validate an ICO directory before decoding and, when the selected entry is an embedded PNG, return its byte slice so
+/// it is decoded directly under strict decoder limits rather than through the container's unbounded PNG path.
+fn inspect_ico(data: &[u8]) -> Option<Option<&[u8]>> {
+    let count = usize::from(u16::from_le_bytes([*data.get(4)?, *data.get(5)?]));
+    if count == 0 {
+        return None;
+    }
+    let dir_end = 6usize.checked_add(count.checked_mul(16)?)?;
+    if dir_end > data.len() {
+        return None;
+    }
+    let read_entry = |i: usize| -> Option<(u32, u32, u16, u32, u32)> {
+        let off = 6 + 16 * i;
+        let w = match data[off] {
+            0 => 256u32,
+            n => u32::from(n),
+        };
+        let h = match data[off + 1] {
+            0 => 256u32,
+            n => u32::from(n),
+        };
+        let planes = u16::from_le_bytes([data[off + 4], data[off + 5]]);
+        let bpp = u16::from_le_bytes([data[off + 6], data[off + 7]]);
+        if planes > 256 || bpp > 256 {
+            return None;
+        }
+        let len = u32::from_le_bytes([data[off + 8], data[off + 9], data[off + 10], data[off + 11]]);
+        let offset = u32::from_le_bytes([data[off + 12], data[off + 13], data[off + 14], data[off + 15]]);
+        Some((w, h, bpp, len, offset))
+    };
+    let mut best = read_entry(count - 1)?;
+    let mut best_score = (best.2, best.0 * best.1);
+    for i in 0..count - 1 {
+        let entry = read_entry(i)?;
+        let score = (entry.2, entry.0 * entry.1);
+        if score > best_score {
+            best = entry;
+            best_score = score;
+        }
+    }
+    let start = usize::try_from(best.4).ok()?;
+    let len = usize::try_from(best.3).ok()?;
+    let end = start.checked_add(len)?;
+    let slice = data.get(start..end)?;
+    if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(Some(slice));
+    }
+    let dib = u32::from_le_bytes(slice.get(0..4)?.try_into().ok()?);
+    let (w, h) = if dib == 12 {
+        let w = u32::from(u16::from_le_bytes([*slice.get(4)?, *slice.get(5)?]));
+        let h = u32::from(u16::from_le_bytes([*slice.get(6)?, *slice.get(7)?])) / 2;
+        (w, h)
+    } else if matches!(dib, 40 | 52 | 56 | 108 | 124) {
+        let w = i32::from_le_bytes(slice.get(4..8)?.try_into().ok()?);
+        let h = i32::from_le_bytes(slice.get(8..12)?.try_into().ok()?);
+        if w <= 0 || h == i32::MIN {
+            return None;
+        }
+        (w as u32, h.unsigned_abs() / 2)
+    } else {
+        return None;
+    };
+    if w == 0 || h == 0 || w > MAX_ICON_EDGE || h > MAX_ICON_EDGE || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return None;
+    }
+    Some(None)
+}
+
 /// Raw network bytes reach an image decoder only here; the cache never holds the original bytes, only a re-encoded
 /// PNG at most 64 px (1024 px in full mode) on its longer edge. Small images are scaled up to the edge as well.
 pub fn decode_icon(data: &[u8], small: bool) -> Option<Vec<u8>> {
     if data.is_empty() || data.len() as u64 > MAX_ICON_BYTES || is_svg(data) {
         return None;
     }
-    let reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
-    let (w, h) = reader.into_dimensions().ok()?;
-    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+    let limits = icon_limits();
+    let img = if data.starts_with(b"\x00\x00\x01\x00") {
+        let mut reader = match inspect_ico(data)? {
+            Some(png_slice) => image::ImageReader::with_format(std::io::Cursor::new(png_slice), image::ImageFormat::Png),
+            None => image::ImageReader::with_format(std::io::Cursor::new(data), image::ImageFormat::Ico),
+        };
+        reader.limits(limits);
+        reader.decode().ok()?
+    } else {
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
+        reader.limits(limits);
+        reader.decode().ok()?
+    };
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 || w > MAX_ICON_EDGE || h > MAX_ICON_EDGE || u64::from(w) * u64::from(h) > MAX_PIXELS {
         return None;
     }
-    let img = image::load_from_memory(data).ok()?;
     let edge = if small { ICON_PX } else { FULL_PX };
-    let scaled = img.resize(edge, edge, FilterType::CatmullRom);
+    let img8 = image::DynamicImage::ImageRgba8(img.into_rgba8());
+    let scaled = img8.resize(edge, edge, FilterType::CatmullRom);
     let mut out = Vec::new();
     scaled.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
     Some(out)
 }
 
-/// `max(width, height)` read from the header of PNG, GIF, ICO or JPEG bytes; 0 when it cannot be told.
+/// `max(width, height)` read from the header of PNG, GIF, ICO, WebP, BMP or JPEG bytes; 0 when it cannot be told.
 pub fn img_size(d: &[u8]) -> u32 {
     let be32 = |i: usize| d.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
     if d.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -100,20 +190,85 @@ pub fn img_size(d: &[u8]) -> u32 {
         }
         return best;
     }
-    if d.starts_with(b"\xff\xd8") {
-        let mut i = 2usize;
-        while i + 9 < d.len() {
-            if d[i] != 0xFF {
-                i += 1;
-                continue;
+    if d.len() >= 16 && &d[0..4] == b"RIFF" && &d[8..12] == b"WEBP" {
+        match &d[12..16] {
+            b"VP8 " if d.len() >= 30 && (d[20] & 1) == 0 && &d[23..26] == [0x9d, 0x01, 0x2a] => {
+                let w = u32::from(u16::from_le_bytes([d[26], d[27]]) & 0x3FFF);
+                let h = u32::from(u16::from_le_bytes([d[28], d[29]]) & 0x3FFF);
+                return if w > 0 && h > 0 { w.max(h) } else { 0 };
             }
-            let mk = d[i + 1];
-            if (0xC0..=0xCF).contains(&mk) && ![0xC4, 0xC8, 0xCC].contains(&mk) {
-                let h = u32::from(u16::from_be_bytes([d[i + 5], d[i + 6]]));
-                let w = u32::from(u16::from_be_bytes([d[i + 7], d[i + 8]]));
+            b"VP8L" if d.len() >= 25 && d[20] == 0x2f => {
+                let bits = u32::from_le_bytes([d[21], d[22], d[23], d[24]]);
+                if bits >> 29 == 0 {
+                    let w = (bits & 0x3FFF) + 1;
+                    let h = ((bits >> 14) & 0x3FFF) + 1;
+                    return w.max(h);
+                }
+                return 0;
+            }
+            b"VP8X" if d.len() >= 30 => {
+                let w = 1 + (u32::from(d[24]) | (u32::from(d[25]) << 8) | (u32::from(d[26]) << 16));
+                let h = 1 + (u32::from(d[27]) | (u32::from(d[28]) << 8) | (u32::from(d[29]) << 16));
                 return w.max(h);
             }
-            i += 2 + usize::from(u16::from_be_bytes([d[i + 2], d[i + 3]]));
+            _ => return 0,
+        }
+    }
+    if d.starts_with(b"BM") {
+        let Some(dib) = d.get(14..18).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) else { return 0 };
+        if dib == 12 {
+            return match (d.get(18..20), d.get(20..22)) {
+                (Some(w), Some(h)) => u32::from(u16::from_le_bytes([w[0], w[1]])).max(u32::from(u16::from_le_bytes([h[0], h[1]]))),
+                _ => 0,
+            };
+        }
+        if dib >= 40 {
+            let (Some(wb), Some(hb)) = (d.get(18..22), d.get(22..26)) else { return 0 };
+            let w = i32::from_le_bytes([wb[0], wb[1], wb[2], wb[3]]);
+            let h = i32::from_le_bytes([hb[0], hb[1], hb[2], hb[3]]);
+            if w <= 0 || h == 0 || h == i32::MIN {
+                return 0;
+            }
+            return (w as u32).max(h.unsigned_abs());
+        }
+        return 0;
+    }
+    if d.starts_with(b"\xff\xd8") {
+        let mut i = 2usize;
+        while i < d.len() {
+            if d[i] != 0xFF {
+                return 0;
+            }
+            while i < d.len() && d[i] == 0xFF {
+                i += 1;
+            }
+            if i >= d.len() {
+                return 0;
+            }
+            let mk = d[i];
+            i += 1;
+            if mk == 0xD9 || mk == 0xDA {
+                return 0;
+            }
+            if mk == 0x00 || mk == 0x01 || (0xD0..=0xD8).contains(&mk) {
+                continue;
+            }
+            let Some(len_bytes) = d.get(i..i + 2) else { return 0 };
+            let seg_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+            if seg_len < 2 {
+                return 0;
+            }
+            if (0xC0..=0xCF).contains(&mk) && !matches!(mk, 0xC4 | 0xC8 | 0xCC) {
+                if seg_len < 7 {
+                    return 0;
+                }
+                let Some(sof) = d.get(i..i + 7) else { return 0 };
+                let h = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
+                let w = u32::from(u16::from_be_bytes([sof[5], sof[6]]));
+                return w.max(h);
+            }
+            let Some(next) = i.checked_add(seg_len) else { return 0 };
+            i = next;
         }
     }
     0
@@ -433,9 +588,8 @@ impl IconStore {
         let mut server = url.to_string();
         if url.contains(".pls") || url.contains(".m3u") || url.contains("tunein-station") {
             let Some(txt) = self.get_html(url, cancel) else { return String::new() };
-            let first = Regex::new(r"File\d+=(\S+)").ok().and_then(|r| r.captures(&txt).map(|c| c[1].to_string())).or_else(|| Regex::new(r"https?://\S+").ok().and_then(|r| r.find(&txt).map(|m| m.as_str().to_string())));
-            match first {
-                Some(s) => server = s.trim().to_string(),
+            match crate::songs::first_stream(&txt) {
+                Some(s) => server = s,
                 None => return String::new(),
             }
         }

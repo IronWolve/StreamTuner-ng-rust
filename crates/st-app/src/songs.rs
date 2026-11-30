@@ -7,11 +7,17 @@ use st_net::{CancelToken, HttpService, RequestOptions, StopWhen, STREAM_UA};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A larger block interval is not a title stream.
+/// Smaller or larger block intervals are not real title streams.
+const MIN_METAINT: usize = 8;
 const MAX_METAINT: usize = 256 * 1024;
 
 fn metaint(headers: &[(String, String)]) -> usize {
-    headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("icy-metaint")).and_then(|(_, v)| v.trim().parse().ok()).filter(|step| *step <= MAX_METAINT).unwrap_or(0)
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("icy-metaint"))
+        .and_then(|(_, v)| v.trim().parse().ok())
+        .filter(|step| (MIN_METAINT..=MAX_METAINT).contains(step))
+        .unwrap_or(0)
 }
 
 /// The metadata blocks of a stream body, in order: each `Some` is a non-empty block that has arrived whole. The walk
@@ -51,11 +57,21 @@ pub fn parse_stream_title(step: usize, body: &[u8]) -> Option<String> {
 /// The cleaned title of one metadata block: UTF-8 text, else each byte as one character (older servers), with the
 /// same cleaning as a title of the station that plays. `None` when the block has no title or an empty one.
 fn block_title(block: &[u8]) -> Option<String> {
+    const TAG: &[u8] = b"StreamTitle='";
+    if block.is_empty() {
+        return None;
+    }
     let end = block.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
+    if end < TAG.len() {
+        return None;
+    }
     let block = &block[..end];
-    let text = match std::str::from_utf8(block) {
-        Ok(text) => text.to_string(),
-        Err(_) => block.iter().map(|b| *b as char).collect(),
+    if !block.windows(TAG.len()).any(|w| w == TAG) {
+        return None;
+    }
+    let text: std::borrow::Cow<'_, str> = match std::str::from_utf8(block) {
+        Ok(text) => std::borrow::Cow::Borrowed(text),
+        Err(_) => std::borrow::Cow::Owned(block.iter().map(|b| *b as char).collect()),
     };
     let rest = &text[text.find("StreamTitle='")? + "StreamTitle='".len()..];
     // up to the first quote that is followed by a semicolon, else up to the last quote
@@ -67,7 +83,7 @@ fn block_title(block: &[u8]) -> Option<String> {
 
 /// The first stream address inside a playlist's text: a `FileN=` entry, else the `href` of a `<ref>` element, else a
 /// line that is an address. An address in a title, a comment or another element is not one.
-fn first_stream(text: &str) -> Option<String> {
+pub(crate) fn first_stream(text: &str) -> Option<String> {
     file_entry(text).or_else(|| ref_href(text)).or_else(|| address_line(text)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
@@ -89,12 +105,18 @@ fn ref_href(text: &str) -> Option<&str> {
     let mut from = 0;
     while let Some(found) = lower[from..].find("<ref") {
         let start = from + found + "<ref".len();
+        if !lower.as_bytes().get(start).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+            from = start;
+            continue;
+        }
         let end = lower[start..].find('>').map_or(lower.len(), |e| start + e);
-        if let Some(value) = href_value(&lower[start..end]) {
+        if let Some((value, quote)) = href_value(&lower[start..end]) {
             let at = start + value;
-            let stop = text[at..].find(['"', '\'']).map_or(text.len(), |e| at + e);
-            if stop > at {
-                return Some(&text[at..stop]);
+            if let Some(rel_stop) = text[at..end].find(quote) {
+                let stop = at + rel_stop;
+                if stop > at {
+                    return Some(&text[at..stop]);
+                }
             }
         }
         from = start;
@@ -102,16 +124,16 @@ fn ref_href(text: &str) -> Option<&str> {
     None
 }
 
-/// Where the value of the first `href="` (or `href='`) inside an element's text begins.
-fn href_value(tag: &str) -> Option<usize> {
+/// Where the value of the first `href="` (or `href='`) inside an element's text begins, and its opening quote.
+fn href_value(tag: &str) -> Option<(usize, char)> {
     let mut from = 0;
     while let Some(found) = tag[from..].find("href") {
         let at = from + found;
         let own_word = tag[..at].chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_');
         let after = tag[at + 4..].trim_start();
         if let Some(value) = after.strip_prefix('=').map(str::trim_start).filter(|_| own_word) {
-            if value.starts_with(['"', '\'']) {
-                return Some(tag.len() - value.len() + 1);
+            if let Some(quote @ ('"' | '\'')) = value.chars().next() {
+                return Some((tag.len() - value.len() + 1, quote));
             }
         }
         from = at + 4;

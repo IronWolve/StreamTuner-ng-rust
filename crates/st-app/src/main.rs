@@ -5,7 +5,6 @@
 use st_app::cli::{self, Command};
 use st_core::identity;
 use st_store::paths::{self, Env, Platform};
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 /// A startup failure: to the console when there is one, and in a message box when the app was started from Explorer.
@@ -39,7 +38,12 @@ mod winio {
     pub fn attach_parent_console() {
         // SAFETY: plain console calls with valid constants; the opened console file is kept for the life of the process
         unsafe {
+            let err_h = GetStdHandle(STD_ERROR_HANDLE);
+            let has_stderr = !err_h.is_null() && err_h != INVALID_HANDLE_VALUE;
             if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+                if has_stderr {
+                    CONSOLE.store(true, Ordering::SeqCst);
+                }
                 return;
             }
             CONSOLE.store(true, Ordering::SeqCst);
@@ -84,7 +88,7 @@ fn main() -> ExitCode {
     };
     st_app::bootstrap::set_null_audio(options.null_audio);
     st_app::desktop::set_tray_menu_demo(options.tray_menu_demo);
-    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map(paths::plain_path).unwrap_or_else(|_| PathBuf::from("."));
+    let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map(paths::plain_path).unwrap_or_default();
     let loc = match paths::resolve(options.data.as_deref(), &exe, &Env::from_process(), Platform::current()) {
         Ok(l) => l,
         Err(e) => return fail_start(&e.to_string(), e.exit_code() as u8),
@@ -110,13 +114,14 @@ fn install_panic_hook(root: &std::path::Path) {
     let path = dir.join("panic.log");
     std::panic::set_hook(Box::new(move |info| {
         let line = format!("{} panic: {info}\n", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
+        let redacted = redact(&line);
         if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
             let _ = std::fs::rename(&path, dir.join("panic.1.log"));
         }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = f.write_all(redact(&line).as_bytes());
+            let _ = f.write_all(redacted.as_bytes());
         }
-        eprintln!("{}", redact(&line));
+        let _ = std::io::stderr().write_all(redacted.as_bytes());
     }));
 }
 
