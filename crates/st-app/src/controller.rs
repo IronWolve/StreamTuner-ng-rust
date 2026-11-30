@@ -3278,8 +3278,16 @@ impl Controller {
         self.cancel_for_shutdown();
         self.d.player.shutdown();
         if self.song_rev > 0 {
+            // the saved list may still be on its way (or could not be read): the songs heard are added to it, never
+            // written in its place
+            if self.history_loading || self.history_unread {
+                let _ = self.cache.wait_idle(Duration::from_secs(5));
+                self.take_history(crate::songlog::load(self.d.files.root()));
+            }
             // the last song heard must not depend on a background job finishing before the process ends
-            let _ = crate::songlog::save(self.d.files.root(), &self.song_history.snapshot(), self.song_rev);
+            if !self.history_unread {
+                let _ = crate::songlog::save(self.d.files.root(), &self.song_history.snapshot(), self.song_rev);
+            }
         }
         self.d.files.retry_failed();
         self.d.files.flush(Duration::from_secs(5));
