@@ -388,11 +388,9 @@ impl Controller {
         self.sync_discord(false);
         let state = if original.genre.is_empty() { "Internet radio".to_string() } else { original.genre.clone() };
         self.discord_queue(DiscordAction::Update { details: original.title.clone(), state, reset: true });
-        if self.view.current_category.as_deref() == Some("History") && self.view.current_service.as_deref() == Some(FAVORITES) {
+        if !self.view.in_search && self.view.current_category.as_deref() == Some("History") && self.view.current_service.as_deref() == Some(FAVORITES) {
             // History refreshes on play
-            let rows = self.d.bookmarks.list("History", None);
-            self.view.rows = Arc::new(rows);
-            self.view.rows_rev += 1;
+            self.show_bookmarks("History");
         }
     }
 

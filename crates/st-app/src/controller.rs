@@ -182,6 +182,8 @@ struct AllSearch {
     rows: Vec<Row>,
     /// When the window was last given `rows`.
     last_publish: Instant,
+    /// `view.rows_rev` of the list this search last put on screen: another revision means that list was replaced.
+    shown_rev: u64,
     capped: bool,
 }
 
@@ -1333,7 +1335,7 @@ impl Controller {
         self.view.can_cancel = true;
         self.view.notice = msg.clone();
         self.set_status(&msg, false, None);
-        self.all = Some(AllSearch { view: self.view_gen, query: query.to_string(), cancel, pending: ids.clone(), failures: Vec::new(), seen: HashSet::new(), rows: Vec::new(), last_publish: Instant::now(), capped: false });
+        self.all = Some(AllSearch { view: self.view_gen, query: query.to_string(), cancel, pending: ids.clone(), failures: Vec::new(), seen: HashSet::new(), rows: Vec::new(), last_publish: Instant::now(), shown_rev: self.view.rows_rev, capped: false });
         for cid in ids {
             self.spawn_all_pages(&cid);
         }
@@ -1490,18 +1492,23 @@ impl Controller {
         self.set_status(&text, false, None);
     }
 
-    /// Give the window the all-sources results so far. They only ever grow at the end, so the table extends its list.
+    /// Give the window the all-sources results so far. They only ever grow at the end, so the table extends its list,
+    /// unless something else changed the list on screen meanwhile (a row removed): then it is rebuilt.
     fn publish_all_rows(&mut self) {
         let Some(a) = self.all.as_mut() else { return };
         let base = self.view.rows.len();
+        let extends = a.shown_rev == self.view.rows_rev;
         let chained = self.view.rows_append_rev == self.view.rows_rev && self.view.rows_rev > self.pump_rows_rev;
         self.view.rows = Arc::new(if a.pending.is_empty() { std::mem::take(&mut a.rows) } else { a.rows.clone() });
         a.last_publish = Instant::now();
-        if !chained {
-            self.view.rows_append_base = base;
-        }
         self.view.rows_rev += 1;
-        self.view.rows_append_rev = self.view.rows_rev;
+        a.shown_rev = self.view.rows_rev;
+        if extends {
+            if !chained {
+                self.view.rows_append_base = base;
+            }
+            self.view.rows_append_rev = self.view.rows_rev;
+        }
     }
 
     /// Retry re-runs only the failed services of an all-sources search (re-enabling auto-disabled ones).
@@ -1998,6 +2005,7 @@ impl Controller {
             if unchanged {
                 self.set_status(&format!("{cat}: up to date ({} stations)", n(arc.len())), false, Some(5));
             } else {
+                self.drop_old_titles();
                 self.view.rows = arc.clone();
                 self.view.rows_rev += 1;
                 self.set_status(&format!("{cat}: refreshed ({} stations)", n(arc.len())), false, Some(5));
@@ -2439,6 +2447,7 @@ impl Controller {
             .is_some_and(|cat| search.is_none() && self.view.current_category.as_deref() == Some(cat.as_str()));
         let final_rows: Arc<Vec<Row>> = if retain && ok && !incomplete {
             let v = Arc::new(std::mem::take(&mut self.retain_buf));
+            self.drop_old_titles();
             if !derived {
                 self.view.rows = v.clone();
                 self.view.rows_rev += 1;
@@ -2703,6 +2712,21 @@ impl Controller {
 
     // ------------------------------------------------------------------ favorites, local
 
+    /// Rebuild a bookmark list on screen, with the songs F5 found.
+    pub(super) fn show_bookmarks(&mut self, cat: &str) {
+        let mut rows = self.d.bookmarks.list(cat, None);
+        self.overlay_songs(&mut rows);
+        self.view.rows = Arc::new(rows);
+        self.view.rows_rev += 1;
+    }
+
+    /// Fresh rows say what is playing now: titles laid over the old ones go, except the playing station's.
+    fn drop_old_titles(&mut self) {
+        let keep = self.view.playing.as_ref().map(|p| p.row.url.clone());
+        self.view.live_titles.retain(|url, _| Some(url) == keep.as_ref());
+        self.view.row_patch.retain(|(url, _)| Some(url) == keep.as_ref());
+    }
+
     pub fn is_favorite(&self, url: &str) -> bool {
         self.d.bookmarks.is_favorite(url)
     }
@@ -2714,12 +2738,11 @@ impl Controller {
         }
         match self.d.bookmarks.toggle(&r) {
             Ok(now) => {
-                let in_favs = self.view.current_service.as_deref() == Some(FAVORITES) && self.view.current_category.as_deref() == Some("Favorites");
+                // search results stay: only the Favorites list itself loses the row
+                let in_favs = !self.view.in_search && self.view.current_service.as_deref() == Some(FAVORITES) && self.view.current_category.as_deref() == Some("Favorites");
                 if !now && in_favs {
                     if !self.drop_row_in_place(&row.url) {
-                        let rows = self.d.bookmarks.list("Favorites", None);
-                        self.view.rows = Arc::new(rows);
-                        self.view.rows_rev += 1;
+                        self.show_bookmarks("Favorites");
                     }
                     self.set_status(&format!("Removed from Favorites: {}", row.title), false, Some(3));
                 } else if now {
