@@ -111,17 +111,20 @@ pub fn heat_table() -> [[u8; 3]; 256] {
     t
 }
 
-/// The scrolling heat map: one column per tick, newest on the right.
+/// The scrolling heat map: one column per 33 ms, newest on the right.
 pub struct LevelHistory {
     cols: VecDeque<[[u8; 3]; HISTORY_ROWS]>,
     table: [[u8; 3]; 256],
     t: u32,
     idle_cols: usize,
+    /// Time passed that has not made a whole column yet, in ticks.
+    due: f32,
 }
 
 impl Default for LevelHistory {
     fn default() -> Self {
-        LevelHistory { cols: VecDeque::new(), table: heat_table(), t: 0, idle_cols: 0 }
+        // an empty picture is already black: there is nothing to fade out
+        LevelHistory { cols: VecDeque::new(), table: heat_table(), t: 0, idle_cols: HISTORY_COLS, due: 0.0 }
     }
 }
 
@@ -174,6 +177,19 @@ impl LevelHistory {
         }
     }
 
+    /// `ticks` of 33 ms have passed (the window may step at another rate): one column for each whole one, a few at
+    /// most after a stall. True when the picture changed.
+    pub fn advance(&mut self, ticks: f32, levels: Option<([f32; 2], [f32; 2])>) -> bool {
+        self.due += ticks.clamp(0.0, 8.0);
+        let mut changed = false;
+        // the margin keeps a sum such as 0.9999999 from losing a column
+        while self.due >= 0.999 {
+            self.due -= 1.0;
+            changed |= self.step(levels);
+        }
+        changed
+    }
+
     /// Playing without levels: a black column per tick until 256 have passed; false once nothing changes any more.
     pub fn idle(&mut self) -> bool {
         self.t += 1;
@@ -187,7 +203,8 @@ impl LevelHistory {
 
     pub fn reset(&mut self) {
         self.cols.clear();
-        self.idle_cols = 0;
+        self.idle_cols = HISTORY_COLS;
+        self.due = 0.0;
     }
 
     /// BGRA pixels of the newest `cols` columns (missing older ones black), `cols` x 40, row-major from the top.

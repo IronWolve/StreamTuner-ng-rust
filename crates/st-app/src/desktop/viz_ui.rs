@@ -43,8 +43,8 @@ impl RootView {
         let scale = now.duration_since(self.viz_last).as_secs_f32() * 1000.0 / TICK_MS;
         self.viz_last = now;
         let (vu_moved, moved) = match self.app.controller.view.levels {
-            Some(l) => (self.vu.update([l[0], l[1]], [l[2], l[3]], scale), self.hist.step(Some(([l[0], l[1]], [l[2], l[3]])))),
-            None => (self.vu.idle(scale), self.hist.step(None)),
+            Some(l) => (self.vu.update([l[0], l[1]], [l[2], l[3]], scale), self.hist.advance(scale, Some(([l[0], l[1]], [l[2], l[3]])))),
+            None => (self.vu.idle(scale), self.hist.advance(scale, None)),
         };
         if mode != "spectrogram" {
             // the picture is not shown now; free it so a later switch back cannot show an old one
@@ -60,8 +60,8 @@ impl RootView {
         // a new picture only when the history moved; the step that finishes the fade is the last one that moves,
         // so the black picture it builds is drawn, and the ticks after it build and repaint nothing
         if moved {
-            let n = (self.viz_width.round() as usize).clamp(1, HISTORY_COLS);
-            if let Some(img) = st_ui::bgra_image(n as u32, HISTORY_ROWS as u32, self.hist.bgra(n)) {
+            // all 256 columns, stretched to the width of the widget: widening magnifies, the time span stays
+            if let Some(img) = st_ui::bgra_image(HISTORY_COLS as u32, HISTORY_ROWS as u32, self.hist.bgra(HISTORY_COLS)) {
                 if let Some(old) = self.hist_img.replace(img) {
                     cx.drop_image(old, Some(window));
                 }
