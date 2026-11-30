@@ -527,6 +527,11 @@ impl Files {
         }
     }
 
+    /// Add to the save errors a failure of a write this engine did not make itself (a station list cache).
+    pub fn record_error(&self, message: String) {
+        self.shared.inner.lock().unwrap().errors.push(message);
+    }
+
     /// Take the accumulated save errors (the 1 s status poll shows them).
     pub fn drain_errors(&self) -> Vec<String> {
         std::mem::take(&mut self.shared.inner.lock().unwrap().errors)

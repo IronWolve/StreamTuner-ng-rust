@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CATEGORIES_KEY: &str = "__categories__";
+/// The refusal of a write that started before the cache was cleared; not a failure to report.
+pub const CLEARED: &str = "Cache was cleared";
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Payload {
@@ -166,7 +168,7 @@ impl DiskCache {
         }, &mut || {
             let current = self.revision.lock().unwrap();
             if *current != revision {
-                return Err(StoreError::msg("Cache was cleared"));
+                return Err(StoreError::msg(CLEARED));
             }
             if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
@@ -259,7 +261,7 @@ impl DiskCache {
             let _ = atomic_write(&path, text.as_bytes(), false, &mut || {
                 let current = self.revision.lock().unwrap();
                 if *current != revision {
-                    return Err(StoreError::msg("Cache was cleared"));
+                    return Err(StoreError::msg(CLEARED));
                 }
                 commit = Some(current);
                 Ok(())

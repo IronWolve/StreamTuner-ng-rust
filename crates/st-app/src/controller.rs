@@ -2071,18 +2071,20 @@ impl Controller {
     }
 
     fn save_categories(&self, cid: String, names: Vec<String>) {
-        let disk = self.d.disk.clone();
+        let (disk, files) = (self.d.disk.clone(), self.d.files.clone());
         let revision = disk.revision();
         let _ = self.cache.submit(1, move || {
-            let _ = disk.save_at(&cid, CATEGORIES_KEY, &Payload::Categories(names), revision);
+            let saved = disk.save_at(&cid, CATEGORIES_KEY, &Payload::Categories(names), revision);
+            note_cache_save(&files, &cid, saved);
         });
     }
 
     fn save_station_rows(&self, cid: String, cat: String, rows: Arc<Vec<Row>>) {
-        let disk = self.d.disk.clone();
+        let (disk, files) = (self.d.disk.clone(), self.d.files.clone());
         let revision = disk.revision();
         let _ = self.cache.submit(1, move || {
-            let _ = disk.save_rows_at(&cid, &cat, &rows, revision);
+            let saved = disk.save_rows_at(&cid, &cat, &rows, revision);
+            note_cache_save(&files, &cid, saved);
         });
     }
 
@@ -3310,6 +3312,17 @@ impl Controller {
     #[doc(hidden)]
     pub fn cache_pool_submit(&self, job: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
         self.cache.submit(0, job)
+    }
+}
+
+/// A list that could not be cached is said with the other save failures (plan 6.3, A-183). A write refused because
+/// the cache was cleared meanwhile is not one.
+fn note_cache_save(files: &st_store::files::Files, cid: &str, saved: st_store::Result<()>) {
+    if let Err(e) = saved {
+        let why = e.to_string();
+        if why != st_store::cache::CLEARED {
+            files.record_error(format!("Cache save for {cid} failed: {why}"));
+        }
     }
 }
 
