@@ -247,7 +247,7 @@ impl Default for IHeart {
 impl Provider for IHeart {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "iHeartRadio");
-        m.set_fields(&["genre", "country", "description"]);
+        m.set_fields(&["genre", "country", "description", "homepage"]);
         m.description = "iHeartRadio \u{2014} official US AM/FM broadcast stations.".into();
         m.homepage = "https://www.iheart.com/".into();
         m.priority = Priority::Standard;

@@ -258,7 +258,7 @@ impl RootView {
         let Some(cid) = self.app.controller.view.current_service.clone() else { return };
         let meta = self.app.controller.deps().host.meta(&cid);
         let title = meta.as_ref().map(|m| m.title.clone()).unwrap_or_default();
-        let extras = meta.map(|m| m.extra_columns).unwrap_or_default();
+        let extras = self.feed_extras();
         let saved = self.field_filters.get(&cid).cloned().unwrap_or_default();
         let offered: Vec<String> = self.field_choices(cx).into_iter().map(|(k, _, _)| k).collect();
         let me = cx.entity();

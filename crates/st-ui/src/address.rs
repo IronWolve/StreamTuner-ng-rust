@@ -13,6 +13,21 @@ pub fn set_provider(f: AddressFn) {
     *PROVIDER.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
 
+/// The name of the service a row came from, as the window knows the services.
+pub type SourceFn = Arc<dyn Fn(&st_core::Row) -> String + Send + Sync>;
+
+static SOURCE: RwLock<Option<SourceFn>> = RwLock::new(None);
+
+pub fn set_source_provider(f: SourceFn) {
+    *SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+/// The text of the Source column.
+pub fn source_of(row: &st_core::Row) -> String {
+    let provider = SOURCE.read().unwrap_or_else(|e| e.into_inner()).clone();
+    provider.map(|f| f(row)).unwrap_or_default()
+}
+
 /// The address to show for `url`: itself unless it is a token its source can translate.
 pub fn shown(url: &str) -> Cow<'_, str> {
     // asked for every row of a sort, so ordinary addresses leave at once

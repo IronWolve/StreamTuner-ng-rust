@@ -4,6 +4,7 @@
 use crate::theme::tokens;
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::rc::Rc;
@@ -29,6 +30,9 @@ pub enum Col {
     Description,
     Playing,
     Url,
+    Homepage,
+    Listformat,
+    Source,
     Extra(String),
 }
 
@@ -53,6 +57,9 @@ pub fn builtin_columns() -> Vec<ColumnDef> {
         d(Col::Description, "Description", 200.0, false),
         d(Col::Playing, "Now Playing", 200.0, false),
         d(Col::Url, "URL", 320.0, false),
+        d(Col::Homepage, "Website", 220.0, false),
+        d(Col::Listformat, "Playlist", 70.0, false),
+        d(Col::Source, "Source", 120.0, false),
     ]
 }
 
@@ -85,7 +92,10 @@ pub type MarkFn = Arc<dyn Fn(&Row) -> Option<String> + Send + Sync>;
 pub type HeaderMenuFn = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
 /// Built-in column keys in table order (the names stored in `visible_columns`).
-pub const BUILTIN_KEYS: [&str; 10] = ["title", "genre", "bitrate", "format", "listeners", "votes", "country", "description", "playing", "url"];
+pub const BUILTIN_KEYS: [&str; 13] = ["title", "genre", "bitrate", "format", "listeners", "votes", "country", "description", "playing", "url", "homepage", "listformat", "source"];
+
+/// Fields every feed offers, whatever it says it supplies.
+pub const ALWAYS_OFFERED: [&str; 4] = ["title", "url", "listformat", "source"];
 
 /// The settings name of a column: the plain name for built-ins, `x:<key>` for a provider's extra column.
 pub fn col_key(c: &Col) -> String {
@@ -100,6 +110,9 @@ pub fn col_key(c: &Col) -> String {
         Col::Description => "description".into(),
         Col::Playing => "playing".into(),
         Col::Url => "url".into(),
+        Col::Homepage => "homepage".into(),
+        Col::Listformat => "listformat".into(),
+        Col::Source => "source".into(),
         Col::Extra(k) => format!("x:{k}"),
     }
 }
@@ -231,6 +244,9 @@ pub fn col_from_key(key: &str) -> Option<Col> {
         "description" => Col::Description,
         "playing" => Col::Playing,
         "url" => Col::Url,
+        "homepage" => Col::Homepage,
+        "listformat" => Col::Listformat,
+        "source" => Col::Source,
         other => Col::Extra(other.strip_prefix("x:")?.to_string()),
     };
     Some(c)
@@ -313,6 +329,8 @@ struct Populated {
     country: bool,
     description: bool,
     playing: bool,
+    homepage: bool,
+    listformat: bool,
     /// The keys of the provider's own fields that some row has a value for.
     extra: HashSet<String>,
 }
@@ -336,6 +354,8 @@ impl Populated {
             self.country |= !r.country.is_empty();
             self.description |= !r.description.is_empty();
             self.playing |= !r.playing.is_empty();
+            self.homepage |= !r.homepage.is_empty();
+            self.listformat |= !r.listformat.is_empty();
             for (k, v) in &r.extra {
                 if !matches!(v, ExtraValue::Text(t) if t.is_empty()) && !self.extra.contains(k) {
                     self.extra.insert(k.clone());
@@ -347,7 +367,9 @@ impl Populated {
     /// Does any loaded row have something in this column?
     fn has(&self, c: &Col) -> bool {
         match c {
-            Col::Title | Col::Url => self.any_row,
+            Col::Title | Col::Url | Col::Source => self.any_row,
+            Col::Homepage => self.homepage,
+            Col::Listformat => self.listformat,
             Col::Genre => self.genre,
             Col::Bitrate => self.bitrate,
             Col::Format => self.format,
@@ -712,6 +734,29 @@ impl ListModel {
     }
 }
 
+/// The tooltip of a cell whose text does not fit.
+struct NoTip;
+
+impl Render for NoTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// The full text of a cell, offered only when the cell cuts it off: measured when the mouse rests on it, not on every paint.
+fn clipped_tip(text: &str, room: f32, window: &mut Window, cx: &mut App) -> AnyView {
+    let theme = gpui_kit::component::Theme::global(cx);
+    let (family, size) = (theme.font_family.clone(), theme.font_size);
+    let line: SharedString = text.replace(['\n', '\r'], " ").into();
+    let run = TextRun { len: line.len(), font: font(family), color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+    let width: f32 = window.text_system().shape_line(line.clone(), size, &[run], None).width.into();
+    if !line.is_empty() && width > room {
+        Tooltip::new(line).build(window, cx)
+    } else {
+        cx.new(|_| NoTip).into()
+    }
+}
+
 pub struct StationTable {
     list: ListModel,
     columns: Vec<ColumnDef>,
@@ -732,6 +777,8 @@ pub struct StationTable {
     feed_cols: Option<Vec<String>>,
     /// The built-in fields the feed's data really carries (`None`: every one); the default columns never go beyond them.
     offered: Option<Vec<String>>,
+    /// The rows come from several services (Favorites, Local, a search of every service): Source starts shown.
+    mixed: bool,
     /// A header-edge drag: (column key, mouse x at the start, width at the start).
     resizing: Option<(String, f32, f32)>,
     /// A header drag that may reorder a column: (key, mouse x at the start, past the 6 px threshold).
@@ -750,22 +797,24 @@ pub struct StationTable {
 impl EventEmitter<TableEvent> for StationTable {}
 
 /// The columns shown now. `feed_cols` is the feed's own choice (Station always stays); without one the automatic set
-/// applies: the settings' `visible_cols` (empty: every populated column except the URL), the feed's `offered` fields,
-/// and the feed's own columns that have values and are not hidden. `populated` says whether any row has a value.
-fn visible_columns(columns: &[ColumnDef], feed_cols: Option<&[String]>, visible_cols: &[String], hidden_extra: &[String], extra: &[ExtraColumn], offered: Option<&[String]>, populated: &dyn Fn(&Col) -> bool) -> Vec<ColumnDef> {
+/// applies: the settings' `visible_cols` (empty: every populated column except the URL, the playlist type and, unless
+/// the list is `mixed` from several services, the source), the feed's `offered` fields, and the feed's own columns that
+/// have values and are not hidden. `populated` says whether any row has a value.
+#[allow(clippy::too_many_arguments)]
+fn visible_columns(columns: &[ColumnDef], feed_cols: Option<&[String]>, visible_cols: &[String], hidden_extra: &[String], extra: &[ExtraColumn], offered: Option<&[String]>, mixed: bool, populated: &dyn Fn(&Col) -> bool) -> Vec<ColumnDef> {
     if let Some(list) = feed_cols {
         return columns.iter().filter(|c| c.col == Col::Title || list.contains(&col_key(&c.col))).cloned().collect();
     }
-    let names = ["title", "genre", "bitrate", "format", "listeners", "votes", "country", "description", "playing", "url"];
+    let starts_off = |col: &Col| matches!(col, Col::Url | Col::Listformat) || (*col == Col::Source && !mixed);
     columns
         .iter()
         .filter(|c| match &c.col {
             Col::Title => true,
             Col::Extra(k) => populated(&c.col) && !hidden_extra.contains(k) && extra.iter().find(|e| &e.key == k).is_none_or(|e| e.shown),
             col => {
-                let idx = [Col::Title, Col::Genre, Col::Bitrate, Col::Format, Col::Listeners, Col::Votes, Col::Country, Col::Description, Col::Playing, Col::Url].iter().position(|x| x == col).unwrap_or(0);
-                let carried = offered.is_none_or(|o| o.iter().any(|k| k == names[idx]));
-                carried && if visible_cols.is_empty() { *col != Col::Url && populated(col) } else { visible_cols.iter().any(|n| n == names[idx]) }
+                let name = col_key(col);
+                let carried = ALWAYS_OFFERED.contains(&name.as_str()) || offered.is_none_or(|o| o.contains(&name));
+                carried && if visible_cols.is_empty() { !starts_off(col) && populated(col) } else { visible_cols.contains(&name) }
             }
         })
         .cloned()
@@ -953,6 +1002,7 @@ impl StationTable {
             hidden_extra: Vec::new(),
             feed_cols: None,
             offered: None,
+            mixed: false,
             resizing: None,
             reorder: None,
             suppress_click: false,
@@ -991,6 +1041,11 @@ impl StationTable {
     /// Which built-in fields the feed on screen really has; the automatic columns are limited to them.
     pub fn set_offered(&mut self, offered: Option<Vec<String>>, cx: &mut Context<Self>) {
         self.offered = offered;
+        cx.notify();
+    }
+
+    pub fn set_mixed(&mut self, mixed: bool, cx: &mut Context<Self>) {
+        self.mixed = mixed;
         cx.notify();
     }
 
@@ -1286,6 +1341,9 @@ impl StationTable {
                 "country" => Col::Country,
                 "description" => Col::Description,
                 "playing" => Col::Playing,
+                "homepage" => Col::Homepage,
+                "listformat" => Col::Listformat,
+                "source" => Col::Source,
                 _ => return None,
             };
             Some((c, desc))
@@ -1319,6 +1377,9 @@ impl StationTable {
             Col::Description => Some(Borrowed(&r.description)),
             Col::Playing => Some(Borrowed(&r.playing)),
             Col::Url => Some(crate::address::shown(&r.url)),
+            Col::Homepage => Some(Borrowed(&r.homepage)),
+            Col::Listformat => Some(Borrowed(&r.listformat)),
+            Col::Source => Some(std::borrow::Cow::Owned(crate::address::source_of(r))),
             _ => None,
         }
     }
@@ -1427,7 +1488,7 @@ impl StationTable {
     }
 
     fn visible(&self) -> Vec<ColumnDef> {
-        visible_columns(&self.columns, self.feed_cols.as_deref(), &self.visible_cols, &self.hidden_extra, &self.extra, self.offered.as_deref(), &|c| self.list.has(c))
+        visible_columns(&self.columns, self.feed_cols.as_deref(), &self.visible_cols, &self.hidden_extra, &self.extra, self.offered.as_deref(), self.mixed, &|c| self.list.has(c))
     }
 
     fn cell(&self, r: &Row, c: &Col) -> String {
@@ -1442,6 +1503,9 @@ impl StationTable {
             Col::Description => r.description.clone(),
             Col::Playing => r.playing.clone(),
             Col::Url => st_core::security::display_url(&crate::address::shown(&r.url)),
+            Col::Homepage => st_core::security::display_url(&r.homepage),
+            Col::Listformat => r.listformat.to_uppercase(),
+            Col::Source => crate::address::source_of(r),
             Col::Extra(k) => {
                 let kind = self.extra.iter().find(|e| &e.key == k).map(|e| e.kind);
                 let text = extra_text(r, k, kind == Some(st_core::ExtraKind::Int));
@@ -1647,6 +1711,10 @@ impl Render for StationTable {
                     .when(i == last, |d| d.flex_1().min_w(px(width)))
                     .when(i != last, |d| d.flex_none().w(px(width)))
                     .child(label)
+                    .tooltip({
+                        let tip: SharedString = format!("{}\nClick to sort \u{b7} then type to jump to a row\nRight-click to choose fields \u{b7} drag to reorder", c.label).into();
+                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                    })
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener({
@@ -1706,6 +1774,7 @@ impl Render for StationTable {
         };
         let count = self.list.order.len();
         let cols2 = cols.clone();
+        let widths = drawn.clone();
         let list = uniform_list(
             "station-rows",
             count,
@@ -1736,7 +1805,12 @@ impl Render for StationTable {
                                 let icon = if c.col == Col::Title { this.icons.as_ref().and_then(|f| f(r)) } else { None };
                                 // the service mark stands in until the station's own picture arrives
                                 let mark = if icon.is_none() && c.col == Col::Title { this.marks.as_ref().and_then(|f| f(r)) } else { None };
+                                let text: SharedString = this.cell(r, &c.col).into();
+                                // what the text has to fit into: the column without its padding, border and picture
+                                let picture = if icon.is_some() || mark.is_some() { 22.0 } else { 0.0 };
+                                let room = widths[ci] - 17.0 - picture;
                                 let cell = div()
+                                    .id(("cell", ci))
                                     .h_full()
                                     .flex()
                                     .items_center()
@@ -1755,7 +1829,8 @@ impl Render for StationTable {
                                     )
                                     .children(icon.map(|i| gpui_kit::img(ImageSource::Render(i)).w(px(16.0)).h(px(16.0)).flex_none().object_fit(ObjectFit::Contain)))
                                     .children(mark.map(|s| div().w(px(16.0)).h(px(16.0)).flex_none().flex().items_center().justify_center().text_size(px(13.0)).child(s)))
-                                    .child(this.cell(r, &c.col));
+                                    .child(div().flex_1().min_w(px(0.0)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(text.clone()))
+                                    .tooltip(move |window, cx| clipped_tip(&text, room, window, cx));
                                 if ci + 1 == cols2.len() { cell.flex_1().min_w(px(c.width)) } else { cell.flex_none().w(px(c.width)) }
                             }))
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {

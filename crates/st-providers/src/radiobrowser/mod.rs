@@ -314,7 +314,7 @@ impl Default for RadioBrowser {
 impl Provider for RadioBrowser {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "RadioBrowser");
-        m.set_fields(&["genre", "bitrate", "format", "listeners", "votes", "country"]);
+        m.set_fields(&["genre", "bitrate", "format", "listeners", "votes", "country", "homepage"]);
         m.description = "Community directory, ~50k stations, open API, no key.".into();
         m.homepage = "https://www.radio-browser.info/".into();
         m.priority = Priority::Core;

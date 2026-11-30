@@ -17,6 +17,48 @@ pub(crate) fn feed_is_on_screen(cid: &str, current: Option<&str>) -> bool {
     current == Some(cid)
 }
 
+/// Favorites and Local hold stations saved from many services.
+fn is_saved_feed(cid: &str) -> bool {
+    cid == crate::list_providers::FAVORITES || cid == crate::list_providers::LOCAL
+}
+
+/// The extra fields a saved list offers: those of the services (in their order) that its stations carry a value for,
+/// each key once, 32 at most. A field that any of them starts hidden starts hidden here.
+fn pooled_extras(saved: &[&[st_core::Row]], services: &[Vec<st_core::ExtraColumn>]) -> Vec<st_core::ExtraColumn> {
+    let used: std::collections::HashSet<&str> = saved.iter().flat_map(|rows| rows.iter()).flat_map(|r| r.extra.iter().map(|(k, _)| k.as_str())).collect();
+    let mut out: Vec<st_core::ExtraColumn> = Vec::new();
+    for column in services.iter().flatten() {
+        if !used.contains(column.key.as_str()) {
+            continue;
+        }
+        if let Some(i) = out.iter().position(|c| c.key == column.key) {
+            out[i].shown &= column.shown;
+        } else if out.len() < 32 {
+            out.push(column.clone());
+        }
+    }
+    out
+}
+
+/// The Source column: the title of the service a row came from, else of the one on screen. A saved station that never
+/// recorded its service shows nothing.
+fn source_title(row: &st_core::Row, titles: &std::collections::HashMap<String, String>, current: &str) -> String {
+    let own = row.source.as_deref().filter(|s| titles.contains_key(*s));
+    let id = if row.url.starts_with("audioaddict://") {
+        "audioaddict"
+    } else if let Some(own) = own {
+        own
+    } else if row.url.contains("opml.radiotime.com") && titles.contains_key("tunein") {
+        "tunein"
+    } else {
+        current
+    };
+    if id == crate::list_providers::FAVORITES && row.source.is_none() {
+        return String::new();
+    }
+    titles.get(id).cloned().unwrap_or_default()
+}
+
 impl RootView {
     pub(crate) fn put(&self, key: &str, v: Value) {
         let _ = self.app.controller.deps().settings.set(key, v);
@@ -66,20 +108,56 @@ impl RootView {
         v.get(cid).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     }
 
+    /// The list on screen mixes services: Favorites, Local or the results of a search of every service.
+    pub(crate) fn feed_is_mixed(&self) -> bool {
+        let view = &self.app.controller.view;
+        view.current_service.as_deref().is_some_and(is_saved_feed) || (view.in_search && view.search_scope == crate::controller::SearchScope::AllSources)
+    }
+
+    /// The built-in fields the list on screen says it supplies; `None`: offer every one.
+    fn declared_fields(&self) -> Option<Vec<String>> {
+        if self.feed_is_mixed() {
+            return None;
+        }
+        let cid = self.app.controller.view.current_service.as_deref()?;
+        self.app.controller.deps().host.meta(cid).and_then(|m| m.fields)
+    }
+
+    /// The extra fields of the feed on screen.
+    pub(crate) fn feed_extras(&self) -> Vec<st_core::ExtraColumn> {
+        let deps = self.app.controller.deps();
+        let Some(cid) = self.app.controller.view.current_service.as_deref() else { return Vec::new() };
+        if !is_saved_feed(cid) {
+            return deps.host.columns_for(cid);
+        }
+        let services: Vec<Vec<st_core::ExtraColumn>> = deps.host.ids().iter().filter(|id| !is_saved_feed(id) && deps.host.is_enabled(id)).map(|id| deps.host.columns_for(id)).collect();
+        if cid == crate::list_providers::LOCAL {
+            pooled_extras(&[&deps.local.rows()], &services)
+        } else {
+            pooled_extras(&[&deps.bookmarks.favorites(), &deps.bookmarks.history()], &services)
+        }
+    }
+
+    /// Tell the Source column which services there are and which one is on screen.
+    fn set_source_names(&self) {
+        let host = &self.app.controller.deps().host;
+        let titles: std::collections::HashMap<String, String> = host.ids().into_iter().filter_map(|id| host.meta(&id).map(|m| (id, m.title))).collect();
+        let current = self.app.controller.view.current_service.clone().unwrap_or_default();
+        st_ui::address::set_source_provider(std::sync::Arc::new(move |row: &st_core::Row| source_title(row, &titles, &current)));
+    }
+
     /// The column keys the feed on screen offers: Station, the built-in fields its data really carries (its declaration,
-    /// not what the loaded rows happen to hold), its own extra fields and the URL. Nothing from other feeds.
+    /// not what the loaded rows happen to hold), the URL, playlist type and source, and its extra fields.
     pub(crate) fn offered_keys(&self) -> Vec<(String, String)> {
-        let host = self.app.controller.deps().host.clone();
-        let cid = self.app.controller.view.current_service.clone().unwrap_or_default();
-        let declared: Option<Vec<String>> = host.meta(&cid).and_then(|m| m.fields);
+        let declared = self.declared_fields();
         let mut out: Vec<(String, String)> = Vec::new();
         for c in st_ui::table::builtin_columns() {
             let key = st_ui::table::col_key(&c.col);
-            if key == "title" || key == "url" || declared.as_ref().is_none_or(|d| d.contains(&key)) {
+            if st_ui::table::ALWAYS_OFFERED.contains(&key.as_str()) || declared.as_ref().is_none_or(|d| d.contains(&key)) {
                 out.push((key, c.label.clone()));
             }
         }
-        for e in host.columns_for(&cid) {
+        for e in self.feed_extras() {
             out.push((format!("x:{}", e.key), e.label.clone()));
         }
         out
@@ -118,8 +196,14 @@ impl RootView {
         let offered: Vec<String> = self.offered_keys().into_iter().map(|(k, _)| k).collect();
         let chosen = cid.as_deref().and_then(|c| self.feed_columns_for(c)).map(|list| list.into_iter().filter(|k| offered.contains(k)).collect::<Vec<String>>());
         let layout = cid.as_deref().and_then(|c| self.feed_layout_for(c));
-        let declared: Option<Vec<String>> = cid.as_deref().and_then(|c| self.app.controller.deps().host.meta(c)).and_then(|m| m.fields);
+        let declared = self.declared_fields();
+        let mixed = self.feed_is_mixed();
+        self.mixed_seen = mixed;
+        self.set_source_names();
+        let extras = self.feed_extras();
         self.table.update(cx, |t, cx| {
+            t.set_extra_columns(extras, cx);
+            t.set_mixed(mixed, cx);
             t.set_offered(declared, cx);
             t.set_feed_columns(chosen, cx);
             t.reset_layout(cx);

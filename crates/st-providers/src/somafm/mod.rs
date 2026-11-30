@@ -117,7 +117,7 @@ impl Default for SomaFm {
 impl Provider for SomaFm {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(ID, "SomaFM");
-        m.set_fields(&["genre", "format", "listeners", "description", "playing"]);
+        m.set_fields(&["genre", "format", "listeners", "description", "playing", "homepage"]);
         m.description = "Listener-supported, commercial-free, underground/independent radio.".into();
         m.homepage = "https://somafm.com/".into();
         m.priority = Priority::Standard;

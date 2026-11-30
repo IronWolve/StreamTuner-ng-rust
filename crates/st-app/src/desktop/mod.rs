@@ -100,6 +100,8 @@ pub struct RootView {
     np_menu: bool,
     data_rev_seen: u64,
     extra_cid: Option<String>,
+    /// Whether the columns now applied are those of a list that mixes services.
+    mixed_seen: bool,
     /// The category whose icons are still wanted. Leaving it drops the ones still queued.
     icon_category: Option<String>,
     dragging: Option<u8>,
@@ -333,7 +335,7 @@ impl RootView {
         let favs_seen = app.controller.deps().bookmarks.favorites();
         let theme_hook = me.clone();
         let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
-        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
+        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, extra_cid: None, mixed_seen: false, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -394,13 +396,10 @@ impl RootView {
             self.favs_seen = favs;
             self.table.update(cx, |_, cx| cx.notify());
         }
-        if self.app.controller.view.current_service != self.extra_cid {
+        // a search of every service changes what the same sidebar entry offers
+        if self.app.controller.view.current_service != self.extra_cid || self.feed_is_mixed() != self.mixed_seen {
             self.extra_cid = self.app.controller.view.current_service.clone();
             self.apply_hidden_extra(cx);
-            if let Some(cid) = self.extra_cid.clone() {
-                let extras = self.app.controller.deps().host.columns_for(&cid);
-                self.table.update(cx, |t, cx| t.set_extra_columns(extras, cx));
-            }
             self.apply_feed_columns(cx);
             self.apply_field_filters(cx);
             self.icons.set_current_service(self.extra_cid.as_deref().unwrap_or(""));
@@ -476,7 +475,7 @@ impl RootView {
             });
             self.last_rev = rev;
             let rows = self.app.controller.view.rows.clone();
-            let extra = self.app.controller.view.extra_columns.clone();
+            let extra = self.feed_extras();
             let append_from = (self.app.controller.view.rows_append_rev == rev).then_some(self.app.controller.view.rows_append_base);
             let titles = self.app.controller.view.live_titles.iter().map(|(url, title)| (url.clone(), title.clone())).collect::<Vec<_>>();
             self.app.controller.view.row_patch.clear();
