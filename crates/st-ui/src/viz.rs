@@ -14,7 +14,7 @@ pub fn norm(db: f32) -> f32 {
     ((db + 48.0) / 48.0).clamp(0.0, 1.0)
 }
 
-/// Python's `round` (half to even), for pixel widths.
+/// Round half to even, for pixel widths.
 pub fn round_half_even(x: f32) -> i32 {
     let f = x.floor();
     let d = x - f;

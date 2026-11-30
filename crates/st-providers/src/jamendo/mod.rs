@@ -7,7 +7,7 @@
 //! provider file and is not a credential of this project.
 
 use serde_json::Value;
-use st_core::compat::{py_str, py_truthy};
+use st_core::compat::{value_text, is_truthy};
 use st_core::{ExtraColumn, ExtraKind, Row};
 use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use st_net::NetError;
@@ -39,7 +39,7 @@ impl Default for Jamendo {
 }
 
 fn first_text(v: &Value, key: &str) -> Option<String> {
-    v.get(key).filter(|x| py_truthy(x)).map(py_str)
+    v.get(key).filter(|x| is_truthy(x)).map(value_text)
 }
 
 impl Provider for Jamendo {
@@ -66,9 +66,9 @@ impl Provider for Jamendo {
         let data = ctx.http.get_json(&format!("{}/radios/", self.api), &o).map_err(|e| ProviderError::from_net(e, origin))?;
         // HTTP 200 with a failure header (a blocked client id, a rate limit) is a refusal, not an empty directory
         if let Some(head) = data.get("headers").filter(|h| h.is_object()) {
-            let status = head.get("status").map(py_str).unwrap_or_else(|| "success".into());
+            let status = head.get("status").map(value_text).unwrap_or_else(|| "success".into());
             if !matches!(status.to_lowercase().as_str(), "success" | "ok") {
-                let why = head.get("error_message").filter(|v| py_truthy(v)).or_else(|| head.get("code").filter(|v| py_truthy(v))).map(py_str).unwrap_or_else(|| "failed".into());
+                let why = head.get("error_message").filter(|v| is_truthy(v)).or_else(|| head.get("code").filter(|v| is_truthy(v))).map(value_text).unwrap_or_else(|| "failed".into());
                 let why: String = why.chars().take(120).collect();
                 return Err(ProviderError::new("ValueError", &format!("Jamendo refused the request: {why}"), origin));
             }
@@ -79,7 +79,7 @@ impl Provider for Jamendo {
         let streams = fan_out(ctx, radios, 8, |rd| {
             let mut o = ctx.request();
             o.timeout = Duration::from_secs(12);
-            let id = rd.get("id").map(py_str).unwrap_or_else(|| "None".into());
+            let id = rd.get("id").map(value_text).unwrap_or_else(|| "None".into());
             o.params = vec![("client_id".into(), CLIENT_ID.into()), ("id".into(), id), ("format".into(), "json".into())];
             match ctx.http.get_json(&format!("{}/radios/stream/", self.api), &o) {
                 Ok(s) => Ok(s.get("results").and_then(|r| r.as_array()).and_then(|a| a.first()).cloned().unwrap_or(Value::Object(Default::default()))),

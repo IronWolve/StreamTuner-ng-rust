@@ -13,10 +13,10 @@ use ureq::unversioned::transport::DefaultConnector;
 
 /// The browser-style user agent some directories insist on.
 /// The `User-Agent` of everything that opens a live stream: the audio engine and the probes of a stream's ICY headers. A
-/// SHOUTcast server answers a browser agent on its root address with a web page, so streams use a player agent.
+/// stream server of one common kind answers a browser agent on its root address with a web page, so streams use a player agent.
 pub const STREAM_UA: &str = "libmpv";
 
-/// The `User-Agent` of every basic list pull (directory and API requests, icon downloads) and of the audio engine: a generic Firefox on Windows, on every platform (owner decision, 2026-11-08).
+/// The `User-Agent` of every basic list pull (directory and API requests, icon downloads) and of the audio engine: a generic desktop browser, the same on every platform (owner decision, 2026-11-08).
 pub const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0";
 pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_TEXT: u64 = 4 << 20;
@@ -95,7 +95,7 @@ pub struct RequestOptions {
     pub timeout: Duration,
     pub max_bytes: u64,
     pub follow_redirects: bool,
-    /// Read only the status and headers and close (Live365 stream probes); a 4xx/5xx is not an error here.
+    /// Read only the status and headers and close (stream probes); a 4xx/5xx is not an error here.
     pub header_only: bool,
     /// Read the body only until this says there is enough (stream metadata); the result is not an error.
     pub stop_when: Option<StopWhen>,

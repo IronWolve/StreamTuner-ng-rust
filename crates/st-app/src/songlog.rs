@@ -26,7 +26,7 @@ pub struct SongEntry {
     pub song: String,
     /// The station's name.
     pub station: String,
-    /// The feed's name (TuneIn, SomaFM, ...).
+    /// The feed's name, as its source titles it.
     pub source: String,
     /// The feed's id and the station's stored address and list format: enough to play it again.
     pub cid: String,

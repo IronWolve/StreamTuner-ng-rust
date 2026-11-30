@@ -11,7 +11,7 @@
 //! stateAbbreviation,country}` and `streams{secure_shoutcast_stream, secure_hls_stream, shoutcast_stream, hls_stream}`.
 
 use serde_json::Value;
-use st_core::compat::{py_str, py_truthy};
+use st_core::compat::{value_text, is_truthy};
 use st_core::{ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{fan_out, CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use st_net::NetError;
@@ -69,10 +69,10 @@ impl IHeart {
                         Some(Value::Array(h)) if d.contains_key("total") => h,
                         _ => return Err(err("ValueError", "iHeart station page is missing required fields")),
                     };
-                    let raw = d.get("total").filter(|x| py_truthy(x));
+                    let raw = d.get("total").filter(|x| is_truthy(x));
                     let n = match raw {
                         None => 0,
-                        Some(v) => st_core::row::py_int(v).ok_or_else(|| err("ValueError", "invalid literal for int() with base 10"))?,
+                        Some(v) => st_core::row::lenient_int(v).ok_or_else(|| err("ValueError", "invalid literal for int() with base 10"))?,
                     };
                     return Ok((hits, n.max(0) as usize));
                 }
@@ -145,7 +145,7 @@ impl IHeart {
     }
 
     fn genre(station: &serde_json::Map<String, Value>) -> ProviderResult<String> {
-        let genres = station.get("genres").filter(|g| py_truthy(g));
+        let genres = station.get("genres").filter(|g| is_truthy(g));
         let list = match genres {
             None => return Ok("Other".into()),
             Some(Value::Array(a)) => a,
@@ -153,9 +153,9 @@ impl IHeart {
             Some(Value::String(_)) => return Ok("Other".into()),
             Some(_) => return Err(err("TypeError", "genres is not iterable")),
         };
-        let name = |g: &Value| g.get("name").filter(|n| py_truthy(n)).map(py_str).unwrap_or_else(|| "Other".into());
+        let name = |g: &Value| g.get("name").filter(|n| is_truthy(n)).map(value_text).unwrap_or_else(|| "Other".into());
         for g in list {
-            if g.is_object() && g.get("primary").is_some_and(py_truthy) {
+            if g.is_object() && g.get("primary").is_some_and(is_truthy) {
                 return Ok(name(g));
             }
         }
@@ -172,20 +172,20 @@ impl IHeart {
         let empty_map = serde_json::Map::new();
         for s in hits {
             let Some(o) = s.as_object() else { return Err(err("AttributeError", "hit has no attribute 'get'")) };
-            let st = match o.get("streams").filter(|x| py_truthy(x)) {
+            let st = match o.get("streams").filter(|x| is_truthy(x)) {
                 None => &empty_map,
                 Some(Value::Object(m)) => m,
                 Some(_) => return Err(err("AttributeError", "streams has no attribute 'get'")),
             };
             let url = ["secure_shoutcast_stream", "secure_hls_stream", "shoutcast_stream", "hls_stream"]
                 .iter()
-                .find_map(|k| st.get(*k).filter(|v| py_truthy(v)))
-                .map(py_str)
+                .find_map(|k| st.get(*k).filter(|v| is_truthy(v)))
+                .map(value_text)
                 .unwrap_or_default();
             if url.is_empty() {
                 continue;
             }
-            let mk = match o.get("markets").filter(|x| py_truthy(x)) {
+            let mk = match o.get("markets").filter(|x| is_truthy(x)) {
                 None => &empty_map,
                 Some(Value::Array(a)) => match a.first() {
                     Some(Value::Object(m)) => m,
@@ -194,22 +194,22 @@ impl IHeart {
                 },
                 Some(_) => return Err(err("KeyError", "0")),
             };
-            let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).map(py_str).unwrap_or_default();
-            let city = mk.get("city").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
-            let state = mk.get("stateAbbreviation").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
+            let get = |m: &serde_json::Map<String, Value>, k: &str| m.get(k).map(value_text).unwrap_or_default();
+            let city = mk.get("city").filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
+            let state = mk.get("stateAbbreviation").filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
             // the national "Digital" market carries the placeholder `states/US-NAT`: a station list with no state
             let national = state == "states/US-NAT";
             let state = if national { "National".to_string() } else { state.trim_start_matches("states/").to_string() };
             let loc_state = if national { String::new() } else { state.clone() };
             let loc = [city.clone(), loc_state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
             let tag = st_core::compat::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
-            let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters").filter(|x| py_truthy(x))).map(py_str).unwrap_or_default();
+            let name = o.get("name").filter(|x| is_truthy(x)).or_else(|| o.get("callLetters").filter(|x| is_truthy(x))).map(value_text).unwrap_or_default();
             let mut r = Row::make(&name, &url);
             r.homepage = format!("https://www.iheart.com/live/{}/", get(o, "id"));
             r.genre = Self::genre(o)?;
-            r.country = mk.get("country").filter(|x| py_truthy(x)).map(py_str).unwrap_or_else(|| "US".into());
+            r.country = mk.get("country").filter(|x| is_truthy(x)).map(value_text).unwrap_or_else(|| "US".into());
             r.description = [loc, tag].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" \u{b7} ");
-            r.favicon = o.get("logo").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
+            r.favicon = o.get("logo").filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
             r.format = "audio/aac".into();
             r.listformat = "url".into();
             // the market and the broadcaster's own details as fields of their own
@@ -229,7 +229,7 @@ impl IHeart {
             r.push_extra("call_letters", o.get("callLetters"));
             r.push_extra("station_format", o.get("format"));
             r.push_extra("owner", o.get("provider"));
-            let genres: Vec<String> = o.get("genres").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.get("name").filter(|n| py_truthy(n)).map(py_str)).collect();
+            let genres: Vec<String> = o.get("genres").and_then(Value::as_array).into_iter().flatten().filter_map(|g| g.get("name").filter(|n| is_truthy(n)).map(value_text)).collect();
             r.push_extra_text("genres", genres.join(", "));
             r.push_extra("site", o.get("website"));
             out.push(r);

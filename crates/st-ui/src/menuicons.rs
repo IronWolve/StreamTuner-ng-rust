@@ -222,12 +222,12 @@ pub fn submenu_arrow(ink: [u8; 3], ratio: f32) -> RgbaImage {
     img
 }
 
-/// Qt's lightness of a colour on a 0-255 scale: the middle of the largest and smallest channel.
+/// The lightness of a colour on a 0-255 scale: the middle of the largest and smallest channel.
 pub fn lightness(c: [u8; 3]) -> u8 {
     ((c.iter().copied().max().unwrap_or(0) as u16 + c.iter().copied().min().unwrap_or(0) as u16) / 2) as u8
 }
 
-/// The ink of each coloured icon for a palette: the pale set when the panel (Qt's Base) is dark, the deep set when
+/// The ink of each coloured icon for a palette: the pale set when the panel (the base colour) is dark, the deep set when
 /// light. The quit cross takes the text colour.
 pub fn ink(icon: MenuIcon, panel: [u8; 3], text: [u8; 3]) -> [u8; 3] {
     let dark = lightness(panel) < 128;

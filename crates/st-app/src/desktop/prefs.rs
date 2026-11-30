@@ -79,7 +79,7 @@ impl RootView {
         let t = st_theme::find(&self.themes, &s.get_str("theme", "dark"));
         self.theme_id = t.id.clone();
         let fam = s.get_str("app_font_family", "");
-        // with no configured family Windows uses Segoe UI; elsewhere `apply_theme` puts back the toolkit's own family
+        // with no configured family Windows uses its own interface font; elsewhere `apply_theme` puts back the toolkit's own family
         let fam = if fam.is_empty() || !st_theme::valid_font_family(&fam) { cfg!(windows).then(|| "Segoe UI".to_string()) } else { Some(fam) };
         self.font_px = s.get_int("app_font_size", 14).clamp(8, 28) as f32;
         self.sync_wallpaper(cx);

@@ -6,7 +6,7 @@
 //! Each channel/quality pair is its own row titled `<channel> \u{2014} <label>`.
 
 use serde_json::Value;
-use st_core::compat::{py_str, py_truthy, strip};
+use st_core::compat::{value_text, is_truthy, strip};
 use st_core::{ExtraColumn, ExtraKind, ExtraValue, to_count, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
 use std::time::Duration;
@@ -84,7 +84,7 @@ impl Provider for RadioParadise {
                 return Err(ProviderError::new("AttributeError", "channel has no attribute 'get'", origin));
             };
             let slug_v = c.get("slug").unwrap_or(&Value::Null);
-            let slug = if py_truthy(slug_v) {
+            let slug = if is_truthy(slug_v) {
                 match slug_v {
                     Value::String(s) => strip(s).to_string(),
                     _ => return Err(ProviderError::new("AttributeError", "object has no attribute 'strip'", origin)),
@@ -92,12 +92,12 @@ impl Provider for RadioParadise {
             } else {
                 String::new()
             };
-            let ctitle = c.get("title").filter(|t| py_truthy(t)).map(py_str).unwrap_or_else(|| slug.clone());
+            let ctitle = c.get("title").filter(|t| is_truthy(t)).map(value_text).unwrap_or_else(|| slug.clone());
             if slug.is_empty() {
                 continue;
             }
-            let is_main = c.get("chan").map(py_str).as_deref() == Some("0");
-            let listeners = to_count(c.get("current_listeners").filter(|x| py_truthy(x)));
+            let is_main = c.get("chan").map(value_text).as_deref() == Some("0");
+            let listeners = to_count(c.get("current_listeners").filter(|x| is_truthy(x)));
             for (label, mime, qk) in QUALITIES {
                 if slug == "serenity" && qk != "64" && qk != "flac" {
                     continue;
@@ -119,13 +119,13 @@ impl Provider for RadioParadise {
                 r.listeners = listeners;
                 r.bitrate = if qk.bytes().all(|b| b.is_ascii_digit()) { qk.parse().unwrap_or(0) } else { 0 };
                 r.format = mime.into();
-                r.favicon = c.get("image").filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
+                r.favicon = c.get("image").filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
                 r.listformat = "url".into();
                 r.extra.push(("quality".into(), ExtraValue::Text((*label).into())));
-                if let Some(n) = c.get("chan").and_then(st_core::row::py_int).and_then(|n| i64::try_from(n).ok()) {
+                if let Some(n) = c.get("chan").and_then(st_core::row::lenient_int).and_then(|n| i64::try_from(n).ok()) {
                     r.extra.push(("rp_channel".into(), ExtraValue::Int(n)));
                 }
-                if let Some(k) = c.get("type").filter(|x| py_truthy(x)).map(py_str) {
+                if let Some(k) = c.get("type").filter(|x| is_truthy(x)).map(value_text) {
                     if !k.is_empty() {
                         r.extra.push(("kind".into(), ExtraValue::Text(k)));
                     }

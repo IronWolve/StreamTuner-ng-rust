@@ -11,7 +11,7 @@
 //! pages ten genres at a time (the seed genres first, then the scraped tail); rows without `ID` are skipped.
 
 use serde_json::Value;
-use st_core::compat::{py_str, py_truthy};
+use st_core::compat::{value_text, is_truthy};
 use st_core::urlparse::unquote;
 use st_core::{to_count, ExtraColumn, ExtraKind, Row};
 use st_host::{fan_out, CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots, SortSpec};
@@ -127,12 +127,12 @@ impl Shoutcast {
             let Some(id) = o.get("ID").filter(|v| !v.is_null()) else { continue };
             let str_ref = |k: &str| o.get(k).and_then(Value::as_str).unwrap_or("");
             let text = |k: &str| str_ref(k).to_string();
-            let mut r = Row::make(str_ref("Name"), &format!("{TUNEIN}{}", py_str(id)));
+            let mut r = Row::make(str_ref("Name"), &format!("{TUNEIN}{}", value_text(id)));
             r.genre = text("Genre");
             r.playing = text("CurrentTrack");
             r.homepage = text("IceUrl");
-            r.listeners = to_count(o.get("Listeners").filter(|x| py_truthy(x)));
-            r.bitrate = to_count(o.get("Bitrate").filter(|x| py_truthy(x)));
+            r.listeners = to_count(o.get("Listeners").filter(|x| is_truthy(x)));
+            r.bitrate = to_count(o.get("Bitrate").filter(|x| is_truthy(x)));
             r.format = match o.get("Format") {
                 None => "audio/mpeg".into(),
                 Some(Value::String(t)) => t.clone(),
@@ -140,7 +140,7 @@ impl Shoutcast {
             };
             r.listformat = "pls".into();
             r.push_extra("shoutcast_id", Some(id));
-            let aac = ["IsAACEnabled", "AACEnabled"].iter().any(|k| o.get(*k).is_some_and(py_truthy));
+            let aac = ["IsAACEnabled", "AACEnabled"].iter().any(|k| o.get(*k).is_some_and(is_truthy));
             r.push_extra_text("aac", if aac { "Yes" } else { "" });
             rows.push(r);
         }

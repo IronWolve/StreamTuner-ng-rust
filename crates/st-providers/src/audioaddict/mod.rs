@@ -12,7 +12,7 @@
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::Value;
-use st_core::compat::{py_truthy, strip};
+use st_core::compat::{is_truthy, strip};
 use st_core::security::valid_url;
 use st_core::urlparse::{quote, urlsplit};
 use st_core::{ExtraColumn, ExtraKind, Row};
@@ -96,21 +96,21 @@ impl AudioAddict {
             let Some(c) = c.as_object() else {
                 return Err(ProviderError::new("AttributeError", "channel has no attribute 'get'", origin));
             };
-            let Some(key) = c.get("key").filter(|k| py_truthy(k)) else { continue };
-            let key = st_core::compat::py_str(key);
+            let Some(key) = c.get("key").filter(|k| is_truthy(k)) else { continue };
+            let key = st_core::compat::value_text(key);
             let name = match c.get("name") {
                 None => String::new(),
                 Some(Value::String(s)) => s.clone(),
                 Some(Value::Null) if q.is_none() => String::new(),
                 Some(_) => return Err(ProviderError::new("TypeError", "can only concatenate str", origin)),
             };
-            let desc = c.get("description").filter(|d| py_truthy(d)).map(st_core::compat::py_str).unwrap_or_default();
+            let desc = c.get("description").filter(|d| is_truthy(d)).map(st_core::compat::value_text).unwrap_or_default();
             if let Some(q) = &q {
                 if !format!("{name} {desc}").to_lowercase().contains(q) {
                     continue;
                 }
             }
-            let mut fav = c.get("asset_url").filter(|a| py_truthy(a)).map(st_core::compat::py_str).unwrap_or_default();
+            let mut fav = c.get("asset_url").filter(|a| is_truthy(a)).map(st_core::compat::value_text).unwrap_or_default();
             if fav.starts_with("//") {
                 fav = format!("https:{fav}");
             }
@@ -123,7 +123,7 @@ impl AudioAddict {
             r.listformat = "url".into();
             r.push_extra("director", c.get("channel_director"));
             let artists = c.get("artists").and_then(Value::as_array).into_iter().flatten().take(5);
-            let names: Vec<String> = artists.filter_map(|a| a.get("name").filter(|n| py_truthy(n)).map(st_core::compat::py_str)).collect();
+            let names: Vec<String> = artists.filter_map(|a| a.get("name").filter(|n| is_truthy(n)).map(st_core::compat::value_text)).collect();
             r.push_extra_text("artists", names.join(", "));
             for (field, column) in [("created_at", "added"), ("updated_at", "updated")] {
                 let day = c.get(field).and_then(Value::as_str).map(|t| st_core::compat::cut(t, 10)).unwrap_or_default();

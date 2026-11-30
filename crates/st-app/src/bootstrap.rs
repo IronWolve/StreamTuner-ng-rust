@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-// The audio engine sends the streaming agent, not the browser one: a SHOUTcast server answers a browser agent on its root
+// The audio engine sends the streaming agent, not the browser one: some stream servers answer a browser agent on their root
 // address with a web page (a redirect to index.html), and the stream then fails as an unrecognised file format.
 static NULL_AUDIO: AtomicBool = AtomicBool::new(false);
 

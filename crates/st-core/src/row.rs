@@ -139,7 +139,7 @@ pub(crate) const I31: i128 = (1 << 31) - 1;
 const I53: i128 = 1 << 53;
 
 /// Lenient integer conversion of a JSON value; `None` where the original rejects it.
-pub fn py_int(v: &Value) -> Option<i128> {
+pub fn lenient_int(v: &Value) -> Option<i128> {
     match v {
         Value::Bool(b) => Some(*b as i128),
         Value::Number(n) => {
@@ -159,7 +159,7 @@ pub fn py_int(v: &Value) -> Option<i128> {
 
 /// A count field as the host reads it: lenient integer rules, clamped to 0..=2^31-1.
 pub fn to_count(v: Option<&Value>) -> u32 {
-    v.and_then(py_int).map_or(0, |i| i.clamp(0, I31) as u32)
+    v.and_then(lenient_int).map_or(0, |i| i.clamp(0, I31) as u32)
 }
 
 pub(crate) fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<ExtraValue> {
@@ -172,7 +172,7 @@ pub(crate) fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<Ext
         value
     };
     match kind {
-        Some(ExtraKind::Int) => py_int(value).map(|i| ExtraValue::Int(i.clamp(-I53, I53) as i64)),
+        Some(ExtraKind::Int) => lenient_int(value).map(|i| ExtraValue::Int(i.clamp(-I53, I53) as i64)),
         Some(ExtraKind::Float) => {
             let f = match value {
                 Value::Number(n) => n.as_f64(),
@@ -199,7 +199,7 @@ pub(crate) fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<Ext
                     let f = n.as_f64()?;
                     f.is_finite().then_some(ExtraValue::Float(f))
                 } else {
-                    py_int(value).map(|i| ExtraValue::Int(i.clamp(-I53, I53) as i64))
+                    lenient_int(value).map(|i| ExtraValue::Int(i.clamp(-I53, I53) as i64))
                 }
             }
             _ => None,

@@ -5,7 +5,7 @@
 //! invalidates it. The `premium_stream_url` is the subscriber-only feed; this provider uses the free `stream_url`.
 
 use serde_json::Value;
-use st_core::compat::{py_str, py_truthy};
+use st_core::compat::{value_text, is_truthy};
 use st_core::{ExtraColumn, ExtraKind, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 use std::time::Duration;
@@ -48,20 +48,20 @@ impl Litt {
                 continue;
             }
             let pick = |a: &str, b: &str| -> String {
-                o.get(a).filter(|x| py_truthy(x)).or_else(|| o.get(b).filter(|x| py_truthy(x))).map(py_str).unwrap_or_default()
+                o.get(a).filter(|x| is_truthy(x)).or_else(|| o.get(b).filter(|x| is_truthy(x))).map(value_text).unwrap_or_default()
             };
             let url = pick("stream_url", "recovery_stream_url");
             if url.is_empty() {
                 continue;
             }
-            let text = |k: &str| o.get(k).filter(|x| py_truthy(x)).map(py_str).unwrap_or_default();
+            let text = |k: &str| o.get(k).filter(|x| is_truthy(x)).map(value_text).unwrap_or_default();
             let mut r = Row::make(&pick("name", "short_name"), &url);
             let site = text("web_url");
             r.homepage = if site.starts_with("http://") || site.starts_with("https://") { site } else { "https://littlive.com/".into() };
             r.push_extra("curator", o.get("curator_name"));
             match o.get("tags") {
                 Some(Value::Array(tags)) => {
-                    let named: Vec<String> = tags.iter().filter(|t| t.is_string() || t.is_i64() || t.is_u64()).map(py_str).collect();
+                    let named: Vec<String> = tags.iter().filter(|t| t.is_string() || t.is_i64() || t.is_u64()).map(value_text).collect();
                     r.push_extra_text("tags", named.join(", "));
                 }
                 other => r.push_extra("tags", other),

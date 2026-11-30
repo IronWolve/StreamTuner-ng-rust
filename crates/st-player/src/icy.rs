@@ -1,4 +1,4 @@
-//! `clean_icy_title` (plan 5.5, R8 §1.11): some streams (notably iHeart) stuff the ICY title with metadata tags.
+//! `clean_icy_title` (plan 5.5, R8 §1.11): some streams stuff the ICY title with metadata tags.
 
 use regex::Regex;
 use std::collections::HashMap;

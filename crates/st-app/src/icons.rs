@@ -152,7 +152,7 @@ fn site_root(home: &str) -> Option<String> {
 /// Icon links of a page in the order they should be tried: apple-touch icons in document order, then the others by
 /// their first `sizes` number, largest first (equal sizes keep document order).
 pub fn rank_linked_icons(homepage: &str, html: &str) -> Vec<String> {
-    let (mut apple, mut sized): (Vec<String>, Vec<(u32, String)>) = (Vec::new(), Vec::new());
+    let (mut touch, mut sized): (Vec<String>, Vec<(u32, String)>) = (Vec::new(), Vec::new());
     for m in re_link().find_iter(html) {
         let tag = m.as_str();
         if !re_rel_icon().is_match(tag) {
@@ -161,14 +161,14 @@ pub fn rank_linked_icons(homepage: &str, html: &str) -> Vec<String> {
         let Some(href) = re_href().captures(tag).and_then(|c| c.get(1)).map(|m| m.as_str()) else { continue };
         let Some(u) = join(homepage, href) else { continue };
         if tag.as_bytes().windows(16).any(|w| w.eq_ignore_ascii_case(b"apple-touch-icon")) {
-            apple.push(u);
+            touch.push(u);
         } else {
             let n = re_sizes().captures(tag).and_then(|c| c[1].parse().ok()).unwrap_or(0);
             sized.push((n, u));
         }
     }
     sized.sort_by_key(|(n, _)| std::cmp::Reverse(*n));
-    apple.into_iter().chain(sized.into_iter().map(|(_, u)| u)).collect()
+    touch.into_iter().chain(sized.into_iter().map(|(_, u)| u)).collect()
 }
 
 fn usable_cached(path: &Path) -> bool {
@@ -440,7 +440,7 @@ impl IconStore {
             }
         }
         let mut o = self.opts(cancel);
-        // a stream request: the player agent, so a SHOUTcast root address answers with its headers, not a web page
+        // a stream request: the player agent, so a stream server's root address answers with its headers, not a web page
         o.headers.push(("User-Agent".into(), st_net::STREAM_UA.into()));
         o.headers.push(("Icy-MetaData".into(), "1".into()));
         o.header_only = true;

@@ -2,16 +2,16 @@
 //! functions the original relies on (whitespace stripping, lenient integer and float parsing, shortest float text).
 
 /// Characters the original's whitespace test accepts (Unicode White_Space plus U+001C..U+001F).
-pub fn is_py_space(c: char) -> bool {
+pub fn is_space(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
-/// `str.strip()` with no argument.
+/// Trim the whitespace of `is_space` from both ends.
 pub fn strip(s: &str) -> &str {
-    s.trim_matches(is_py_space)
+    s.trim_matches(is_space)
 }
 
-/// `str.lstrip(chars)` with an explicit character set.
+/// Trim leading characters that are in the given set.
 pub fn lstrip_chars<'a>(s: &'a str, chars: &str) -> &'a str {
     s.trim_start_matches(|c: char| chars.contains(c))
 }
@@ -82,7 +82,7 @@ pub fn float_repr(x: f64) -> String {
     if x == 0.0 {
         return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
     }
-    // Shortest round-trip digits and decimal exponent from Rust's `{:e}`.
+    // Shortest round-trip digits and decimal exponent from the `{:e}` format.
     let e = format!("{:e}", x.abs());
     let (mant, exp) = e.split_once('e').unwrap();
     let exp: i32 = exp.parse().unwrap();
@@ -105,7 +105,7 @@ pub fn float_repr(x: f64) -> String {
     }
 }
 
-/// `f"{n:,}"` for a non-negative integer.
+/// A non-negative integer with comma thousands separators.
 pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -139,7 +139,7 @@ pub fn title_case(s: &str) -> String {
 }
 
 /// The original's text form of a JSON value (used where a provider formats a value into text).
-pub fn py_str(v: &serde_json::Value) -> String {
+pub fn value_text(v: &serde_json::Value) -> String {
     use serde_json::Value;
     match v {
         Value::String(s) => s.clone(),
@@ -151,7 +151,7 @@ pub fn py_str(v: &serde_json::Value) -> String {
 }
 
 /// Truthiness of a JSON value as the original reads it (`None`, `False`, `0`, `""`, `[]`, `{}` are falsy).
-pub fn py_truthy(v: &serde_json::Value) -> bool {
+pub fn is_truthy(v: &serde_json::Value) -> bool {
     use serde_json::Value;
     match v {
         Value::Null => false,

@@ -6,7 +6,7 @@
 //! rejects it; the best playlist is the highest `quality` (highest > high > low) with `mp3` winning ties.
 
 use serde_json::Value;
-use st_core::compat::{py_str, py_truthy};
+use st_core::compat::{value_text, is_truthy};
 use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{CallContext, Priority, Provider, ProviderError, ProviderMeta, ProviderResult, Snapshots};
 
@@ -62,7 +62,7 @@ impl SomaFm {
         let mut sorted = pls;
         sorted.sort_by(|a, b| key(b).cmp(&key(a))); // stable, highest first
         let Some(top) = sorted.first() else { return Ok((String::new(), String::new())) };
-        let url = top.get("url").map(py_str_or_empty).unwrap_or_default();
+        let url = top.get("url").map(text_or_empty).unwrap_or_default();
         let mime = match top.get("format").and_then(Value::as_str) {
             Some("mp3") => "audio/mpeg",
             Some("aac") | Some("aacp") => "audio/aac",
@@ -104,8 +104,8 @@ fn utc_day(seconds: i64) -> String {
     if (1..=9999).contains(&year) { format!("{year:04}-{month:02}-{day:02}") } else { String::new() }
 }
 
-fn py_str_or_empty(v: &Value) -> String {
-    if v.is_null() { String::new() } else { py_str(v) }
+fn text_or_empty(v: &Value) -> String {
+    if v.is_null() { String::new() } else { value_text(v) }
 }
 
 impl Default for SomaFm {
@@ -142,7 +142,7 @@ impl Provider for SomaFm {
             let Some(o) = c.as_object() else {
                 return Err(ProviderError::new("AttributeError", "channel has no attribute 'get'", origin));
             };
-            if let Some(g) = o.get("genre").filter(|g| py_truthy(g)) {
+            if let Some(g) = o.get("genre").filter(|g| is_truthy(g)) {
                 let Value::String(g) = g else {
                     return Err(ProviderError::new("AttributeError", "genre has no attribute 'split'", origin));
                 };
@@ -177,7 +177,7 @@ impl Provider for SomaFm {
             }
             let genre = match &genre_v {
                 Value::String(s) => s.clone(),
-                other => py_str_or_empty(other),
+                other => text_or_empty(other),
             };
             let get_text = |k: &str| -> ProviderResult<String> {
                 match o.get(k) {
@@ -203,10 +203,10 @@ impl Provider for SomaFm {
             };
             let mut r = Row::make(&title, &url);
             r.homepage = format!("https://somafm.com/{id}/");
-            r.favicon = o.get("image").map(py_str_or_empty).unwrap_or_default();
+            r.favicon = o.get("image").map(text_or_empty).unwrap_or_default();
             r.genre = genre;
             r.description = description;
-            r.listeners = to_count(o.get("listeners").filter(|x| py_truthy(x)));
+            r.listeners = to_count(o.get("listeners").filter(|x| is_truthy(x)));
             r.format = mime;
             r.listformat = "pls".into();
             if let Some(Value::String(t)) = o.get("lastPlaying") {
@@ -215,7 +215,7 @@ impl Provider for SomaFm {
             if let Some(Value::String(d)) = o.get("dj") {
                 r.extra.push(("dj".into(), ExtraValue::Text(d.clone())));
             }
-            if let Some(at) = o.get("updated").and_then(st_core::row::py_int).and_then(|n| i64::try_from(n).ok()) {
+            if let Some(at) = o.get("updated").and_then(st_core::row::lenient_int).and_then(|n| i64::try_from(n).ok()) {
                 r.push_extra_text("updated", utc_day(at));
             }
             r.push_extra_text("streams", stream_labels(&c));

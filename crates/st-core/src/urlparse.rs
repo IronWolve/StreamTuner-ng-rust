@@ -1,5 +1,5 @@
 //! A faithful port of the URL helpers the original uses:
-//! `urlsplit`, `urlunsplit`, `quote`, `unquote`, `parse_qsl`, `urlencode`.
+//! split and join, percent quoting and unquoting, query parsing and encoding.
 //! Every security decision (valid_url, redaction, export) is built on these, so the
 //! behaviour follows the reference implementation, checked by the differential tests.
 
@@ -84,7 +84,7 @@ fn check_netloc(netloc: &str) -> Result<(), UrlError> {
     Ok(())
 }
 
-/// `urllib.parse.urlsplit(url)`.
+/// Split a URL into scheme, network location, path, query and fragment.
 pub fn urlsplit(input: &str) -> Result<SplitUrl, UrlError> {
     // lstrip of C0 controls and space, then drop tab, CR and LF everywhere.
     let trimmed = input.trim_start_matches(|c: char| (c as u32) <= 0x20);
@@ -133,7 +133,7 @@ const USES_NETLOC: &[&str] = &[
     "sftp", "svn", "svn+ssh", "ws", "wss",
 ];
 
-/// `urllib.parse.urlunsplit((scheme, netloc, path, query, fragment))`.
+/// Join the five parts of a split URL again.
 pub fn urlunsplit(scheme: &str, netloc: &str, path: &str, query: &str, fragment: &str) -> String {
     let mut url = path.to_string();
     if !netloc.is_empty() {

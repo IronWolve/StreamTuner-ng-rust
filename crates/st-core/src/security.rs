@@ -1,5 +1,5 @@
 //! Validation and redaction at the untrusted station/data boundaries (GUI-free).
-//! A line-by-line port of the original's `security.py`; every function keeps its
+//! A line-by-line port of the original's checks; every function keeps its
 //! behaviour, including the edge cases the acceptance tests pin.
 
 use crate::compat::{self, cut};
@@ -189,7 +189,7 @@ pub fn valid_url(value: &str, token: bool, web: bool, local: bool) -> bool {
     }
 }
 
-/// Remove legacy AudioAddict keys before persistence or display.
+/// Remove legacy premium listen keys before persistence or display.
 pub fn tokenized_url(value: &str) -> String {
     // only a host named prem<digits>.<domain> is rewritten
     if !contains_prem(value.as_bytes()) {
@@ -238,7 +238,7 @@ fn replace_secrets(text: &str, secrets: &[String], marker: &str) -> String {
     text
 }
 
-/// `re.sub(r'(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+', f, text, flags=re.I)`.
+/// Replace every address matching `(?:https?|icy|mmsh|audioaddict)://[^\s<>"\x27]+` (any letter case) by `f` of it.
 fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
     if !text.contains("://") {
         return text.to_string();
@@ -286,7 +286,7 @@ fn map_urls(text: &str, f: &dyn Fn(&str) -> String) -> String {
 }
 
 fn is_url_stop(c: char) -> bool {
-    compat::is_py_space(c) || matches!(c, '<' | '>' | '"' | '\'')
+    compat::is_space(c) || matches!(c, '<' | '>' | '"' | '\'')
 }
 
 pub fn redact_text(value: &str, secrets: &[String]) -> String {
@@ -301,7 +301,7 @@ fn private_parameter(key: &str) -> bool {
         || ["key", "auth", "sig", "signature", "jwt", "session", "ticket"].iter().any(|p| key.eq_ignore_ascii_case(p))
 }
 
-/// The working stream address for Copy URL: nothing is masked, but a premium address of the AudioAddict networks
+/// The working stream address for Copy URL: nothing is masked, but a premium address of the subscriber networks
 /// keeps only its server and mount, without the listen key.
 pub fn copy_url(value: &str) -> String {
     if !contains_prem(value.as_bytes()) {

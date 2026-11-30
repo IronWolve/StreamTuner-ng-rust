@@ -10,7 +10,7 @@
 //! a station page that is not a list is an error; a search ignores the category and searches the whole directory.
 
 use serde_json::Value;
-use st_core::compat::{py_str, py_truthy, strip, title_case};
+use st_core::compat::{value_text, is_truthy, strip, title_case};
 use st_core::urlparse::quote;
 use st_core::{to_count, ExtraColumn, ExtraKind, ExtraValue, Row};
 use st_host::{CallContext, PageResult, Priority, Provider, ProviderError, ProviderMeta, ProviderResult};
@@ -256,21 +256,21 @@ impl RadioBrowser {
                 Some(Value::String(c)) => c.to_lowercase(),
                 _ => String::new(),
             };
-            let url = o.get("url_resolved").filter(|x| py_truthy(x)).or_else(|| o.get("url")).and_then(Value::as_str).unwrap_or("");
+            let url = o.get("url_resolved").filter(|x| is_truthy(x)).or_else(|| o.get("url")).and_then(Value::as_str).unwrap_or("");
             let mut r = Row::make(str_ref("name"), url);
             r.homepage = text("homepage");
             r.favicon = text("favicon");
             r.genre = text("tags");
             r.country = text("country");
-            r.votes = to_count(o.get("votes").filter(|x| py_truthy(x)));
-            r.listeners = to_count(o.get("clickcount").filter(|x| py_truthy(x)));
-            r.bitrate = to_count(o.get("bitrate").filter(|x| py_truthy(x)));
+            r.votes = to_count(o.get("votes").filter(|x| is_truthy(x)));
+            r.listeners = to_count(o.get("clickcount").filter(|x| is_truthy(x)));
+            r.bitrate = to_count(o.get("bitrate").filter(|x| is_truthy(x)));
             r.format = if codec.is_empty() { String::new() } else { format!("audio/{codec}") };
             r.listformat = "srv".into();
             r.extra.push(("language".into(), ExtraValue::Text(Self::language(o.get("language")))));
             if let Some(v) = o.get("state") {
                 if matches!(v, Value::String(_) | Value::Number(_)) {
-                    r.extra.push(("state".into(), ExtraValue::Text(py_str(v))));
+                    r.extra.push(("state".into(), ExtraValue::Text(value_text(v))));
                 }
             }
             // fields the directory sends beyond the original columns: clean region and country codes, the click trend and
@@ -285,7 +285,7 @@ impl RadioBrowser {
             }
             r.push_extra_text("changed", Self::date(o.get("lastchangetime_iso8601")));
             r.push_extra_text("last_click", Self::date(o.get("clicktimestamp_iso8601")));
-            r.push_extra_text("hls", if o.get("hls").is_some_and(py_truthy) { "Yes" } else { "" });
+            r.push_extra_text("hls", if o.get("hls").is_some_and(is_truthy) { "Yes" } else { "" });
             if let (Some(lat), Some(lon)) = (o.get("geo_lat").and_then(Value::as_f64), o.get("geo_long").and_then(Value::as_f64)) {
                 r.push_extra_text("location", format!("{lat:.3}, {lon:.3}"));
             }
@@ -358,7 +358,7 @@ impl Provider for RadioBrowser {
                 return Err(ProviderError::new("AttributeError", "tag has no attribute 'get'", origin));
             };
             match o.get("name") {
-                Some(v) if py_truthy(v) => match v {
+                Some(v) if is_truthy(v) => match v {
                     Value::String(s) => names.push(Self::pretty_tag(s)),
                     _ => return Err(ProviderError::new("AttributeError", "name has no attribute 'title'", origin)),
                 },
