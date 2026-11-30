@@ -15,7 +15,7 @@ pub(crate) struct TypeAhead {
 }
 
 impl TypeAhead {
-    pub(crate) fn find(&mut self, ch: &str, items: &[String], current: Option<usize>) -> Option<usize> {
+    pub(crate) fn find_by<'a>(&mut self, ch: &str, n: usize, item: impl Fn(usize) -> &'a str, current: Option<usize>) -> Option<usize> {
         let now = Instant::now();
         if self.at.is_none_or(|t| now.duration_since(t) > Duration::from_millis(1000)) {
             self.typed.clear();
@@ -26,7 +26,6 @@ impl TypeAhead {
         let count = self.typed.chars().count();
         let repeated = count > 1 && self.typed.chars().all(|c| Some(c) == first);
         let prefix: String = if repeated { first.into_iter().collect() } else { self.typed.clone() };
-        let n = items.len();
         if n == 0 {
             return None;
         }
@@ -36,7 +35,49 @@ impl TypeAhead {
             Some(i) if count == 1 || repeated => i + 1,
             Some(i) => i,
         };
-        (0..n).map(|k| (start + k) % n).find(|i| items[*i].to_lowercase().trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(&prefix))
+        (0..n).map(|k| (start + k) % n).find(|&i| item(i).to_lowercase().trim_start_matches(|c: char| !c.is_alphanumeric()).starts_with(&prefix))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListNav {
+    Space,
+    Select(usize),
+    FocusPane(usize),
+    TypeAhead,
+    Ignore,
+}
+
+/// Resolve a key press inside a side pane (`pane` 0 Services, 1 Categories) without cloning list data.
+fn classify_list_key(pane: usize, key: &str, key_char: Option<&str>, m: &Modifiers, len: usize, cur: Option<usize>) -> ListNav {
+    let any_mod = m.control || m.alt || m.platform || m.shift;
+    if !any_mod {
+        if key == "space" {
+            return ListNav::Space;
+        }
+        if len == 0 {
+            return ListNav::Ignore;
+        }
+        let last = len - 1;
+        match key {
+            "down" => return ListNav::Select(cur.map_or(0, |i| (i + 1).min(last))),
+            "up" => return ListNav::Select(cur.map_or(0, |i| i.saturating_sub(1))),
+            "pagedown" => return ListNav::Select(cur.map_or(0, |i| (i + 10).min(last))),
+            "pageup" => return ListNav::Select(cur.map_or(0, |i| i.saturating_sub(10))),
+            "home" => return ListNav::Select(0),
+            "end" => return ListNav::Select(last),
+            "enter" | "right" => return ListNav::FocusPane(pane + 1),
+            "left" if pane > 0 => return ListNav::FocusPane(pane - 1),
+            _ => {}
+        }
+    }
+    if len == 0 {
+        return ListNav::Ignore;
+    }
+    if !(m.control || m.alt || m.platform) && key_char.is_some_and(|c| c.chars().count() == 1 && c.chars().all(char::is_alphanumeric)) {
+        ListNav::TypeAhead
+    } else {
+        ListNav::Ignore
     }
 }
 
@@ -123,58 +164,54 @@ impl RootView {
 
     /// A key in the Services (pane 0) or Categories (pane 1) list.
     pub(crate) fn list_key(&mut self, pane: usize, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let m = &ev.keystroke.modifiers;
-        if ev.keystroke.key == "space" && !(m.control || m.alt || m.platform || m.shift) {
-            self.space_pressed(false, cx);
-            return;
-        }
-        let view = &self.app.controller.view;
-        let (items, ids, cur): (Vec<String>, Vec<String>, Option<usize>) = if pane == 0 {
-            let cur = view.current_service.as_ref().and_then(|c| view.services.iter().position(|s| &s.id == c));
-            (view.services.iter().map(|s| s.title.clone()).collect(), view.services.iter().map(|s| s.id.clone()).collect(), cur)
-        } else {
-            let cur = view.current_category.as_ref().and_then(|c| view.categories.iter().position(|x| x == c));
-            (view.categories.clone(), view.categories.clone(), cur)
+        let (len, cur) = {
+            let view = &self.app.controller.view;
+            if pane == 0 {
+                let cur = view.current_service.as_ref().and_then(|c| view.services.iter().position(|s| &s.id == c));
+                (view.services.len(), cur)
+            } else {
+                let cur = view.current_category.as_ref().and_then(|c| view.categories.iter().position(|x| x == c));
+                (view.categories.len(), cur)
+            }
         };
-        let n = items.len();
-        if n == 0 {
-            return;
-        }
-        let last = n - 1;
-        let target: Option<usize> = match ev.keystroke.key.as_str() {
-            "down" => Some(cur.map_or(0, |i| (i + 1).min(last))),
-            "up" => Some(cur.map_or(0, |i| i.saturating_sub(1))),
-            "pagedown" => Some(cur.map_or(0, |i| (i + 10).min(last))),
-            "pageup" => Some(cur.map_or(0, |i| i.saturating_sub(10))),
-            "home" => Some(0),
-            "end" => Some(last),
-            "enter" | "right" => {
-                self.focus_pane(pane + 1, window, cx);
-                None
+        let action = classify_list_key(pane, ev.keystroke.key.as_str(), ev.keystroke.key_char.as_deref(), &ev.keystroke.modifiers, len, cur);
+        let target = match action {
+            ListNav::Space => {
+                self.space_pressed(false, cx);
+                cx.stop_propagation();
+                return;
             }
-            "left" if pane > 0 => {
-                self.focus_pane(pane - 1, window, cx);
-                None
+            ListNav::FocusPane(next) => {
+                self.focus_pane(next, window, cx);
+                cx.stop_propagation();
+                return;
             }
-            _ => {
-                let m = &ev.keystroke.modifiers;
-                match ev.keystroke.key_char.as_deref().filter(|c| !(m.control || m.alt || m.platform) && c.chars().count() == 1 && c.chars().all(char::is_alphanumeric)) {
-                    Some(c) => {
-                        let c = c.to_string();
-                        let typed = if pane == 0 { &mut self.svc_typed } else { &mut self.cat_typed };
-                        typed.find(&c, &items, cur)
-                    }
-                    None => None,
+            ListNav::Select(i) => {
+                cx.stop_propagation();
+                Some(i)
+            }
+            ListNav::TypeAhead => {
+                cx.stop_propagation();
+                let ch = ev.keystroke.key_char.as_deref().unwrap_or("");
+                if pane == 0 {
+                    let services = &self.app.controller.view.services;
+                    self.svc_typed.find_by(ch, services.len(), |i| services[i].title.as_str(), cur)
+                } else {
+                    let categories = &self.app.controller.view.categories;
+                    self.cat_typed.find_by(ch, categories.len(), |i| categories[i].as_str(), cur)
                 }
             }
+            ListNav::Ignore => return,
         };
         if let Some(i) = target.filter(|i| Some(*i) != cur) {
             if pane == 0 {
+                let Some(id) = self.app.controller.view.services.get(i).map(|s| s.id.clone()) else { return };
                 self.svc_scroll.scroll_to_item(i);
-                self.app.controller.select_service(&ids[i]);
+                self.app.controller.select_service(&id);
             } else {
+                let Some(id) = self.app.controller.view.categories.get(i).cloned() else { return };
                 self.cat_scroll_to(i);
-                self.app.controller.select_category(&ids[i]);
+                self.app.controller.select_category(&id);
             }
             cx.notify();
         }

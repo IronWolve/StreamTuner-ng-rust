@@ -18,8 +18,8 @@ pub(super) fn bind(cx: &mut gpui_kit::App) {
         KeyBinding::new("ctrl-.", StopPlayback, None),
         KeyBinding::new("ctrl-space", TogglePlay, None),
         KeyBinding::new("ctrl-p", TogglePlay, None),
-        // plain Space is the table's and the lists' own key, and a text box keeps its spaces
-        KeyBinding::new("space", SpacePlay, Some("Root && !TextField && !StationTable && !PaneList")),
+        // plain Space is the table's and the lists' own key, a text box keeps its spaces, and an open menu handles its own keys
+        KeyBinding::new("space", SpacePlay, Some("Root && !TextField && !StationTable && !PaneList && !PopupMenu")),
         KeyBinding::new("ctrl-m", ToggleMute, None),
         // the mute key as this toolkit names it (the lower-cased keysym)
         KeyBinding::new("xf86audiomute", ToggleMute, None),
@@ -88,6 +88,9 @@ pub(super) fn commands(root: Div, cx: &mut Context<RootView>) -> Div {
         }))
         .on_action(cx.listener(|this, _: &TogglePlay, _w, cx| this.toggle_play(cx)))
         .on_action(cx.listener(|this, _: &SpacePlay, w, cx| {
+            if this.open_menu.is_some() {
+                return;
+            }
             let table_focused = this.table.read(cx).focus_handle().is_focused(w);
             this.space_pressed(table_focused, cx);
         }))

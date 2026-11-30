@@ -136,9 +136,23 @@ pub(crate) fn station_search_item(title: &str) -> PopupMenuItem {
     web_search_item("Search the web for this station", title)
 }
 
-fn web_search_item(label: &'static str, text: &str) -> PopupMenuItem {
+pub(super) fn web_search_item(label: &'static str, text: &str) -> PopupMenuItem {
     let url = search_url(text);
-    PopupMenuItem::new(label).on_click(move |_e, _w, cx| cx.open_url(&url))
+    let disabled = url.is_empty();
+    PopupMenuItem::new(label).disabled(disabled).on_click(move |_e, _w, cx| {
+        if !url.is_empty() {
+            cx.open_url(&url);
+        }
+    })
+}
+
+/// The file a song-history CSV export writes: the chosen path, with `.csv` added when missing.
+pub(super) fn csv_export_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+        path
+    } else {
+        st_store::files::append_extension(path, "csv")
+    }
 }
 
 /// A web search for the song or the station, as an `https` address. Blank text gives an empty address.

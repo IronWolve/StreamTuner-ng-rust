@@ -119,15 +119,6 @@ impl Render for AddStationBody {
             .child(if batch { "Paste actual stream URLs, one per line (not station or website pages)." } else { "Enter the actual stream URL, not the station or website page." })
             .when(batch, |d| d.child(div().h(px(190.0)).child(Textarea::new(&self.batch_text))))
             .child(self.problem.clone())
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap_2()
-                    .child(cancel_button("as-cancel"))
-                    .child(Button::new("as-ok").label("Add").primary().on_click(cx.listener(|this, _e, window, cx| this.submit(window, cx)))),
-            )
     }
 }
 
@@ -197,7 +188,20 @@ impl RootView {
                 .detach();
             }
             window.defer(cx, move |window, cx| name_in.update(cx, |i, cx| i.focus(window, cx)));
-            Box::new(move |_w, _cx| Parts { body: body.clone().into_any_element(), footer: None })
+            Box::new(move |_w, _cx| {
+                let submit = body.clone();
+                Parts {
+                    body: body.clone().into_any_element(),
+                    footer: Some(buttons(vec![
+                        cancel_button("as-cancel").into_any_element(),
+                        Button::new("as-ok")
+                            .label("Add")
+                            .primary()
+                            .on_click(move |_, window, cx| submit.update(cx, |b, cx| b.submit(window, cx)))
+                            .into_any_element(),
+                    ])),
+                }
+            })
         });
     }
 
@@ -396,10 +400,13 @@ impl RootView {
                     let text = input.read(cx).value().trim().to_string();
                     me.update(cx, |t, cx| {
                         t.app.controller.set_status(&format!("Saving {label}\u{2026}"), false, None);
-                        match t.app.controller.deps().settings.set(&key, serde_json::Value::String(text)) {
-                            Ok(()) => t.app.controller.set_status(&format!("{label} saved"), false, Some(3)),
-                            Err(_) => t.app.controller.set_status(&format!("\u{26a0} Could not save {label}; please retry"), true, None),
-                        }
+                        let (msg, is_err, hold) = {
+                            let settings = &t.app.controller.deps().settings;
+                            let protection = settings.secrets_protection();
+                            let res = settings.set(&key, serde_json::Value::String(text));
+                            secret_save_status(&label, protection, res)
+                        };
+                        t.app.controller.set_status(&msg, is_err, hold);
                         cx.notify();
                     });
                     window.remove_window();
@@ -441,7 +448,7 @@ impl RootView {
                     footer: Some(buttons(vec![Button::new("op-close")
                         .label("Close")
                         .on_click(move |_, window, cx| {
-                            v.update(cx, |o, cx| o.save_key(cx));
+                            v.update(cx, |o, cx| o.save_key_on_close(cx));
                             window.remove_window();
                         })
                         .into_any_element()])),
@@ -451,6 +458,21 @@ impl RootView {
     }
 }
 
+fn secret_save_status(label: &str, protection: st_store::secrets::Protection, res: st_store::Result<()>) -> (String, bool, Option<u64>) {
+    match res {
+        Ok(()) => (format!("{label} saved"), false, Some(3)),
+        Err(_) if protection == st_store::secrets::Protection::Unsupported => (
+            format!("{label} is active for this session; this drive cannot keep credentials private on disk"),
+            false,
+            Some(6),
+        ),
+        Err(_) => (format!("\u{26a0} Could not save {label}; please retry"), true, None),
+    }
+}
+
 fn color(c: [u8; 3]) -> Hsla {
     st_ui::color(c)
 }
+
+#[cfg(test)]
+include!("dialogs.tests.rs");

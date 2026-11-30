@@ -85,7 +85,9 @@ impl RootView {
 
     /// Empty the search box and the table's filter with it (the box does not report a value set from here).
     pub(super) fn empty_search_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        if !self.search.read(cx).value().is_empty() {
+            self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        }
         self.table.update(cx, |t, cx| t.set_filter("", cx));
         if self.match_report == Some(MatchReport::Search) {
             self.match_report = None;

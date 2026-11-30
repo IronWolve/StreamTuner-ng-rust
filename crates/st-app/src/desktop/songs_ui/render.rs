@@ -80,7 +80,6 @@ impl Render for SongHistoryView {
                                 let (artist, title) = e.artist_title();
                                 let (artist, title) = (artist.to_string(), title.to_string());
                                 let dim = if selected { t.on_text } else { t.dim };
-                                let tip = row_tip(&e);
                                 let (e_click, e_ctx) = (e.clone(), e.clone());
                                 let (me_menu, root_menu) = (me.clone(), this.root.clone());
                                 div()
@@ -98,7 +97,10 @@ impl Render for SongHistoryView {
                                     .child(cell(None, title))
                                     .child(cell(None, e.station.clone()))
                                     .child(cell(Some(SOURCE_W), e.source.clone()).text_color(dim))
-                                    .when(this.menu_row != Some(li), |d| d.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)))
+                                    .when(this.menu_row != Some(li), |d| {
+                                        let e_tip = e.clone();
+                                        d.tooltip(move |window, cx| Tooltip::new(row_tip(&e_tip)).build(window, cx))
+                                    })
                                     .on_hover(cx.listener(move |this, hovered: &bool, _w, cx| {
                                         if !*hovered && this.menu_row == Some(li) {
                                             this.menu_row = None;
@@ -166,6 +168,19 @@ impl Render for SongHistoryView {
             .child(div().flex_1().min_h(px(0.0)).w_full().flex().flex_row().child(div().flex_1().min_w(px(0.0)).h_full().flex().flex_col().child(list)).child(div().flex_none().w(Scrollbar::width()).h_full()))
             .child(div().absolute().top(px(HEADER_H)).right_0().bottom_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always).viewport_from_layout()))
             .children(empty);
-        div().size_full().flex().flex_col().gap(px(10.0)).child(toolbar).child(table)
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let m = &ev.keystroke.modifiers;
+                if (m.control || m.platform) && ev.keystroke.key == "f" {
+                    this.focus_filter(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(toolbar)
+            .child(table)
     }
 }

@@ -18,6 +18,13 @@ fn rgb3(c: [u8; 3]) -> Hsla {
     st_ui::color(c)
 }
 
+type VuPixels = ([i32; 2], [Option<i32>; 2]);
+
+fn vu_pixels(vu: &VuState) -> VuPixels {
+    let w = VIZ_W as i32;
+    ([vu.bar_px(0, VIZ_W).clamp(0, w), vu.bar_px(1, VIZ_W).clamp(0, w)], [vu.peak_px(0, VIZ_W), vu.peak_px(1, VIZ_W)])
+}
+
 pub(crate) struct VizView {
     vu: VuState,
     hist: LevelHistory,
@@ -96,16 +103,22 @@ impl VizView {
         }
         let scale = now.duration_since(self.last).as_secs_f32() * 1000.0 / TICK_MS;
         self.last = now;
-        let (vu_moved, moved) = match step.levels {
-            Some(l) => (self.vu.update([l[0], l[1]], [l[2], l[3]], scale), self.hist.advance(scale, Some(([l[0], l[1]], [l[2], l[3]])))),
-            None => (self.vu.idle(scale), self.hist.advance(scale, None)),
+        let vu_before = vu_pixels(&self.vu);
+        let moved = match step.levels {
+            Some(l) => {
+                self.vu.update([l[0], l[1]], [l[2], l[3]], scale);
+                self.hist.advance(scale, Some(([l[0], l[1]], [l[2], l[3]])))
+            }
+            None => {
+                self.vu.idle(scale);
+                self.hist.advance(scale, None)
+            }
         };
         if !history {
             // the history picture is not shown now; free it so a later switch back cannot show an old one
             let freed = self.free_picture(window, cx);
-            // the meter is drawn from `vu` alone, so it needs drawing again only when a bar or a peak moved (the step
-            // that reaches rest included); at rest, with the engine silent or the stream stopped, the window stays still
-            return vu_moved || freed || switched;
+            // the meter is drawn from `vu` alone, so it needs drawing again only when a painted bar or peak pixel moved
+            return vu_pixels(&self.vu) != vu_before || freed || switched;
         }
         // a new picture only when the history moved; the step that finishes the fade is the last one that moves,
         // so the black picture it builds is drawn, and the ticks after it build and repaint nothing

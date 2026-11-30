@@ -38,6 +38,9 @@ const TIME_W: f32 = 96.0;
 const SOURCE_W: f32 = 118.0;
 /// A page of rows for Page Up / Page Down.
 const PAGE: isize = 12;
+/// Debounce filter input changes once history exceeds this size so typing stays responsive on large histories.
+const FILTER_DEBOUNCE_THRESHOLD: usize = 500;
+const FILTER_DEBOUNCE_MS: u64 = 140;
 
 // ---------------------------------------------------------------- the view
 
@@ -48,6 +51,8 @@ pub struct SongHistoryView {
     entries: Arc<Songs>,
     rev: u64,
     filter: Entity<InputState>,
+    filter_rev: u64,
+    _filter_task: Option<Task<()>>,
     words: Vec<String>,
     lines: Vec<Line>,
     visible: Vec<usize>,
@@ -68,23 +73,36 @@ impl SongHistoryView {
     /// Built while the main view is still being updated: the history comes in as an argument, the root is read later.
     pub fn new(root: Entity<RootView>, entries: Arc<Songs>, rev: u64, window: &mut Window, cx: &mut Context<Self>) -> SongHistoryView {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by artist, title or station"));
-        cx.subscribe(&filter, |this, input, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let text = input.read(cx).value();
+        cx.subscribe(&filter, |this, input, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
+                let text = input.read(cx).value().to_string();
+                if this.entries.len() <= FILTER_DEBOUNCE_THRESHOLD || text.is_empty() {
+                    this.filter_by(&text, cx);
+                } else {
+                    this.schedule_filter(cx);
+                }
+            }
+            InputEvent::PressEnter { .. } => {
+                let text = input.read(cx).value().to_string();
                 this.filter_by(&text, cx);
             }
+            _ => {}
         })
         .detach();
         // the main view redraws when a song is announced; the list follows when the history has changed
         cx.observe(&root, |this, _root, cx| this.follow_history(None, cx)).detach();
         let entry_text = entries.iter().map(|e| EntryText::from(e.as_ref())).collect();
-        let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), visible: Vec::new(), entry_text, picks: Picks::default(), scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
+        let mut v = SongHistoryView { root, entries, rev, filter, filter_rev: 0, _filter_task: None, words: Vec::new(), lines: Vec::new(), visible: Vec::new(), entry_text, picks: Picks::default(), scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
         v.rebuild_keeping(Kept::default(), cx);
         v
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.focus
+    }
+
+    fn focus_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |i, cx| i.focus(window, cx));
     }
 
     /// Take the controller's history when it has changed. `keep` is the entry to pick afterwards, else the picked ones
@@ -100,17 +118,34 @@ impl SongHistoryView {
             None => kept_of(&self.picks, &self.lines, &self.entries),
         };
         let entries = self.root.read(cx).app.controller.song_history.snapshot();
-        let common = self.entries.iter().zip(entries.iter()).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
-        self.entry_text.truncate(common);
-        self.entry_text.extend(entries[common..].iter().map(|e| EntryText::from(e.as_ref())));
+        sync_entry_text(&self.entries, &mut self.entry_text, &entries);
         self.entries = entries;
         self.rev = rev;
         self.rebuild_keeping(kept, cx);
     }
 
+    fn schedule_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter_rev += 1;
+        let rev = self.filter_rev;
+        self._filter_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(FILTER_DEBOUNCE_MS)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.filter_rev == rev {
+                    let text = this.filter.read(cx).value().to_string();
+                    this.filter_by(&text, cx);
+                }
+            });
+        }));
+    }
+
     /// The box holds `text`: the list follows it.
     fn filter_by(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.words = filter_words(text);
+        self.filter_rev += 1;
+        let words = filter_words(text);
+        if words == self.words {
+            return;
+        }
+        self.words = words;
         let kept = kept_of(&self.picks, &self.lines, &self.entries);
         self.rebuild_keeping(kept, cx);
     }
@@ -124,6 +159,7 @@ impl SongHistoryView {
     /// The lines from the snapshot and the filter: a heading starts each day. `kept` is what to pick, where the list
     /// still shows it.
     fn rebuild_keeping(&mut self, kept: Kept, cx: &mut Context<Self>) {
+        self.menu_row = None;
         let (today, _) = local_parts(now_secs());
         (self.lines, self.visible) = build_index(&self.entry_text, &self.words, &today);
         self.picks = picks_in(&kept, &self.lines, &self.entries);
@@ -237,6 +273,7 @@ impl SongHistoryView {
         let n = indices.len();
         self.root.update(cx, |r, cx| {
             r.pick_save("song-history.csv", cx, move |r, path, cx| {
+                let path = csv_export_path(path);
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 r.app.controller.export_generated(path, format!("{} {} saved to {name}", thousands(n as u64), songs(n)), move || {
                     let shown = indices.into_iter().map(|index| entries[index].as_ref()).collect::<Vec<_>>();
@@ -312,16 +349,19 @@ impl SongHistoryView {
             // Delete only: Backspace is for correcting text, and a removal cannot be undone
             "delete" => self.remove_picked(cx),
             "c" if ctrl => self.copy_part(Part::Song, cx),
-            "f" if ctrl => self.filter.update(cx, |i, cx| i.focus(window, cx)),
+            "f" if ctrl => self.focus_filter(window, cx),
             _ => {
                 if !(ctrl || m.alt) {
                     if let Some(c) = ev.keystroke.key_char.as_deref().filter(|c| c.chars().count() == 1 && !c.chars().any(char::is_control)) {
                         let c = c.to_string();
                         self.type_into_filter(&c, window, cx);
+                        cx.stop_propagation();
                     }
                 }
+                return;
             }
         }
+        cx.stop_propagation();
     }
 
 }

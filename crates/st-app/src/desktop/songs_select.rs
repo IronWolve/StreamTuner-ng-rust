@@ -45,7 +45,9 @@ impl Picks {
             self.lines.clear();
         }
         let (from, to) = (anchor.min(line), anchor.max(line));
-        self.lines.extend(rows.iter().copied().filter(|l| (from..=to).contains(l)));
+        let start = rows.partition_point(|&l| l < from);
+        let end = rows.partition_point(|&l| l <= to);
+        self.lines.extend(rows[start..end].iter().copied());
         (self.anchor, self.lead) = (Some(anchor), Some(line));
     }
 

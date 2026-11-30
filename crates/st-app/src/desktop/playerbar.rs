@@ -31,16 +31,19 @@ impl RootView {
         self.volume_controls(bar, cx)
     }
 
-    fn now_playing(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn now_playing(&self, cx: &mut Context<Self>) -> AnyElement {
         let v = &self.app.controller.view;
-        let me = cx.entity();
         let np = div()
             .id("now-playing")
             .flex_1()
             .overflow_hidden()
             .whitespace_nowrap()
-            .child(v.player_text.clone())
-            .when(!self.np_menu, |d| d.tooltip(|window, cx| Tooltip::new("Right-click for track options (favorite, copy, search the web, info, website)").build(window, cx)))
+            .child(v.player_text.clone());
+        if v.playing.is_none() {
+            return np.into_any_element();
+        }
+        let me = cx.entity();
+        np.when(!self.np_menu, |d| d.tooltip(|window, cx| Tooltip::new("Right-click for track options (favorite, copy, search the web, info, website)").build(window, cx)))
             .on_mouse_down(MouseButton::Right, cx.listener(|this, _ev: &MouseDownEvent, _w, cx| {
                 this.np_menu = true;
                 cx.notify();
@@ -50,11 +53,12 @@ impl RootView {
                     this.np_menu = false;
                     cx.notify();
                 }
-            }));
-        np.context_menu(move |menu, window, cx| {
-            let Some(p) = me.read(cx).app.controller.view.playing.clone() else { return menu };
-            station_menu::station_menu(menu, station_menu::From::NowPlaying, &me, &p.row, window, cx)
-        })
+            }))
+            .context_menu(move |menu, window, cx| {
+                let Some(p) = me.read(cx).app.controller.view.playing.clone() else { return menu };
+                station_menu::station_menu(menu, station_menu::From::NowPlaying, &me, &p.row, window, cx)
+            })
+            .into_any_element()
     }
 
     fn volume_controls(&self, bar: Div, cx: &mut Context<Self>) -> Div {
