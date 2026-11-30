@@ -48,6 +48,8 @@ pub(crate) enum UiEvent {
     /// Bring the window up and to the front (a media-player "Raise"); unlike `ToggleWindow` it never hides it.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ShowWindow,
+    /// The tray menu's Play / Stop entry where the desktop draws the menu.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     PlayStop,
     /// A media player's explicit Play: start the selected station unless one plays or connects. Unlike `PlayStop` it is
     /// never a toggle, so a second Play (or one that follows a click on the Play button) cannot stop what the first started.
