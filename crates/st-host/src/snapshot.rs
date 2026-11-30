@@ -3,24 +3,37 @@
 //! older generation cannot replace a newer snapshot.
 
 use crate::provider::{CallContext, ProviderError, ProviderResult};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// The fills under way: who is loading each key of a generation, and whether that is a background call.
+#[derive(Default)]
+struct Loading {
+    next: u64,
+    by_key: HashMap<(String, u64), (u64, bool)>,
+}
+
 pub struct Snapshots<T: Clone> {
     inner: Mutex<(u64, HashMap<String, (u64, T)>)>,
-    active: Mutex<HashSet<(String, u64)>>,
+    active: Mutex<Loading>,
     changed: Condvar,
 }
 
 struct Load<'a, T: Clone> {
     snapshots: &'a Snapshots<T>,
     key: (String, u64),
+    id: u64,
 }
 
 impl<T: Clone> Drop for Load<'_, T> {
     fn drop(&mut self) {
-        self.snapshots.active.lock().unwrap().remove(&self.key);
+        let mut active = self.snapshots.active.lock().unwrap();
+        // a foreground call may have taken the key over; its entry is not ours to remove
+        if active.by_key.get(&self.key).is_some_and(|(id, _)| *id == self.id) {
+            active.by_key.remove(&self.key);
+        }
+        drop(active);
         self.snapshots.changed.notify_all();
     }
 }
@@ -36,7 +49,8 @@ impl<T: Clone> Snapshots<T> {
         Self::default()
     }
 
-    /// Join a fill of this snapshot generation or become its sole loader.
+    /// Join a fill of this snapshot generation or become its loader. A call the user is waiting for does not join a
+    /// background fill, which is narrow and runs at a low priority: it loads the list itself, and later calls join it.
     pub fn get_or_load(&self, key: &str, ctx: &CallContext, fetch: impl FnOnce() -> ProviderResult<T>) -> ProviderResult<T> {
         let load = {
             let mut active = self.active.lock().unwrap();
@@ -53,15 +67,23 @@ impl<T: Clone> Snapshots<T> {
                     state.0
                 };
                 let key = (key.to_string(), generation);
-                if active.insert(key.clone()) {
-                    break Load { snapshots: self, key };
+                let join = active.by_key.get(&key).is_some_and(|(_, background)| ctx.background || !*background);
+                if !join {
+                    active.next += 1;
+                    let id = active.next;
+                    active.by_key.insert(key.clone(), (id, ctx.background));
+                    break Load { snapshots: self, key, id };
                 }
                 active = self.changed.wait_timeout(active, remaining.min(Duration::from_millis(50))).unwrap().0;
             }
         };
         match fetch() {
             Ok(value) => Ok(self.publish(key, load.key.1, value)),
-            Err(e) => self.after_error(key, load.key.1).ok_or(e),
+            // another fill of the same generation (a foreground one beside this) may have succeeded meanwhile
+            Err(e) => match self.read(key) {
+                (_, Some(value), true) => Ok(value),
+                _ => Err(e),
+            },
         }
     }
 
@@ -84,15 +106,6 @@ impl<T: Clone> Snapshots<T> {
         match g.1.get(key) {
             Some((v, newer)) if *v == g.0 => newer.clone(),
             _ => value,
-        }
-    }
-
-    /// A stale failed request may use a newer result; a current failure still raises.
-    pub fn after_error(&self, key: &str, generation: u64) -> Option<T> {
-        let g = self.inner.lock().unwrap();
-        match g.1.get(key) {
-            Some((v, val)) if generation != g.0 && *v == g.0 => Some(val.clone()),
-            _ => None,
         }
     }
 
