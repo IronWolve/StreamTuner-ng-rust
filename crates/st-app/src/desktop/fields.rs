@@ -37,6 +37,8 @@ pub struct FieldsView {
     /// False while the box is being built: the values put into the inputs then are not edits.
     pub(crate) live: bool,
     filter_revision: u64,
+    /// Typed filters not yet handed to the window.
+    unsent: bool,
 }
 
 fn number_text(n: f64) -> String {
@@ -104,7 +106,9 @@ impl FieldsView {
         // the counts of a long list arrive after the filters are typed: draw them when the table has them
         let table = root.read(cx).table.clone();
         cx.observe(&table, |_, _, cx| cx.notify()).detach();
-        FieldsView { root, cid, fields, scroll: ScrollHandle::new(), live: false, filter_revision: 0 }
+        // closing the box within the typing pause keeps what was typed
+        cx.on_release(|this, cx| this.flush(cx)).detach();
+        FieldsView { root, cid, fields, scroll: ScrollHandle::new(), live: false, filter_revision: 0, unsent: false }
     }
 
     /// The filters the inputs hold now (empty ones left out).
@@ -128,6 +132,7 @@ impl FieldsView {
     }
 
     fn schedule_push(&mut self, cx: &mut Context<Self>) {
+        self.unsent = self.live;
         self.filter_revision += 1;
         let revision = self.filter_revision;
         cx.spawn(async move |this, cx| {
@@ -146,10 +151,21 @@ impl FieldsView {
         if !self.live {
             return;
         }
+        self.send(cx);
+        cx.notify();
+    }
+
+    fn send(&mut self, cx: &mut App) {
+        self.unsent = false;
         let filters = self.collect(cx);
         let cid = self.cid.clone();
         self.root.update(cx, |r, cx| r.set_field_filters(&cid, filters, cx));
-        cx.notify();
+    }
+
+    fn flush(&mut self, cx: &mut App) {
+        if self.unsent {
+            self.send(cx);
+        }
     }
 
     fn pick(&mut self, i: usize, value: String, window: &mut Window, cx: &mut Context<Self>) {
