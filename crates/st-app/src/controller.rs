@@ -47,6 +47,8 @@ const RESULT_QUEUE: usize = 128;
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long each start-up message about a preserved data file stays up before the next one.
 const STARTUP_NOTE_HOLD: Duration = Duration::from_secs(8);
+/// How often a song history that could not be read is tried again.
+const HISTORY_RETRY_SECS: u32 = 5;
 /// The background refresh of the visible category runs every 20 minutes (plan 5.4).
 pub const BACKGROUND_REFRESH_SECS: u64 = 20 * 60;
 /// The 20-minute refresh leaves the All category and lists bigger than this to the 6-hour rule (D55).
@@ -158,7 +160,7 @@ enum Event {
     BgDone { job: u64, run: u64, cid: String, cat: String, epoch: u64, cgen: u64, cats: Option<Vec<String>>, rows: Arc<Vec<Row>>, prepared: CatalogWork, complete: bool, error: String },
     /// A favorite's stream announced (or did not announce) its song.
     SongFound { round: u64, url: String, title: Option<String> },
-    SongsLoaded(Vec<crate::songlog::SongEntry>),
+    SongsLoaded(crate::songlog::Loaded),
 }
 
 struct CatalogWork {
@@ -313,6 +315,9 @@ pub struct Controller {
     pub song_rev: u64,
     history_loading: bool,
     discard_loaded_history: bool,
+    /// The saved history could not be opened or read: it is not saved over, and the load is tried again.
+    history_unread: bool,
+    history_retry_secs: u32,
     /// Writes the history in the background, only ever the newest version; the controller never writes it itself except on quit.
     songs_saver: Arc<crate::songlog::Saver>,
     meter_on: bool,
@@ -483,11 +488,6 @@ impl Controller {
             in_search: false,
             select_after_drop: None,
         };
-        let song_history = if deferred {
-            crate::songlog::SongHistory::default()
-        } else {
-            crate::songlog::SongHistory::from_oldest_first(crate::songlog::load(d.files.root()))
-        };
         let songs_saver = crate::songlog::Saver::new(d.files.root());
         let mut c = Controller {
             d,
@@ -530,10 +530,12 @@ impl Controller {
             engine_starting,
             switch_from: None,
             last_np: String::new(),
-            song_history,
+            song_history: crate::songlog::SongHistory::default(),
             song_rev: 0,
             history_loading: false,
             discard_loaded_history: false,
+            history_unread: false,
+            history_retry_secs: 0,
             songs_saver,
             meter_on: false,
             status_expires: None,
@@ -567,16 +569,11 @@ impl Controller {
             view,
         };
         c.refresh_services();
-        if deferred {
-            let path = c.d.files.root().to_path_buf();
-            let tx = c.tx.clone();
-            c.history_loading = c.cache.submit(0, move || {
-                let rows = crate::songlog::load(&path);
-                let _ = tx.send(Event::SongsLoaded(rows));
-            }).is_ok();
-            if !c.history_loading {
-                c.song_history = crate::songlog::SongHistory::from_oldest_first(crate::songlog::load(c.d.files.root()));
-            }
+        if !deferred || !c.load_history_in_background() {
+            let loaded = crate::songlog::load(c.d.files.root());
+            c.history_unread = loaded.unread;
+            c.startup_notes.extend(loaded.note);
+            c.song_history = crate::songlog::SongHistory::from_oldest_first(loaded.entries);
         }
         if let Some(e) = no_engine {
             c.set_status(&no_engine_text(&e), false, None);
@@ -2017,14 +2014,49 @@ impl Controller {
     /// If the background queue is full the version waits and `tick_1s` queues the job again; nothing is written here
     /// (quitting saves it directly, see `shutdown`).
     fn save_songs(&self) {
-        if !self.history_loading {
+        if !self.history_loading && !self.history_unread {
             self.songs_saver.submit(&self.cache, self.song_history.snapshot(), self.song_rev);
+        }
+    }
+
+    /// Read the saved history on the cache pool; false when the job could not be queued.
+    fn load_history_in_background(&mut self) -> bool {
+        let path = self.d.files.root().to_path_buf();
+        let tx = self.tx.clone();
+        self.history_loading = self.cache.submit(0, move || {
+            let _ = tx.send(Event::SongsLoaded(crate::songlog::load(&path)));
+        }).is_ok();
+        self.history_loading
+    }
+
+    /// Put a loaded history under the songs heard since the start, and save the two together when there are any.
+    fn take_history(&mut self, loaded: crate::songlog::Loaded) {
+        self.history_loading = false;
+        // a failed retry says nothing new
+        if !(loaded.unread && self.history_unread) {
+            self.startup_notes.extend(loaded.note);
+        }
+        self.history_unread = loaded.unread;
+        if loaded.unread {
+            return;
+        }
+        let dirty = self.song_rev != 0;
+        if !std::mem::take(&mut self.discard_loaded_history) {
+            let mut rows = loaded.entries;
+            let new = self.song_history.snapshot();
+            let first_is_repeat = rows.last().zip(new.first()).is_some_and(|(a, b)| a.song == b.song && a.station == b.station);
+            rows.extend(new.iter().skip(usize::from(first_is_repeat)).cloned());
+            self.song_history = crate::songlog::SongHistory::from_oldest_first(rows);
+        }
+        self.song_rev += 1;
+        if dirty {
+            self.save_songs();
         }
     }
 
     /// Forget every song.
     pub fn clear_song_history(&mut self) {
-        self.discard_loaded_history = self.history_loading;
+        self.discard_loaded_history = self.history_loading || self.history_unread;
         self.song_history.clear();
         self.song_rev += 1;
         self.save_songs();
@@ -2308,20 +2340,7 @@ impl Controller {
             Event::AllPage { view, cid, rows, status, message, errors, complete, last } => self.on_all_page(view, cid, rows, status, message, errors, complete, last),
             Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error),
             Event::SongFound { round, url, title } => self.on_song_found(round, url, title),
-            Event::SongsLoaded(mut rows) => {
-                self.history_loading = false;
-                let dirty = self.song_rev != 0;
-                if !self.discard_loaded_history {
-                    let new = self.song_history.snapshot();
-                    let first_is_repeat = rows.last().zip(new.first()).is_some_and(|(a, b)| a.song == b.song && a.station == b.station);
-                    rows.extend(new.iter().skip(usize::from(first_is_repeat)).cloned());
-                    self.song_history = crate::songlog::SongHistory::from_oldest_first(rows);
-                }
-                self.song_rev += 1;
-                if dirty {
-                    self.save_songs();
-                }
-            }
+            Event::SongsLoaded(loaded) => self.take_history(loaded),
             Event::Resolved { play_gen, row, result } => {
                 if play_gen != self.play_gen {
                     return;
@@ -2983,6 +3002,13 @@ impl Controller {
             }
         }
         self.discord_tick();
+        if self.history_unread && !self.history_loading {
+            self.history_retry_secs += 1;
+            if self.history_retry_secs >= HISTORY_RETRY_SECS {
+                self.history_retry_secs = 0;
+                self.load_history_in_background();
+            }
+        }
         // a song history version the full background queue refused earlier
         self.songs_saver.retry(&self.cache);
         let mut errs = self.d.files.drain_errors();
@@ -3079,7 +3105,7 @@ impl Controller {
     /// file): each is shown once, naming the file, one after another, in the notice and the status bar. The notice is held
     /// like `hold_notice`, so the Favorites load that follows the first screen does not replace it.
     pub fn show_startup_notes(&mut self, notes: Vec<String>) {
-        self.startup_notes = notes;
+        self.startup_notes.splice(0..0, notes);
         self.next_startup_note();
     }
 
@@ -3202,7 +3228,12 @@ impl Controller {
     }
 
     #[cfg(feature = "desktop")]
-    pub(crate) fn retry_saves(&self) {
+    pub(crate) fn retry_saves(&mut self) {
+        // songs heard while the saved history could not be read: one more try before the program ends
+        if self.history_unread && !self.history_loading && self.song_rev != 0 {
+            let loaded = crate::songlog::load(self.d.files.root());
+            self.take_history(loaded);
+        }
         self.d.files.retry_failed();
         self.songs_saver.retry_failed(&self.cache);
     }

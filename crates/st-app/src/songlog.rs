@@ -125,17 +125,29 @@ fn text(o: &serde_json::Map<String, Value>, k: &str) -> String {
     o.get(k).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
+/// What a load found.
+#[derive(Debug, Default)]
+pub struct Loaded {
+    /// The saved history, oldest first.
+    pub entries: Vec<SongEntry>,
+    /// What the user has to be told about the file.
+    pub note: Option<String>,
+    /// The file is there but could not be opened or read: nothing may be saved over it, and the load is worth another try.
+    pub unread: bool,
+}
+
 /// Move a history file that cannot be read as a list to `song_history.json.bad-<n>` (the first number not taken), so the
 /// damaged bytes are kept and no later save or earlier set-aside file is overwritten. The name is claimed first with an
 /// empty file, which the move then replaces.
-fn set_aside(root: &Path) -> std::io::Result<()> {
+fn set_aside(root: &Path) -> std::io::Result<String> {
     let from = root.join(FILE);
     for n in 1..=u32::MAX {
-        let to = root.join(format!("{FILE}.bad-{n}"));
+        let name = format!("{FILE}.bad-{n}");
+        let to = root.join(&name);
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
             Ok(claim) => {
                 drop(claim);
-                return std::fs::rename(&from, &to).inspect_err(|_| {
+                return std::fs::rename(&from, &to).map(|()| name).inspect_err(|_| {
                     let _ = std::fs::remove_file(&to);
                 });
             }
@@ -152,33 +164,50 @@ fn stuck() -> &'static Mutex<HashSet<PathBuf>> {
     STUCK.get_or_init(Default::default)
 }
 
-fn keep_aside(root: &Path) {
-    if set_aside(root).is_err() {
-        stuck().lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf());
-    }
+/// Set a damaged file aside and say where it went.
+fn keep_aside(root: &Path) -> Loaded {
+    let note = match set_aside(root) {
+        Ok(name) => format!("The song history file is damaged. It was kept as {name} in the data folder and a new history was started."),
+        Err(e) => {
+            stuck().lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf());
+            format!("{FILE} is damaged and could not be moved aside ({e}); it is not saved over.")
+        }
+    };
+    Loaded { note: Some(note), ..Loaded::default() }
 }
 
-/// The saved history, oldest first (the file lists the newest first). A missing file gives an empty list. A file that
-/// cannot be read as a list is damaged: it is moved aside (see `set_aside`) and the history starts empty, so the next
-/// save can never replace it. An entry that cannot be read inside a good list is skipped.
-pub fn load(root: &Path) -> Vec<SongEntry> {
+/// The data folders whose history file could not be opened or read: nothing is saved there until a load reads it.
+fn unread() -> &'static Mutex<HashSet<PathBuf>> {
+    static UNREAD: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    UNREAD.get_or_init(Default::default)
+}
+
+fn cannot_read(root: &Path, why: &dyn std::fmt::Display) -> Loaded {
+    unread().lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_path_buf());
+    let note = format!("{FILE} could not be read ({why}). It was left as it is; songs heard now are saved once it can be read.");
+    Loaded { entries: Vec::new(), note: Some(note), unread: true }
+}
+
+/// The saved history, oldest first (the file lists the newest first). A missing file gives an empty list. A file whose
+/// contents are not a list is damaged: it is moved aside (see `set_aside`) and the history starts empty, so the next
+/// save can never replace it. A file that cannot be opened or read may well be good: it stays where it is and nothing is
+/// saved over it. An entry that cannot be read inside a good list is skipped.
+pub fn load(root: &Path) -> Loaded {
     written().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+    stuck().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+    unread().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     let file = match std::fs::File::open(root.join(FILE)) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Vec::new(),
-        Err(_) => {
-            keep_aside(root);
-            return Vec::new();
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Loaded::default(),
+        Err(e) => return cannot_read(root, &e),
     };
     let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
     use serde::Deserializer as _;
     match deserializer.deserialize_seq(HistoryVisitor).and_then(|rows| deserializer.end().map(|()| rows)) {
-        Ok(rows) => rows,
-        Err(_) => {
+        Ok(entries) => Loaded { entries, ..Loaded::default() },
+        Err(e) => {
             drop(deserializer);
-            keep_aside(root);
-            Vec::new()
+            if e.is_io() { cannot_read(root, &e) } else { keep_aside(root) }
         }
     }
 }
@@ -222,10 +251,13 @@ pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()>
     if last.get(root).is_some_and(|w| *w >= rev) {
         return Ok(());
     }
+    if unread().lock().unwrap_or_else(|e| e.into_inner()).contains(root) {
+        return Err(std::io::Error::other("the saved history could not be read yet"));
+    }
     // a damaged file that is still in place: try to move it aside again, and never write over it
     if stuck().lock().unwrap_or_else(|e| e.into_inner()).contains(root) {
         match set_aside(root) {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
