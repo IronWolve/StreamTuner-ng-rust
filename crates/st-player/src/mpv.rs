@@ -127,12 +127,19 @@ fn candidates() -> Vec<PathBuf> {
 impl Mpv {
     /// Load the library from `explicit` or the usual places, check its API version, create (not initialise) a handle.
     pub fn load(explicit: Option<PathBuf>) -> Result<Mpv, String> {
-        let list = match explicit {
+        Self::load_from(match explicit {
             Some(p) => vec![p],
             None => candidates(),
-        };
+        })
+    }
+
+    /// Try each place in turn. When none works the reason is, in this order: a library that loaded but is not usable,
+    /// the first file that is there but would not load (a missing dependency, the wrong architecture), the last name
+    /// that was not found.
+    fn load_from(list: Vec<PathBuf>) -> Result<Mpv, String> {
         let mut last = String::from("libmpv not found");
         let mut binding_error = None;
+        let mut present_error = None;
         for path in list {
             match unsafe { Library::new(&path) } {
                 Ok(lib) => match unsafe { Self::bind(lib) } {
@@ -141,10 +148,17 @@ impl Mpv {
                         binding_error.get_or_insert(e);
                     }
                 },
-                Err(e) => last = e.to_string().lines().next().unwrap_or("libmpv not found").to_string(),
+                Err(e) => {
+                    // the system's own words (which file, and why) when it gave any
+                    let why = std::error::Error::source(&e).map(|system| system.to_string()).filter(|text| !text.trim().is_empty()).unwrap_or_else(|| e.to_string());
+                    last = why.lines().next().unwrap_or("libmpv not found").to_string();
+                    if present_error.is_none() && path.is_file() {
+                        present_error = Some(last.clone());
+                    }
+                }
             }
         }
-        Err(binding_error.unwrap_or(last))
+        Err(binding_error.or(present_error).unwrap_or(last))
     }
 
     unsafe fn bind(lib: Library) -> Result<Mpv, String> {
@@ -348,3 +362,6 @@ pub enum Ev {
     FileLoaded,
     Other,
 }
+
+#[cfg(test)]
+include!("mpv.tests.rs");
