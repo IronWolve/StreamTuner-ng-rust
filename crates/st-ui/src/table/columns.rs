@@ -192,6 +192,11 @@ impl Populated {
     }
 }
 
+/// A column fitted to what it shows: the text, the cell's padding and border, between 48 and 460.
+pub(super) fn fitted_width(need: f32) -> f32 {
+    (need.ceil() + 23.0).clamp(48.0, 460.0)
+}
+
 /// The width of an extra column that is (re)created: the one it has now, else the feed's saved one, else 100.
 pub(super) fn extra_width(key: &str, current: &[(String, f32)], saved: &[(String, f32)]) -> f32 {
     current.iter().chain(saved).find(|(k, _)| k == key).map_or(100.0, |(_, w)| *w)
@@ -282,6 +287,46 @@ impl StationTable {
     pub fn column_choices(&self) -> Vec<(String, String, bool)> {
         let shown: Vec<String> = self.visible().iter().map(|c| col_key(&c.col)).collect();
         self.columns.iter().map(|c| (col_key(&c.col), c.label.clone(), shown.contains(&col_key(&c.col)))).collect()
+    }
+
+    /// Whether any loaded row has something in this column.
+    pub fn field_has_data(&self, key: &str) -> bool {
+        col_from_key(key).is_some_and(|c| self.list.has(&c))
+    }
+
+    /// Give every shown column the width its heading and cells need. The first 1000 rows of the list as shown are
+    /// measured, which is enough to size a column and quick on a long list.
+    pub fn fit_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let theme = gpui_kit::component::Theme::global(cx);
+        let (family, size) = (theme.font_family.clone(), theme.font_size);
+        let measure = |text: &str, bold: bool| -> f32 {
+            if text.is_empty() {
+                return 0.0;
+            }
+            let line: SharedString = text.replace(['\n', '\r'], " ").into();
+            let mut face = font(family.clone());
+            if bold {
+                face.weight = FontWeight::BOLD;
+            }
+            let run = TextRun { len: line.len(), font: face, color: Hsla::default(), background_color: None, underline: None, strikethrough: None };
+            window.text_system().shape_line(line, size, &[run], None).width.into()
+        };
+        let mut widths = self.widths();
+        for column in self.visible() {
+            // the sort mark takes room beside the heading
+            let mut need = measure(&format!("{} \u{25be}", column.label), true);
+            let picture = if column.col == Col::Title { 22.0 } else { 0.0 };
+            for &i in self.list.order.iter().take(1000) {
+                let row = self.list.index.playing.get(&self.list.rows, i as usize);
+                need = need.max(measure(&self.cell(row.as_ref(), &column.col), false) + picture);
+            }
+            let key = col_key(&column.col);
+            if let Some((_, width)) = widths.iter_mut().find(|(k, _)| *k == key) {
+                *width = fitted_width(need);
+            }
+        }
+        self.set_widths(&widths, cx);
+        cx.emit(TableEvent::ColumnsChanged);
     }
 
     /// Current widths by key, for `ui_columns`.

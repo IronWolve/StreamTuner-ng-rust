@@ -2,6 +2,7 @@
 
 use super::RootView;
 use gpui_kit::prelude::*;
+use gpui_kit::Window;
 use serde_json::{json, Value};
 use st_ui::apply_theme;
 use std::path::PathBuf;
@@ -274,6 +275,19 @@ impl RootView {
         }
         self.table.update(cx, |t, cx| t.reset_columns(cx));
         self.app.controller.set_status("Columns reset for this feed", false, Some(3));
+        cx.notify();
+    }
+
+    /// The title of the list on screen, for the Columns menu's heading.
+    pub(crate) fn feed_title(&self) -> String {
+        let cid = self.app.controller.view.current_service.as_deref();
+        cid.and_then(|c| self.app.controller.deps().host.meta(c)).map(|m| m.title).unwrap_or_else(|| "this list".to_string())
+    }
+
+    /// Fit every shown column to its contents; the table reports the new widths, which are then saved.
+    pub(crate) fn fit_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| t.fit_columns(window, cx));
+        self.app.controller.set_status("Columns fitted to their contents", false, Some(3));
         cx.notify();
     }
 

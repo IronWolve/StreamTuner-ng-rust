@@ -237,6 +237,9 @@ impl Render for StationTable {
         .track_scroll(&self.scroll)
         .w_full()
         .flex_1();
+        // a right-click below the last row (or in an empty list) offers the fields alone
+        let blank = self.header_menu.clone().map(|f| div().id("table-blank").absolute().left_0().right_0().bottom_0().top(px(count as f32 * ROW_HEIGHT)).context_menu(move |menu, window, cx| f(menu, window, cx)));
+        let list = div().relative().flex_1().min_h(px(0.0)).w_full().flex().flex_col().child(list).children(blank);
         div()
             .id("station-table")
             .track_focus(&self.focus)

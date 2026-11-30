@@ -11,6 +11,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -203,8 +204,10 @@ impl Render for FieldsView {
             .map(|(i, f)| {
                 let is_shown = f.key == "title" || choices.iter().find(|(k, _, _)| *k == f.key).is_some_and(|(_, _, s)| *s);
                 let key = f.key.clone();
+                let empty = f.key != "title" && total > 0 && !self.root.read(cx).table.read(cx).field_has_data(&f.key);
+                let label = if empty { format!("{}  \u{b7} none here", f.label) } else { f.label.clone() };
                 let tick = Checkbox::new(SharedString::from(format!("fld-show-{i}")))
-                    .label(f.label.clone())
+                    .label(label)
                     .checked(is_shown)
                     .disabled(f.key == "title")
                     .on_click(cx.listener(move |this, _on: &bool, _w, cx| {
@@ -244,7 +247,8 @@ impl Render for FieldsView {
                         .into_any_element(),
                     FieldKind::Date => div().flex_1().child(div().w(px(200.0)).child(Input::new(&f.inputs[0]))).into_any_element(),
                 };
-                div().flex().flex_row().items_center().gap_3().child(div().w(px(170.0)).flex_none().child(tick)).child(controls).into_any_element()
+                let tick = div().id(SharedString::from(format!("fld-tick-{i}"))).w(px(230.0)).flex_none().child(tick).when(empty, |d| d.tooltip(|window, cx| Tooltip::new("This list has no values for this field yet").build(window, cx)));
+                div().flex().flex_row().items_center().gap_3().child(tick).child(controls).into_any_element()
             })
             .collect();
         let active = self.fields.iter().filter(|f| f.inputs.iter().any(|i| !i.read(cx).value().trim().is_empty())).count();
@@ -278,6 +282,7 @@ impl RootView {
         let saved = self.field_filters.get(&cid).cloned().unwrap_or_default();
         let offered: Vec<String> = self.field_choices(cx).into_iter().map(|(k, _, _)| k).collect();
         let me = cx.entity();
+        let root = me.clone();
         let mut spec = self.dialog_spec("fields", format!("Fields \u{2014} {title}"), (780.0, 640.0), (560.0, 360.0));
         spec.scroll = false;
         spec.reuse = Reuse::Replace;
@@ -287,9 +292,13 @@ impl RootView {
             window.defer(cx, move |_w, cx| ready.update(cx, |v, _| v.live = true));
             Box::new(move |_w, _cx| {
                 let clear = view.clone();
+                let (fit, reset) = (root.clone(), root.clone());
                 Parts {
                     body: view.clone().into_any_element(),
                     footer: Some(buttons(vec![
+                        // these act on the main window's table, which holds the feed this box describes
+                        Button::new("fld-fit").label("Fit to contents").on_click(move |_, window, cx| fit.update(cx, |r, cx| r.fit_columns(window, cx))).into_any_element(),
+                        Button::new("fld-reset").label("Reset").tooltip("Back to this feed\u{2019}s default fields, widths and order").on_click(move |_, _w, cx| reset.update(cx, |r, cx| r.reset_columns(cx))).into_any_element(),
                         Button::new("fld-clear").label("Clear filters").on_click(move |_, window, cx| clear.update(cx, |v, cx| v.clear(window, cx))).into_any_element(),
                         Button::new("fld-close").label("Close").on_click(|_, window, _| window.remove_window()).into_any_element(),
                     ])),

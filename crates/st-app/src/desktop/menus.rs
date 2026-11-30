@@ -54,6 +54,8 @@ fn disabled_service(title: &str) -> PopupMenuItem {
 /// menu opens, so it follows the feed.
 pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu {
     let choices = me.read(cx).field_choices(cx);
+    let feed = me.read(cx).feed_title();
+    menu = menu.item(PopupMenuItem::new(format!("Fields for {feed}")).disabled(true));
     for (key, label, shown) in choices {
         if key == "title" {
             menu = menu.item(PopupMenuItem::new(label).checked(true).disabled(true));
@@ -62,7 +64,10 @@ pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu
             menu = menu.item(check(&label, shown, me, move |t, _w, cx| t.toggle_column(&k, cx)));
         }
     }
-    menu.separator().item(item("Fields\u{2026}", me, |t, w, cx| t.fields_dialog(w, cx))).item(item("Reset this feed\u{2019}s columns", me, |t, _w, cx| t.reset_columns(cx)))
+    menu.separator()
+        .item(item("Fields\u{2026}", me, |t, w, cx| t.fields_dialog(w, cx)))
+        .item(item("Fit columns to contents", me, |t, w, cx| t.fit_columns(w, cx)))
+        .item(item("Reset this feed\u{2019}s columns", me, |t, _w, cx| t.reset_columns(cx)))
 }
 
 /// Move through a theme list. `dir` is -1 or 1, and the ends wrap.
