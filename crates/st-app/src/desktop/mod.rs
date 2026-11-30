@@ -771,6 +771,12 @@ impl RootView {
         cx.stop_propagation();
     }
 
+    /// Whether Play has something to start (a selected station, or the last one that played) and Stop something to end.
+    pub(crate) fn play_and_stop(&self, cx: &gpui_kit::App) -> (bool, bool) {
+        let playing = self.app.controller.view.playing.is_some();
+        (self.last_row.is_some() || self.table.read(cx).selected_row().is_some(), playing)
+    }
+
     /// Space: with the station list focused and a different row selected, switch to it; otherwise play or stop.
     pub(crate) fn space_pressed(&mut self, table_focused: bool, cx: &mut Context<Self>) {
         if table_focused {
@@ -1187,7 +1193,7 @@ impl Render for RootView {
                     )
                     .children(self.art_box(&t)),
             )
-            .child(div().id("h1").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(0))))
+            .child(div().id("h1").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(0))).child(grip_marks()))
             .child(
                 div()
                     .w(px(self.categories_w))
@@ -1224,7 +1230,7 @@ impl Render for RootView {
                             .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.cats_scroll).mode(ScrollbarMode::Always))),
                     ),
             )
-            .child(div().id("h2").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(1))))
+            .child(div().id("h2").w(px(HANDLE)).h_full().cursor_col_resize().hover(|d| d.bg(t.scroll_hi)).on_mouse_down(MouseButton::Left, cx.listener(|this, _e, _w, _cx| this.dragging = Some(1))).child(grip_marks()))
             .child(station_pane);
         let status = div()
             .h(px(STATUS_H))
@@ -1519,6 +1525,21 @@ fn _row_unused(_: &Row) {}
 /// The width a dragged side pane takes: not so wide that the other pane's handle or the station list leaves the window.
 fn pane_width(wanted: f32, other: f32, window: f32) -> f32 {
     wanted.min(window - 2.0 * MARGIN - 2.0 * HANDLE - other - STATION_MIN).clamp(0.0, 2000.0)
+}
+
+/// The dotted grip in the middle of a splitter handle: six 2 px dots, one every 3 px.
+fn grip_marks() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let x = bounds.origin.x + px(1.0);
+            let top = bounds.origin.y + (bounds.size.height - px(17.0)) / 2.0;
+            for dot in 0..6 {
+                window.paint_quad(fill(Bounds { origin: point(x, top + px(dot as f32 * 3.0)), size: size(px(2.0), px(2.0)) }, color([108, 109, 111])));
+            }
+        },
+    )
+    .size_full()
 }
 
 /// The service and category on screen.

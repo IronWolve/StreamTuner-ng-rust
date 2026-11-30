@@ -41,6 +41,15 @@ fn nav_item(label: &str, id: &'static str, tip: &'static str, enabled: bool, me:
     })
 }
 
+/// A switched-off service in the Services menu: it cannot be ticked, and says where to switch it on.
+fn disabled_service(title: &str) -> PopupMenuItem {
+    let label = format!("{title} (disabled)");
+    PopupMenuItem::element(move |_w, _cx| {
+        div().id(SharedString::from(label.clone())).flex_1().child(label.clone()).tooltip(|window, cx| Tooltip::new("Enable this service in Options \u{2192} Plugins").build(window, cx))
+    })
+    .disabled(true)
+}
+
 /// One checkable item per field of the feed on screen (Station locked on), then Fields... and Reset; built each time the
 /// menu opens, so it follows the feed.
 pub(crate) fn columns_items(mut menu: PopupMenu, me: &Me, cx: &App) -> PopupMenu {
@@ -170,9 +179,10 @@ pub(crate) type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<Pop
 pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
         let me = me.clone();
         let m1 = me.clone();
-        let file: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, _cx: &mut Context<PopupMenu>| {
+        let file: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, cx: &mut Context<PopupMenu>| {
+            let adding = m1.read(cx).app.controller.batch_pending;
             menu.item(item("Open Location\u{2026}   Ctrl+L", &m1, |t, w, cx| t.open_location_dialog(w, cx)))
-                .item(item("Add station\u{2026}   Ctrl+N", &m1, |t, w, cx| t.add_station_dialog(w, cx)))
+                .item(item("Add station\u{2026}   Ctrl+N", &m1, |t, w, cx| t.add_station_dialog(w, cx)).disabled(adding))
                 .separator()
                 .item(item("Quit   Ctrl+Q", &m1, |t, w, cx| t.quit_app(w, cx)))
         });
@@ -295,7 +305,7 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
                         cx.notify();
                     }))
                 } else {
-                    menu.item(PopupMenuItem::new(format!("{title} (disabled)")).disabled(true))
+                    menu.item(disabled_service(&title))
                 };
             }
             menu.separator().item(item("Manage Plugins\u{2026}", &m3, |t, w, cx| t.options_dialog(w, cx)))
@@ -304,14 +314,17 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
         let playback: MenuBuilder = Rc::new(move |menu: PopupMenu, _w: &mut Window, cx: &mut Context<PopupMenu>| {
             let norm = m4.read(cx).app.controller.view.normalize;
             let muted = m4.read(cx).app.controller.view.muted;
+            let (can_play, can_stop) = m4.read(cx).play_and_stop(cx);
             menu.item(item("Play", &m4, |t, _w, cx| {
                 t.play_selected_or_last(cx);
                 cx.notify();
-            }))
+            })
+            .disabled(!can_play))
             .item(item("Stop   Ctrl+.", &m4, |t, _w, cx| {
                 t.app.controller.stop();
                 cx.notify();
-            }))
+            })
+            .disabled(!can_stop))
             .separator()
             .item(check("Mute   Ctrl+M", muted, &m4, |t, _w, cx| t.set_mute_from_ui(cx)))
             .item(check("Normalize loudness", norm, &m4, |t, _w, cx| {
