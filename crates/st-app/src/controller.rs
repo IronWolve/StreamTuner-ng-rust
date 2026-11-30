@@ -207,6 +207,15 @@ struct ReloadAll {
     pause_until: Option<Instant>,
 }
 
+/// What asking for a background refresh came to.
+enum BgStart {
+    Started,
+    /// Nothing to fetch: a derived view, or the same list already on its way.
+    Skipped,
+    /// The work queue is full.
+    Refused,
+}
+
 /// Looking up the songs of the favorites: how many streams are asked, answered and had a song.
 #[derive(Default)]
 struct SongHunt {
@@ -1553,18 +1562,17 @@ impl Controller {
     }
 
     /// Refresh one saved list in the background (`with_categories`: the feed's category list too; `run`: the Reload all run
-    /// it belongs to, 0 for none). Returns false when nothing was started: a derived view, the same key already in
-    /// flight, or the key being loaded in the foreground.
-    fn bg_refresh_pair(&mut self, cid: &str, cat: &str, with_categories: bool, run: u64) -> bool {
+    /// it belongs to, 0 for none).
+    fn bg_refresh_pair(&mut self, cid: &str, cat: &str, with_categories: bool, run: u64) -> BgStart {
         let (cid, cat) = (cid.to_string(), cat.to_string());
-        let Some(meta) = self.meta(&cid) else { return false };
+        let Some(meta) = self.meta(&cid) else { return BgStart::Skipped };
         if meta.listeners_category.as_deref() == Some(cat.as_str()) {
-            return false;
+            return BgStart::Skipped;
         }
         let key = (cid.clone(), cat.clone());
         let stop_on_repeat = !meta.overlapping_pages;
         if self.bg.contains_key(&key) || self.load.as_ref().is_some_and(|l| l.cid == cid && l.category == cat) {
-            return false;
+            return BgStart::Skipped;
         }
         let epoch = *self.epochs.get(&cid).unwrap_or(&0);
         let cgen = self.cache_gen;
@@ -1664,9 +1672,9 @@ impl Controller {
         };
         if self.work.submit(10, job).is_err() {
             self.bg.remove(&key);
-            return false;
+            return BgStart::Refused;
         }
-        true
+        BgStart::Started
     }
 
     // ------------------------------------------------------------------ the songs of the favorites
@@ -1894,10 +1902,20 @@ impl Controller {
             let Some(i) = pick else { break };
             let Some((cid, cat, with_categories)) = self.ra.as_mut().and_then(|r| r.queue.remove(i)) else { break };
             let run = self.ra.as_ref().map_or(0, |r| r.id);
-            if !self.bg_refresh_pair(&cid, &cat, with_categories, run) {
-                if let Some(r) = self.ra.as_mut() {
-                    r.waiting.remove(&(cid, cat));
-                    r.done += 1;
+            match self.bg_refresh_pair(&cid, &cat, with_categories, run) {
+                BgStart::Started => {}
+                BgStart::Skipped => {
+                    if let Some(r) = self.ra.as_mut() {
+                        r.waiting.remove(&(cid, cat));
+                        r.done += 1;
+                    }
+                }
+                // no room now: the list waits for the next second
+                BgStart::Refused => {
+                    if let Some(r) = self.ra.as_mut() {
+                        r.queue.insert(i, (cid, cat, with_categories));
+                    }
+                    break;
                 }
             }
         }
@@ -1933,7 +1951,8 @@ impl Controller {
             self.ra = None;
             self.view.reload_all = false;
             self.set_status(&text, failed_any, Some(15));
-        } else {
+        } else if !self.view.status.error && self.status_expires.is_none() {
+            // progress never covers an error, or a timed message that is still up
             let tail = if self.view.playing.is_some() { "; one list at a time while music plays" } else { "" };
             let text = format!("Reload all: {} of {} lists done\u{2026} ({} now, at most {}{tail})", n(r.done), n(r.total), conns(now), conns(peak));
             self.set_status(&text, false, None);
@@ -2484,12 +2503,13 @@ impl Controller {
             self.set_status(&txt, false, None);
             return;
         }
-        // a whole load: what an earlier failure or the refresh said no longer applies
-        self.view.notice = match final_rows.is_empty() {
-            false => String::new(),
-            true if message.is_empty() || message == "no results" => self.empty_message(),
-            true => message.clone(),
-        };
+        // a whole load: what an earlier failure or the refresh said no longer applies (the derived view keeps its
+        // heading until the filtered list is made)
+        if final_rows.is_empty() {
+            self.view.notice = if message.is_empty() || message == "no results" { self.empty_message() } else { message.clone() };
+        } else if !derived {
+            self.view.notice.clear();
+        }
         let status_text = match &search {
             Some(q) => format!("{} results \u{2014} {title}: \u{201c}{q}\u{201d}", n(final_rows.len())),
             None => {
@@ -2974,6 +2994,12 @@ impl Controller {
     #[doc(hidden)]
     pub fn io_pool_pending(&self) -> usize {
         self.io.pending()
+    }
+
+    /// Test hook: a job on the pool the directory fetches run on (`Err` when its queue is full).
+    #[doc(hidden)]
+    pub fn work_pool_submit(&self, job: impl FnOnce() + Send + 'static) -> Result<(), &'static str> {
+        self.work.submit(0, job)
     }
 
     /// Test hook: a job on the cache pool, the one the song history is saved on (`Err` when its queue is full).
