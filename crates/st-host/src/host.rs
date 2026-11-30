@@ -3,11 +3,12 @@
 use crate::messages as msg;
 use crate::provider::{CallContext, OptionSource, PageResult, Provider, ProviderError};
 use indexmap::IndexMap;
-use st_core::row::{station_candidates, valid_columns};
+use st_core::candidates::{check_rows, Checked};
+use st_core::row::valid_columns;
 use st_core::security::{is_secret_key, redact_text, valid_id, valid_url, MAX_ROWS};
 use st_core::{CallResult, ExtraColumn, Row, Status};
 use st_net::{CancelToken, HttpService};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -555,9 +556,7 @@ impl PluginHost {
                     _ => unreachable!(),
                 };
                 let columns = self.columns_for(cid);
-                let mut rejected = Vec::new();
-                let mut ignored = BTreeSet::new();
-                let data = station_candidates(rows.into_iter().map(|r| r.to_value()), local, Some(&mut rejected), Some(&columns), Some(&mut ignored));
+                let Checked { rows: data, rejected, ignored } = check_rows(rows, local, &columns);
                 if !ignored.is_empty() {
                     let mut g = self.inner.lock().unwrap();
                     if let Some(h) = g.health.get_mut(cid) {

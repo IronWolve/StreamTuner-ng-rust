@@ -135,7 +135,7 @@ impl Row {
     }
 }
 
-const I31: i128 = (1 << 31) - 1;
+pub(crate) const I31: i128 = (1 << 31) - 1;
 const I53: i128 = 1 << 53;
 
 /// Lenient integer conversion of a JSON value; `None` where the original rejects it.
@@ -162,7 +162,7 @@ pub fn to_count(v: Option<&Value>) -> u32 {
     v.and_then(py_int).map_or(0, |i| i.clamp(0, I31) as u32)
 }
 
-fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<ExtraValue> {
+pub(crate) fn coerce_extra(value: &Value, kind: Option<ExtraKind>) -> Option<ExtraValue> {
     // bool counts as int
     let as_int_bool;
     let value = if let Value::Bool(b) = value {

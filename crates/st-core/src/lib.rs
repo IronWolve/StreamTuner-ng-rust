@@ -1,6 +1,7 @@
 //! st-core: rows, validators, redaction, identity, result types. GUI-free, no I/O.
 //! See docs/plan.md section 9.2.
 
+pub mod candidates;
 pub mod identity;
 pub mod compat;
 pub mod result;

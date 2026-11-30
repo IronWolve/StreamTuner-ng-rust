@@ -83,6 +83,7 @@
 !/crates/st-app/src/songlog.rs
 !/crates/st-app/src/songs.rs
 !/crates/st-core/Cargo.toml
+!/crates/st-core/src/candidates.rs
 !/crates/st-core/src/compat.rs
 !/crates/st-core/src/identity.rs
 !/crates/st-core/src/lib.rs
