@@ -142,6 +142,13 @@ impl Commands {
         self.jobs.push(cmd);
         true
     }
+
+    /// The adapter is gone: nothing more is taken, and what waits is dropped, so a shutdown that is waiting for its
+    /// answer sees at once that none will come.
+    fn close(&mut self) {
+        self.closed = true;
+        self.jobs.clear();
+    }
 }
 
 #[derive(Default)]
@@ -367,7 +374,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
         Ok(m) => m,
         Err(e) => {
             fail(&shared, e);
-            queue.lock().unwrap().closed = true;
+            queue.lock().unwrap().close();
             return;
         }
     };
@@ -412,7 +419,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
     if let Err(e) = init {
         mpv.destroy();
         fail(&shared, e.lines().next().unwrap_or("engine init failed").to_string());
-        queue.lock().unwrap().closed = true;
+        queue.lock().unwrap().close();
         return;
     }
     shared.lock().unwrap().snap.state = EngineState::Ready;
@@ -519,7 +526,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
             Ev::Shutdown => {
                 mpv.destroy();
                 fail(&shared, "Audio engine stopped".into());
-                queue.lock().unwrap().closed = true;
+                queue.lock().unwrap().close();
                 return;
             }
             Ev::StartFile(entry) => {
