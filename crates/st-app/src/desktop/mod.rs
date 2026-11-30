@@ -415,7 +415,7 @@ impl RootView {
             self.extra_cid = self.app.controller.view.current_service.clone();
             self.apply_hidden_extra(cx);
             self.apply_feed_columns(cx);
-            self.apply_field_filters(cx);
+            self.give_field_filters(cx);
             self.icons.set_current_service(self.extra_cid.as_deref().unwrap_or(""));
         }
         let category = self.app.controller.view.current_category.clone();
@@ -513,6 +513,10 @@ impl RootView {
             let patches = std::mem::take(&mut self.app.controller.view.row_patch);
             self.table.update(cx, |t, cx| t.set_rows_playing(&patches, cx));
             changed = true;
+        }
+        // after the rows: counts of a feed just entered are said from its own stations
+        if self.match_report == Some(MatchReport::Fields) {
+            self.report_matches(cx);
         }
         if changed {
             cx.notify();
@@ -649,8 +653,12 @@ impl RootView {
         if self.table.read(cx).settling() {
             return;
         }
-        let Some(report) = self.match_report.take() else { return };
+        let Some(report) = self.match_report else { return };
         let (shown, total) = self.table.read(cx).counts();
+        if !has_counts(report, total) {
+            return;
+        }
+        self.match_report = None;
         self.app.controller.set_status(&match_message(report, shown, total), false, None);
     }
 
@@ -1524,6 +1532,11 @@ fn left_the_list(was: &Shown, now: &Shown) -> bool {
 pub(crate) enum MatchReport {
     Search,
     Fields,
+}
+
+/// Field filters can be on before their feed's stations have arrived: nothing is said about an empty list.
+fn has_counts(report: MatchReport, total: usize) -> bool {
+    report != MatchReport::Fields || total > 0
 }
 
 fn match_message(report: MatchReport, shown: usize, total: usize) -> String {

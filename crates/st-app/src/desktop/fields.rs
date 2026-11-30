@@ -295,8 +295,15 @@ impl RootView {
         cx.notify();
     }
 
-    /// Give the table the filters of the feed on screen (also when switching feeds).
+    /// The filters of the feed on screen changed: the table takes them and the status line says what they leave.
     pub(crate) fn apply_field_filters(&mut self, cx: &mut Context<Self>) {
+        self.give_field_filters(cx);
+        self.report_matches(cx);
+    }
+
+    /// Give the table the filters of the feed on screen. On a switch of feeds it still holds the old feed's rows, so the
+    /// counts are said only once the new ones are there.
+    pub(crate) fn give_field_filters(&mut self, cx: &mut Context<Self>) {
         let active: Vec<(Col, FieldFilter)> = self
             .app
             .controller
@@ -313,7 +320,6 @@ impl RootView {
         } else if self.match_report == Some(super::MatchReport::Fields) {
             self.match_report = None;
         }
-        self.report_matches(cx);
     }
 
     pub(crate) fn has_field_filters(&self, cid: &str) -> bool {
