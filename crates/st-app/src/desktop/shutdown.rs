@@ -69,6 +69,9 @@ impl RootView {
                 self.schedule_close_retry(window, cx);
             } else {
                 self.closing = None;
+                // a Quit from the tray may find the window hidden: the reason must be on screen
+                self.window_hidden = false;
+                super::integration::set_window_visible(window, true);
                 self.app.controller.set_status("Changes are not saved yet. Keep this window open and retry closing after storage is available.", true, None);
             }
             cx.notify();
