@@ -3,8 +3,10 @@
 //! (`song_history.json`, beside the settings, so it travels with a portable app) and survives a restart. The newest
 //! entry comes first in the file and nothing is dropped: the list is kept until the user clears it. In memory the list
 //! is held oldest first (a new song is a push at the end) behind an `Arc` that the save job and the history window share.
+//! A history written by the original app (`{"version":1,"entries":[…]}`) is converted when it is first loaded.
 
 use serde_json::{json, Value};
+use st_core::row::station_row;
 use st_store::files::atomic_write_with;
 use st_store::StoreError;
 use std::collections::{HashMap, HashSet};
@@ -203,8 +205,12 @@ pub fn load(root: &Path) -> Loaded {
     };
     let mut deserializer = serde_json::Deserializer::from_reader(BufReader::new(file));
     use serde::Deserializer as _;
-    match deserializer.deserialize_seq(HistoryVisitor).and_then(|rows| deserializer.end().map(|()| rows)) {
-        Ok(entries) => Loaded { entries, ..Loaded::default() },
+    match deserializer.deserialize_any(HistoryVisitor).and_then(|found| deserializer.end().map(|()| found)) {
+        Ok(Found { entries, original: false }) => Loaded { entries, ..Loaded::default() },
+        Ok(Found { entries, original: true }) => {
+            drop(deserializer);
+            convert(root, entries)
+        }
         Err(e) => {
             drop(deserializer);
             if e.is_io() { cannot_read(root, &e) } else { keep_aside(root) }
@@ -212,13 +218,96 @@ pub fn load(root: &Path) -> Loaded {
     }
 }
 
+/// Keep the original app's file under another name, byte for byte, then write its songs in this program's format. When
+/// either step fails the file stays as it was and counts as not read.
+fn convert(root: &Path, entries: Vec<SongEntry>) -> Loaded {
+    let target = root.join(FILE);
+    let kept = keep_copy(root).and_then(|name| {
+        write_list(&target, &entries).inspect_err(|_| {
+            let _ = std::fs::remove_file(root.join(&name));
+        })?;
+        Ok(name)
+    });
+    match kept {
+        Ok(name) => {
+            let note = format!("The song history of the original app was brought over ({} songs); its file was kept as {name} in the data folder.", entries.len());
+            Loaded { entries, note: Some(note), unread: false }
+        }
+        Err(e) => cannot_read(root, &e),
+    }
+}
+
+/// Copy the history file to `song_history.json.original-<n>` (the first number not taken) and say which.
+fn keep_copy(root: &Path) -> std::io::Result<String> {
+    let mut from = std::fs::File::open(root.join(FILE))?;
+    for n in 1..=u32::MAX {
+        let name = format!("{FILE}.original-{n}");
+        let to = root.join(&name);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&to) {
+            Ok(mut copy) => {
+                return std::io::copy(&mut from, &mut copy).and_then(|_| copy.sync_all()).map(|()| name).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&to);
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free name for the original song history"))
+}
+
+/// One entry of the original app's file: `t` (seconds), `song`, `station`, `service` and what plays the station again
+/// in `row`. None for one the original would not have shown either.
+fn original_entry(value: &Value) -> Option<SongEntry> {
+    let o = value.as_object()?;
+    let plain = |k: &str| text(o, k).split_whitespace().collect::<Vec<_>>().join(" ").chars().take(300).collect::<String>();
+    let song = plain("song");
+    let at = o.get("t").and_then(Value::as_f64).filter(|t| *t > 0.0 && *t < 4e9)?;
+    if song.is_empty() {
+        return None;
+    }
+    let station = plain("station");
+    let row = o.get("row").and_then(|r| {
+        let title = r.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).unwrap_or(&station);
+        station_row(&json!({ "title": title, "url": r.get("url"), "_source": r.get("_source") }), false, None)
+    });
+    let (url, cid) = row.map(|r| (r.url, r.source.unwrap_or_default())).unwrap_or_default();
+    Some(SongEntry { song, station, source: plain("service"), cid, url, listformat: String::new(), at: at as i64 })
+}
+
+/// The entries of a history file and whose format it was in.
+struct Found {
+    /// Oldest first.
+    entries: Vec<SongEntry>,
+    original: bool,
+}
+
 struct HistoryVisitor;
 
 impl<'de> serde::de::Visitor<'de> for HistoryVisitor {
-    type Value = Vec<SongEntry>;
+    type Value = Found;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("an array of song history entries")
+        f.write_str("a song history")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut list = None;
+        while let Some(key) = map.next_key::<String>()? {
+            if key == "entries" {
+                list = Some(map.next_value::<Vec<Value>>()?);
+            } else {
+                map.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        let Some(list) = list else { return Err(serde::de::Error::custom("not a song history")) };
+        let mut entries: Vec<SongEntry> = list.iter().filter_map(original_entry).collect();
+        entries.sort_by_key(|e| e.at);
+        Ok(Found { entries, original: true })
     }
 
     fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
@@ -231,7 +320,7 @@ impl<'de> serde::de::Visitor<'de> for HistoryVisitor {
             }
         }
         entries.reverse();
-        Ok(entries)
+        Ok(Found { entries, original: false })
     }
 }
 
@@ -263,8 +352,14 @@ pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()>
         }
         stuck().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     }
-    let target = root.join(FILE);
-    atomic_write_with(&target, true, |file| {
+    write_list(&root.join(FILE), entries)?;
+    last.insert(root.to_path_buf(), rev);
+    Ok(())
+}
+
+/// Write the list (oldest first) as the file's contents, newest first.
+fn write_list(target: &Path, entries: &[SongEntry]) -> std::io::Result<()> {
+    atomic_write_with(target, true, |file| {
         let mut out = BufWriter::new(file);
         out.write_all(b"[")?;
         for (index, e) in entries.iter().rev().enumerate() {
@@ -277,14 +372,12 @@ pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()>
         out.write_all(b"]")?;
         Ok(out.flush()?)
     }, &mut || {
-        if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        if std::fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
         }
         Ok(())
     })
-    .map_err(|e| std::io::Error::other(e.to_string()))?;
-    last.insert(root.to_path_buf(), rev);
-    Ok(())
+    .map_err(|e| std::io::Error::other(e.to_string()))
 }
 
 /// Saves the history in the background without ever making the caller wait or write: only the newest version is kept
