@@ -52,6 +52,8 @@ const SERVICE_ROW_H: f32 = 32.0;
 const CATEGORY_ROW_H: f32 = 29.0;
 const MARGIN: f32 = 6.0;
 const HANDLE: f32 = 4.0;
+/// A pane drag leaves at least this much of the station list.
+const STATION_MIN: f32 = 200.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scope {
@@ -707,6 +709,17 @@ impl RootView {
         cx.notify();
     }
 
+    /// A pane or visualiser drag is over: save the pane sizes.
+    fn end_drags(&mut self, window: &Window) {
+        self.viz_drag = None;
+        if self.dragging.take().is_some() {
+            let total: f32 = window.bounds().size.width.into();
+            let rest = (total - 2.0 * MARGIN - 2.0 * HANDLE - self.services_w - self.categories_w).max(0.0);
+            let v = serde_json::json!([self.services_w.round() as i64, self.categories_w.round() as i64, rest.round() as i64]);
+            let _ = self.app.controller.deps().settings.set("pane_sizes", v);
+        }
+    }
+
     fn toggle_play(&mut self, cx: &mut Context<Self>) {
         if self.app.controller.view.playing.is_some() {
             self.app.controller.stop();
@@ -1232,30 +1245,28 @@ impl Render for RootView {
             .text_size(px(self.font_px))
             .key_context("Root")
             .track_focus(&self.focus)
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _w, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                // the button can have been released outside the window, where no release is reported here
+                if ev.pressed_button != Some(MouseButton::Left) {
+                    this.end_drags(window);
+                    return;
+                }
                 if this.viz_drag.is_some() {
                     this.drag_viz(ev.position.x.into());
                     cx.notify();
                 }
                 if let Some(which) = this.dragging {
                     let x: f32 = ev.position.x.into();
+                    let total: f32 = window.bounds().size.width.into();
                     if which == 0 {
-                        this.services_w = (x - MARGIN).clamp(0.0, 2000.0);
+                        this.services_w = pane_width(x - MARGIN, this.categories_w, total);
                     } else {
-                        this.categories_w = (x - MARGIN - this.services_w - HANDLE).clamp(0.0, 2000.0);
+                        this.categories_w = pane_width(x - MARGIN - this.services_w - HANDLE, this.services_w, total);
                     }
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _e, window, _cx| {
-                this.viz_drag = None;
-                if this.dragging.take().is_some() {
-                    let total: f32 = window.bounds().size.width.into();
-                    let rest = (total - 2.0 * MARGIN - 2.0 * HANDLE - this.services_w - this.categories_w).max(0.0);
-                    let v = serde_json::json!([this.services_w.round() as i64, this.categories_w.round() as i64, rest.round() as i64]);
-                    let _ = this.app.controller.deps().settings.set("pane_sizes", v);
-                }
-            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _e, window, _cx| this.end_drags(window)))
             .on_action(cx.listener(|this, _: &OpenLocation, w, cx| this.open_location_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &AddStation, w, cx| this.add_station_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &Quit, w, cx| this.quit_app(w, cx)))
@@ -1493,6 +1504,11 @@ fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
 
 #[allow(dead_code)]
 fn _row_unused(_: &Row) {}
+
+/// The width a dragged side pane takes: not so wide that the other pane's handle or the station list leaves the window.
+fn pane_width(wanted: f32, other: f32, window: f32) -> f32 {
+    wanted.min(window - 2.0 * MARGIN - 2.0 * HANDLE - other - STATION_MIN).clamp(0.0, 2000.0)
+}
 
 /// The service and category on screen.
 type Shown = (Option<String>, Option<String>);
