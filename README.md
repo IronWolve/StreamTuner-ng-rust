@@ -24,11 +24,6 @@ Passwords and keys (such as the AudioAddict listen key) are stored in `secrets.j
 plain text; on file systems that cannot keep it private (FAT32, exFAT) the app does not save credentials.
 Only one copy of the app can use a data folder at a time.
 
-## Building
-
-Release builds only (`cargo build --release -p st-app --features desktop`). The audio engine is loaded at run time, so the
-build needs no libmpv.
-
 ## Adding a provider
 
 Every directory is a small Rust module under `crates/st-providers/src/<id>/`. Read `example/` first: it is a heavily
@@ -38,8 +33,9 @@ commented provider that shows categories, paging, search, resolve, options and e
    resolve).
 2. Add one line to `crates/st-providers/src/registry.rs` (the only place that lists providers) and a `pub mod <id>;`
    line to `crates/st-providers/src/lib.rs`.
-3. Add the new directory to the explicit source allowlist in `.gitignore` if the existing patterns do not cover it
-   (the repository denies every file that is not named).
+3. Add the new directory and each new file to `.gitignore` by name, for example `!/crates/st-providers/src/<id>/` and
+   `!/crates/st-providers/src/<id>/mod.rs`. The repository ignores every file that is not named there, so a provider
+   that is not listed is silently left out of commits.
 4. Touch the crate's `Cargo.toml` only if your provider needs a new dependency.
 
 Providers call the network only through `ctx.http` (TLS verification, redirect rules, size caps and cancellation come
