@@ -170,7 +170,8 @@ impl OptionsView {
                     break;
                 };
                 if now != seen {
-                    let finished = seen.0 && !now.0;
+                    // a quick job may start and end between two looks: a new result line counts as an end too
+                    let finished = !now.0 && (seen.0 || seen.1 != now.1);
                     seen = now;
                     let updated = this.update(cx, |t, cx| {
                         // an import changes what is on disk
