@@ -191,3 +191,6 @@ impl Settings {
         self.map.lock().unwrap().iter().filter(|(k, _)| !is_secret_key(k) && !self.secrets.is_secret(k)).map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 }
+
+#[cfg(test)]
+include!("settings.tests.rs");

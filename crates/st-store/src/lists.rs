@@ -512,3 +512,6 @@ impl LocalStations {
         Ok(true)
     }
 }
+
+#[cfg(test)]
+include!("lists.tests.rs");
