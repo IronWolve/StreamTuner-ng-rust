@@ -2762,7 +2762,10 @@ impl Controller {
         if hist.source.is_none() {
             hist.source = Some(self.view.playing.as_ref().map(|p| p.source.clone()).unwrap_or_default()).filter(|s| st_core::security::valid_id(s));
         }
-        let _ = self.d.bookmarks.add_history(&hist);
+        if let Err(e) = self.d.bookmarks.add_history(&hist) {
+            let m = self.redact(&e.to_string());
+            self.set_status(&format!("\u{26a0} {m}"), true, None);
+        }
         self.last_notified.clear();
         let blurb = [original.genre.as_str(), original.description.as_str()].into_iter().find(|t| !t.is_empty()).unwrap_or("Now playing").to_string();
         self.notify(&original.title, &blurb);
@@ -3156,7 +3159,9 @@ impl Controller {
 
     pub fn remove_local(&mut self, url: &str) {
         let title = self.d.local.rows().iter().find(|r| r.url == url).map(|r| r.title.clone()).unwrap_or_default();
-        if self.d.local.remove(url).is_err() {
+        if let Err(e) = self.d.local.remove(url) {
+            let m = self.redact(&e.to_string());
+            self.set_status(&format!("\u{26a0} {m}"), true, None);
             return;
         }
         let msg = format!("Removed from Local: {title}");
