@@ -37,6 +37,7 @@ mod prefs;
 mod shutdown;
 mod sidebar;
 mod songs_ui;
+mod station_menu;
 mod traymenu;
 mod viz_ui;
 mod wallpaper;
@@ -170,94 +171,7 @@ impl RootView {
         cx.subscribe(&table, |this, _t, ev: &TableEvent, cx| this.on_table(ev, cx)).detach();
         let me = cx.entity();
         table.update(cx, |t, _| {
-            t.set_context_menu(std::rc::Rc::new(move |menu, row, window, cx| {
-                let m = me.clone();
-                let mc = me.clone();
-                let r = row.clone();
-                let is_fav = m.read(cx).app.controller.is_favorite(&r.url);
-                let in_local = m.read(cx).app.controller.view.current_service.as_deref() == Some("local");
-                let (m1, r1) = (m.clone(), r.clone());
-                let (m2, r2) = (m.clone(), r.clone());
-                let (m3, r3) = (m.clone(), r.clone());
-                let (m4, r4) = (m.clone(), r.clone());
-                let r6 = r.clone();
-                let (m7, r7) = (m.clone(), r.clone());
-                let (m5, r5) = (m.clone(), r.clone());
-                // the song: the live track when this is the station that is playing, else what its list says is on now
-                let song = match m.read(cx).app.controller.view.playing.as_ref() {
-                    Some(p) if p.row.url == r.url && !p.row.playing.is_empty() => p.row.playing.clone(),
-                    _ => r.playing.clone(),
-                };
-                let m8 = m.clone();
-                let song8 = song.clone();
-                let mut menu = menu
-                    .item(gpui_kit::component::menu::PopupMenuItem::new("Play").on_click(move |_e, _w, cx| {
-                        m1.update(cx, |t, cx| {
-                            t.app.controller.play(&r1);
-                            cx.notify();
-                        })
-                    }))
-                    .item(gpui_kit::component::menu::PopupMenuItem::new(if is_fav { "Remove favorite" } else { "\u{2605} Favorite" }).on_click(move |_e, _w, cx| {
-                        m2.update(cx, |t, cx| {
-                            t.toggle_favorite_row(&r2, cx);
-                            cx.notify();
-                        })
-                    }))
-                    .separator()
-                    .item(gpui_kit::component::menu::PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| {
-                        let text = st_core::security::copy_url(&st_ui::address::shown(&r3.url));
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        m3.update(cx, |t, cx| {
-                            t.app.controller.set_status("URL copied", false, Some(3));
-                            cx.notify();
-                        })
-                    }))
-                    ;
-                // only a station that has a song gets the item: each feed differs, and many have no Now Playing
-                if !song.is_empty() {
-                    menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Copy song").on_click(move |_e, _w, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(song8.clone()));
-                        m8.update(cx, |t, cx| {
-                            t.app.controller.set_status("Song copied", false, Some(3));
-                            cx.notify();
-                        })
-                    }));
-                    menu = menu.item(songs_ui::search_item(&song));
-                }
-                // every station can be looked up, also a saved favorite that has no song
-                if !r.title.trim().is_empty() {
-                    menu = menu.item(songs_ui::station_search_item(&r.title));
-                }
-                let mut menu = menu
-                    .item(gpui_kit::component::menu::PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
-                        let row = r6.clone();
-                        m4.update(cx, |t, cx| t.station_info_dialog(row, window, cx));
-                    }))
-                    .item(gpui_kit::component::menu::PopupMenuItem::new("Recache icon").on_click(move |_e, _w, cx| {
-                        let row = r7.clone();
-                        m7.update(cx, |t, cx| {
-                            if t.icons.recache(&row) {
-                                t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
-                            } else {
-                                t.app.controller.set_status(crate::pool::QUEUE_FULL, true, Some(5));
-                            }
-                            cx.notify();
-                        });
-                    }));
-                if st_core::security::valid_url(&r.homepage, false, true, false) {
-                    menu = menu.item(gpui_kit::component::menu::PopupMenuItem::new("Open Website").on_click(move |_e, _w, cx| cx.open_url(&r4.homepage)));
-                }
-                if in_local {
-                    menu = menu.separator().item(gpui_kit::component::menu::PopupMenuItem::new("Remove from Local").on_click(move |_e, _w, cx| {
-                        m5.update(cx, |t, cx| {
-                            t.app.controller.remove_local(&r5.url);
-                            cx.notify();
-                        })
-                    }));
-                }
-                // choose the fields for this feed
-                menu.separator().submenu("Columns", window, cx, move |sub, _w, cx| menus::columns_items(sub, &mc, cx))
-            }));
+            t.set_context_menu(std::rc::Rc::new(move |menu, row, window, cx| station_menu::station_menu(menu, station_menu::From::Table, &me, row, window, cx)));
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter loaded stations"));
         cx.subscribe(&search, |this, input, ev: &InputEvent, cx| match ev {
@@ -1035,65 +949,9 @@ impl Render for RootView {
                             cx.notify();
                         }
                     }));
-                np.context_menu(move |menu, _window, cx| {
+                np.context_menu(move |menu, window, cx| {
                     let Some(p) = me.read(cx).app.controller.view.playing.clone() else { return menu };
-                    let row = p.row;
-                    let text = row.playing.clone();
-                    let is_fav = me.read(cx).app.controller.is_favorite(&row.url);
-                    let (m_fav, r_fav) = (me.clone(), row.clone());
-                    let mut menu = menu
-                        .item(PopupMenuItem::new(if is_fav { "Remove favorite" } else { "\u{2605} Favorite" }).on_click(move |_e, _w, cx| {
-                            m_fav.update(cx, |t, cx| {
-                                t.toggle_favorite_row(&r_fav, cx);
-                                cx.notify();
-                            })
-                        }))
-                        .separator();
-                    if !text.is_empty() {
-                        let (t, m_copy) = (text.clone(), me.clone());
-                        menu = menu.item(PopupMenuItem::new("Copy playing track").on_click(move |_e, _w, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(t.clone()));
-                            m_copy.update(cx, |v, cx| {
-                                v.app.controller.set_status("Song copied", false, Some(3));
-                                cx.notify();
-                            });
-                        }));
-                    }
-                    let (u, m_url) = (st_core::security::copy_url(&st_ui::address::shown(&row.url)), me.clone());
-                    menu = menu.item(PopupMenuItem::new("Copy URL").on_click(move |_e, _w, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(u.clone()));
-                        m_url.update(cx, |v, cx| {
-                            v.app.controller.set_status("URL copied", false, Some(3));
-                            cx.notify();
-                        });
-                    }));
-                    if !text.is_empty() {
-                        menu = menu.item(songs_ui::search_item(&text));
-                    }
-                    if !row.title.trim().is_empty() {
-                        menu = menu.item(songs_ui::station_search_item(&row.title));
-                    }
-                    let (r_info, m_info, hp) = (row.clone(), me.clone(), row.homepage.clone());
-                    menu = menu.separator().item(PopupMenuItem::new("Info\u{2026}").on_click(move |_e, window, cx| {
-                        let r = r_info.clone();
-                        m_info.update(cx, |t, cx| t.station_info_dialog(r, window, cx));
-                    }));
-                    let (r_icon, m_icon) = (row.clone(), me.clone());
-                    menu = menu.item(PopupMenuItem::new("Recache icon").on_click(move |_e, _w, cx| {
-                        let row = r_icon.clone();
-                        m_icon.update(cx, |t, cx| {
-                            if t.icons.recache(&row) {
-                                t.app.controller.set_status(&format!("Re-caching icon for {}\u{2026}", row.title), false, None);
-                            } else {
-                                t.app.controller.set_status(crate::pool::QUEUE_FULL, true, Some(5));
-                            }
-                            cx.notify();
-                        });
-                    }));
-                    if st_core::security::valid_url(&hp, false, true, false) {
-                        menu = menu.item(PopupMenuItem::new("Open Website").on_click(move |_e, _w, cx| cx.open_url(&hp)));
-                    }
-                    menu
+                    station_menu::station_menu(menu, station_menu::From::NowPlaying, &me, &p.row, window, cx)
                 })
             })
             .when((v.visualization == "vu" || v.visualization == "spectrogram") && playing, |d| d.child(self.viz.clone()))
@@ -1530,9 +1388,6 @@ fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
     let r = result.lock().unwrap().clone();
     r
 }
-
-#[allow(dead_code)]
-fn _row_unused(_: &Row) {}
 
 /// The width a dragged side pane takes: not so wide that the other pane's handle or the station list leaves the window.
 fn pane_width(wanted: f32, other: f32, window: f32) -> f32 {

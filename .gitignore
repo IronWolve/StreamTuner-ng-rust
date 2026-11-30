@@ -74,6 +74,7 @@
 !/crates/st-app/src/desktop/shutdown.rs
 !/crates/st-app/src/desktop/sidebar.rs
 !/crates/st-app/src/desktop/songs_ui.rs
+!/crates/st-app/src/desktop/station_menu.rs
 !/crates/st-app/src/desktop/traymenu.rs
 !/crates/st-app/src/desktop/viz_ui.rs
 !/crates/st-app/src/desktop/wallpaper.rs

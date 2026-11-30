@@ -159,8 +159,5 @@ impl StationTable {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: &FocusHandle) {}
-
 #[cfg(test)]
 include!("table.tests.rs");
