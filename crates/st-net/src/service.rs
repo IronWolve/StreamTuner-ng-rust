@@ -214,6 +214,26 @@ fn header_pairs(headers: &ureq::http::HeaderMap) -> Vec<(String, String)> {
     headers.iter().map(|(k, v)| (k.as_str().to_string(), header_text(v))).collect()
 }
 
+/// A body sent as `deflate`: with the usual wrapper, or the bare stream some servers send under the same name. The
+/// first two bytes tell them apart; a read error here comes back from the decoder's own next read.
+fn deflate_reader<'a>(mut raw: impl Read + 'a) -> Box<dyn Read + 'a> {
+    let mut head = [0u8; 2];
+    let mut filled = 0;
+    while filled < head.len() {
+        match raw.read(&mut head[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    let wrapped = filled == 2 && head[0] & 0x0f == 8 && u16::from_be_bytes(head) % 31 == 0;
+    let whole = std::io::Cursor::new(head).take(filled as u64).chain(raw);
+    if wrapped {
+        Box::new(flate2::read::ZlibDecoder::new(whole))
+    } else {
+        Box::new(flate2::read::DeflateDecoder::new(whole))
+    }
+}
+
 fn kind_of(e: &ureq::Error) -> (&'static str, Option<NetError>) {
     use ureq::Error as E;
     match e {
@@ -394,11 +414,7 @@ impl HttpService {
             let deflate = resp.headers().get("content-encoding").and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("deflate"));
             let raw = resp.body_mut().as_reader();
-            let mut reader: Box<dyn Read + '_> = if deflate {
-                Box::new(flate2::read::ZlibDecoder::new(raw))
-            } else {
-                Box::new(raw)
-            };
+            let mut reader: Box<dyn Read + '_> = if deflate { deflate_reader(raw) } else { Box::new(raw) };
             let mut body = Vec::new();
             let mut buf = [0u8; 8192];
             loop {
