@@ -556,6 +556,12 @@ impl Files {
         self.shared.cv.notify_all();
     }
 
+    /// Whether the last save of `name` is on disk: nothing queued, nothing being written, nothing failed.
+    pub fn is_written(&self, name: &str) -> bool {
+        let g = self.shared.inner.lock().unwrap();
+        !g.protected.contains(name) && !g.pending.contains_key(name) && !g.inflight.contains_key(name) && !g.failed.contains_key(name)
+    }
+
     /// True when writes are pending, active or a failed snapshot remains.
     pub fn unsaved(&self) -> bool {
         let g = self.shared.inner.lock().unwrap();

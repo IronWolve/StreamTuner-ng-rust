@@ -17,6 +17,9 @@ pub struct Settings {
     files: Files,
     secrets: Secrets,
     map: Arc<Mutex<Map<String, Value>>>,
+    /// Credentials the secret store has taken whose copy is still in `settings.json`: the copy goes only once the
+    /// secret store's file is written, so a failed write never leaves the credential in neither file.
+    moved: Arc<Mutex<Vec<String>>>,
 }
 
 /// True when `v` has the type of `default` under the original's `get` rules.
@@ -38,7 +41,7 @@ impl Settings {
     pub fn load(files: &Files, secrets: &Secrets, errors: &mut Vec<String>) -> Settings {
         let mut map = files.load("settings", Kind::Settings, errors).unwrap_or_default();
         map.shift_remove("schema");
-        let s = Settings { files: files.clone(), secrets: secrets.clone(), map: Arc::new(Mutex::new(map)) };
+        let s = Settings { files: files.clone(), secrets: secrets.clone(), map: Arc::new(Mutex::new(map)), moved: Arc::default() };
         let moved: Vec<(String, String)> = {
             let g = s.map.lock().unwrap();
             g.iter()
@@ -46,25 +49,33 @@ impl Settings {
                 .filter_map(|(k, v)| v.as_str().map(|t| (k.clone(), t.to_string())))
                 .collect()
         };
-        // A value leaves settings.json only once the secret store has accepted it; until then that copy is the only
+        // A value leaves settings.json only once the secret store has written it; until then that copy is the only
         // one on disk. A failed move leaves the key in the settings map too (it is still read from the secret store's
         // memory this session), so no later settings save can drop it.
-        let mut stored = false;
         for (k, v) in &moved {
             match s.secrets.set(k, v) {
-                Ok(()) => {
-                    s.map.lock().unwrap().shift_remove(k);
-                    stored = true;
-                }
+                Ok(()) => s.moved.lock().unwrap().push(k.clone()),
                 Err(e) => errors.push(format!(
                     "The saved credential \"{k}\" could not be moved out of settings.json ({e}); it was left there unchanged and works until the app closes."
                 )),
             }
         }
-        if stored {
-            let _ = s.save();
-        }
+        let _ = s.finish_moves();
         s
+    }
+
+    /// Take out of `settings.json` the credential copies whose new home is on disk by now. Cheap when there is none.
+    pub fn finish_moves(&self) -> Result<()> {
+        let mut moved = self.moved.lock().unwrap();
+        if moved.is_empty() || !self.files.is_written("secrets") {
+            return Ok(());
+        }
+        let mut map = self.map.lock().unwrap();
+        let mut changed = false;
+        for key in moved.drain(..) {
+            changed |= map.shift_remove(&key).is_some();
+        }
+        if changed { self.save_locked(&map) } else { Ok(()) }
     }
 
     /// `get(key, default)` with the original's type check and read-time clamps.
@@ -124,11 +135,10 @@ impl Settings {
                 Value::String(s) => {
                     self.secrets.set(key, &s)?;
                     // a copy kept in settings.json after a failed move would come back over this value at the next start
-                    let mut map = self.map.lock().unwrap();
-                    if map.shift_remove(key).is_some() {
-                        self.save_locked(&map)?;
+                    if self.map.lock().unwrap().contains_key(key) {
+                        self.moved.lock().unwrap().push(key.to_string());
                     }
-                    Ok(())
+                    self.finish_moves()
                 }
                 _ => Err(crate::error::StoreError::msg("Invalid credential name or value")),
             };

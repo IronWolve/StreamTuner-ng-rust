@@ -3011,6 +3011,8 @@ impl Controller {
                 self.load_history_in_background();
             }
         }
+        // a credential copy leaves settings.json once the secret store's file is on disk
+        let _ = self.d.settings.finish_moves();
         // a song history version the full background queue refused earlier
         self.songs_saver.retry(&self.cache);
         let mut errs = self.d.files.drain_errors();
@@ -3242,6 +3244,8 @@ impl Controller {
 
     #[cfg(feature = "desktop")]
     pub(crate) fn unsaved_work(&self) -> bool {
+        // queues the settings.json that no longer holds a moved credential, so that a close waits for it too
+        let _ = self.d.settings.finish_moves();
         self.transfer_pending != 0 || (self.history_loading && self.song_rev != 0)
             || self.d.files.unsaved() || self.songs_saver.unsaved()
     }
@@ -3273,6 +3277,8 @@ impl Controller {
             let _ = crate::songlog::save(self.d.files.root(), &self.song_history.snapshot(), self.song_rev);
         }
         self.d.files.retry_failed();
+        self.d.files.flush(Duration::from_secs(5));
+        let _ = self.d.settings.finish_moves();
         self.d.files.flush(Duration::from_secs(5));
         self.shut_down_pools();
         // in-flight list saves finish, or the wait ends and the process may cut them (plan 5.9, 5 s)
