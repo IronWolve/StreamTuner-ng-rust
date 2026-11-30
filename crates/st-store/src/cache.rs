@@ -1,15 +1,17 @@
 //! The on-disk category cache (plan 6.3): `cache/<cid>__<sha1(cat)[:16]>.json`.
 
 use crate::error::{Result, StoreError};
-use crate::files::{atomic_write, encode, Layout, SCHEMA};
+use crate::files::{atomic_write, atomic_write_with, encode, write_spaced, Layout, SCHEMA};
 use crate::lists::migrate_legacy_urls;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha1::{Digest, Sha1};
 use st_core::compat::cut;
 use st_core::row::{station_rows, Row};
 use st_core::security::{valid_id, MAX_CACHE_BYTES, MAX_CACHE_DISK_BYTES, MAX_CACHE_FILES, MAX_ROWS};
 use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const CATEGORIES_KEY: &str = "__categories__";
@@ -20,12 +22,65 @@ pub enum Payload {
     Categories(Vec<String>),
 }
 
+struct StationRows<'a>(&'a [Row]);
+
+impl serde::Serialize for StationRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = ser.serialize_seq(Some(self.0.len()))?;
+        for row in self.0 {
+            seq.serialize_element(&row.to_value())?;
+        }
+        seq.end()
+    }
+}
+
+struct CacheDocument<'a, T> {
+    cid: &'a str,
+    cat: &'a str,
+    rows: T,
+}
+
+impl<T: serde::Serialize> serde::Serialize for CacheDocument<'_, T> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = ser.serialize_map(Some(5))?;
+        map.serialize_entry("schema", &SCHEMA)?;
+        map.serialize_entry("cid", self.cid)?;
+        map.serialize_entry("cat", self.cat)?;
+        map.serialize_entry("ts", &now())?;
+        map.serialize_entry("rows", &self.rows)?;
+        map.end()
+    }
+}
+
+struct LimitedWriter<W> {
+    inner: W,
+    remaining: u64,
+}
+
+impl<W: Write> Write for LimitedWriter<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() as u64 > self.remaining {
+            return Err(io::Error::other("JSON file exceeds the supported cache size limit"));
+        }
+        let n = self.inner.write(bytes)?;
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     dir: PathBuf,
     max_bytes: u64,
     max_disk_bytes: u64,
     max_files: usize,
+    revision: Arc<Mutex<u64>>,
 }
 
 fn now() -> f64 {
@@ -44,7 +99,7 @@ fn age_of(ts: f64, now: f64) -> Option<f64> {
 
 impl DiskCache {
     pub fn new(data_dir: &Path) -> DiskCache {
-        DiskCache { dir: data_dir.join("cache"), max_bytes: MAX_CACHE_BYTES, max_disk_bytes: MAX_CACHE_DISK_BYTES, max_files: MAX_CACHE_FILES }
+        DiskCache { dir: data_dir.join("cache"), max_bytes: MAX_CACHE_BYTES, max_disk_bytes: MAX_CACHE_DISK_BYTES, max_files: MAX_CACHE_FILES, revision: Arc::default() }
     }
 
     /// Test hook: smaller budgets.
@@ -79,27 +134,47 @@ impl DiskCache {
     }
 
     pub fn save(&self, cid: &str, cat: &str, payload: &Payload) -> Result<()> {
-        let path = self.path(cid, cat)?;
-        let rows = match payload {
-            Payload::Rows(r) => Value::Array(r.iter().map(Row::to_value).collect()),
-            Payload::Categories(c) => Value::Array(Self::category_names(c).into_iter().map(Value::String).collect()),
-        };
-        let mut m = Map::new();
-        m.insert("schema".into(), SCHEMA.into());
-        m.insert("cid".into(), cid.into());
-        m.insert("cat".into(), cat.into());
-        m.insert("ts".into(), serde_json::Number::from_f64(now()).map_or(Value::Null, Value::Number));
-        m.insert("rows".into(), rows);
-        let text = encode(&Value::Object(m), Layout::Spaced);
-        if text.len() as u64 > self.max_bytes {
-            return Err(StoreError::msg(format!("JSON file exceeds the supported {}-byte limit", self.max_bytes)));
+        self.save_at(cid, cat, payload, self.revision())
+    }
+
+    pub fn revision(&self) -> u64 {
+        *self.revision.lock().unwrap()
+    }
+
+    pub fn save_at(&self, cid: &str, cat: &str, payload: &Payload, revision: u64) -> Result<()> {
+        match payload {
+            Payload::Rows(r) => self.save_rows_at(cid, cat, r, revision),
+            Payload::Categories(c) => self.save_document(cid, cat, Self::category_names(c), revision),
         }
-        atomic_write(&path, text.as_bytes(), false, &mut || {
+    }
+
+    pub fn save_rows_at(&self, cid: &str, cat: &str, rows: &[Row], revision: u64) -> Result<()> {
+        self.save_document(cid, cat, StationRows(rows), revision)
+    }
+
+    fn save_document(&self, cid: &str, cat: &str, rows: impl serde::Serialize, revision: u64) -> Result<()> {
+        if revision != self.revision() {
+            return Ok(());
+        }
+        let path = self.path(cid, cat)?;
+        let document = CacheDocument { cid, cat, rows };
+        let mut commit = None;
+        atomic_write_with(&path, false, |file| {
+            let mut out = LimitedWriter { inner: BufWriter::new(file), remaining: self.max_bytes };
+            write_spaced(&mut out, &document).map_err(|e| StoreError::msg(e.to_string()))?;
+            Ok(out.flush()?)
+        }, &mut || {
+            let current = self.revision.lock().unwrap();
+            if *current != revision {
+                return Err(StoreError::msg("Cache was cleared"));
+            }
             if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
                 return Err(StoreError::msg("Refusing to overwrite a symlinked data file"));
             }
+            commit = Some(current);
             Ok(())
         })?;
+        drop(commit);
         self.trim(Some(&path));
         Ok(())
     }
@@ -159,6 +234,7 @@ impl DiskCache {
 
     /// `(payload, age_seconds)`, or `None` for a miss.
     pub fn load(&self, cid: &str, cat: &str) -> Option<(Payload, f64)> {
+        let revision = self.revision();
         let path = self.path(cid, cat).ok()?;
         let meta = fs::symlink_metadata(&path).ok()?;
         if meta.file_type().is_symlink() || meta.len() > self.max_bytes {
@@ -179,7 +255,15 @@ impl DiskCache {
         // only an old premium address (prem<n>.<domain>) is ever rewritten
         if st_core::security::contains_prem(&bytes) && migrate_legacy_urls(&mut v, 0) {
             let text = encode(&v, Layout::Spaced);
-            let _ = atomic_write(&path, text.as_bytes(), false, &mut || Ok(()));
+            let mut commit = None;
+            let _ = atomic_write(&path, text.as_bytes(), false, &mut || {
+                let current = self.revision.lock().unwrap();
+                if *current != revision {
+                    return Err(StoreError::msg("Cache was cleared"));
+                }
+                commit = Some(current);
+                Ok(())
+            });
         }
         let ts = match v.get("ts") {
             None => 0.0,
@@ -204,6 +288,8 @@ impl DiskCache {
     }
 
     pub fn clear_disk(&self) -> usize {
+        let mut revision = self.revision.lock().unwrap();
+        *revision += 1;
         self.files(None).into_iter().filter(|p| fs::remove_file(p).is_ok()).count()
     }
 

@@ -149,28 +149,30 @@ pub fn encode(value: &Value, layout: Layout) -> String {
     match layout {
         Layout::Pretty => serde_json::to_string_pretty(value).unwrap_or_default(),
         Layout::Spaced => {
-            use serde_json::ser::{Formatter, Serializer};
-            use serde::Serialize as _;
-            struct F;
-            impl Formatter for F {
-                fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
-                    if first { Ok(()) } else { w.write_all(b", ") }
-                }
-                fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
-                    if first { Ok(()) } else { w.write_all(b", ") }
-                }
-                fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-                    w.write_all(b": ")
-                }
-            }
             let mut out = Vec::new();
-            let mut ser = Serializer::with_formatter(&mut out, F);
-            if value.serialize(&mut ser).is_err() {
+            if write_spaced(&mut out, value).is_err() {
                 return String::new();
             }
             String::from_utf8(out).unwrap_or_default()
         }
     }
+}
+
+pub(crate) fn write_spaced(w: impl Write, value: &impl serde::Serialize) -> serde_json::Result<()> {
+    use serde_json::ser::{Formatter, Serializer};
+    struct Spaced;
+    impl Formatter for Spaced {
+        fn begin_array_value<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_key<W: ?Sized + Write>(&mut self, w: &mut W, first: bool) -> std::io::Result<()> {
+            if first { Ok(()) } else { w.write_all(b", ") }
+        }
+        fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
+            w.write_all(b": ")
+        }
+    }
+    value.serialize(&mut Serializer::with_formatter(w, Spaced))
 }
 
 fn open_private(path: &Path) -> std::io::Result<fs::File> {
@@ -188,17 +190,30 @@ fn open_private(path: &Path) -> std::io::Result<fs::File> {
 /// A list that can be fetched again passes false. `gate` runs just before the rename (the caller's
 /// lock-protected checks). A leftover temp file is always removed.
 pub fn atomic_write(target: &Path, bytes: &[u8], sync: bool, gate: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    atomic_write_with(target, sync, |f| Ok(f.write_all(bytes)?), gate)
+}
+
+pub fn atomic_write_with(
+    target: &Path,
+    sync: bool,
+    write: impl FnOnce(&mut fs::File) -> Result<()>,
+    gate: &mut dyn FnMut() -> Result<()>,
+) -> Result<()> {
     let dir = target.parent().ok_or_else(|| StoreError::msg("Invalid data file name"))?;
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     fs::create_dir_all(dir)?;
     let tmp = dir.join(tmp_name());
+    let mut f = open_private(&tmp)?;
     let result = (|| -> Result<()> {
-        let mut f = open_private(&tmp)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        if sync {
-            f.sync_all()?;
-        }
+        let written = write(&mut f).and_then(|()| {
+            f.flush()?;
+            if sync {
+                f.sync_all()?;
+            }
+            Ok(())
+        });
         drop(f);
+        written?;
         gate()?;
         fs::rename(&tmp, target)?;
         Ok(())
@@ -347,6 +362,9 @@ impl Files {
             return Err(StoreError::msg("Invalid data file name"));
         }
         let mut g = self.shared.inner.lock().unwrap();
+        if g.stop {
+            return Err(StoreError::msg("The profile writer has closed"));
+        }
         if g.async_on && g.protected.contains(name) {
             // never queued: a preserved file can never be written, so a retry would hold up Quit for ever
             let e = StoreError::msg(PROTECTED_REFUSAL);
@@ -356,8 +374,6 @@ impl Files {
         g.seq += 1;
         let snap = Snapshot { seq: g.seq, body, layout, limit };
         if g.async_on {
-            g.pending.shift_remove(name);
-            g.pending.insert(name.to_string(), snap);
             if !g.started {
                 let me = self.clone();
                 std::thread::Builder::new()
@@ -367,6 +383,10 @@ impl Files {
                 // only once the thread exists: after a failed start the next save tries again instead of queueing for nobody
                 g.started = true;
             }
+            // Every save is a complete snapshot. A newer admitted save supersedes a failed one.
+            g.failed.remove(name);
+            g.pending.shift_remove(name);
+            g.pending.insert(name.to_string(), snap);
             self.shared.cv.notify_all();
             return Ok(());
         }
@@ -458,13 +478,18 @@ impl Files {
         std::mem::take(&mut self.shared.inner.lock().unwrap().errors)
     }
 
+    /// A retained failed snapshot, even after a status observer has read its diagnostic.
+    pub fn has_failed_write(&self, name: &str) -> bool {
+        self.shared.inner.lock().unwrap().failed.contains_key(name)
+    }
+
     /// Re-queue failed snapshots (never protected files); the first close attempt calls this.
     pub fn retry_failed(&self) {
         let mut g = self.shared.inner.lock().unwrap();
         let names: Vec<String> = g.failed.keys().filter(|n| !g.protected.contains(*n)).cloned().collect();
         for n in names {
             if let Some(s) = g.failed.remove(&n) {
-                if !g.pending.contains_key(&n) {
+                if !g.pending.contains_key(&n) && !g.inflight.contains_key(&n) {
                     g.pending.insert(n, s);
                 }
             }

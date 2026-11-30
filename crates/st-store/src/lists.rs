@@ -17,10 +17,6 @@ pub fn row_budget(row: &Row) -> u64 {
     serde_json::to_string(&row.to_value()).map_or(512, |s| s.len() as u64) + 512
 }
 
-fn estimate(rows: &[&[Row]]) -> u64 {
-    4096 + rows.iter().flat_map(|l| l.iter()).map(row_budget).sum::<u64>()
-}
-
 fn budget_of(rows: &[Row]) -> u64 {
     rows.iter().map(row_budget).sum()
 }
@@ -269,26 +265,12 @@ impl Bookmarks {
             return Ok(());
         }
         let mut g = self.state.lock().unwrap();
-        let mut changed = false;
-        let mut budget = g.fav_budget;
-        let next: Vec<Row> = g
-            .favorites
-            .iter()
-            .map(|r| {
-                if r.url == url && r.favicon.is_empty() {
-                    changed = true;
-                    let stamped = Row { favicon: favicon.to_string(), ..r.clone() };
-                    budget = budget.saturating_sub(row_budget(r)) + row_budget(&stamped);
-                    stamped
-                } else {
-                    r.clone()
-                }
-            })
-            .collect();
-        if !changed {
-            return Ok(());
-        }
-        let next = Arc::new(next);
+        let Some(index) = g.favorites.iter().position(|r| r.url == url && r.favicon.is_empty()) else { return Ok(()) };
+        let mut next = g.favorites.clone();
+        let r = &mut Arc::make_mut(&mut next)[index];
+        let before = row_budget(r);
+        r.favicon = favicon.to_string();
+        let budget = g.fav_budget.saturating_sub(before) + row_budget(r);
         self.save(&next, budget, &g.history)?;
         g.favorites = next;
         g.fav_budget = budget;
@@ -360,7 +342,7 @@ impl Bookmarks {
         }
         Ok(BookmarkPlan {
             favorites_added: additions.len(),
-            history_added: fresh.len(),
+            history_added: fresh.len().min(HISTORY_MAX),
             changed,
             cand_fav: Arc::new(cand_fav),
             cand_hist: Arc::new(cand_hist),
@@ -398,13 +380,19 @@ impl Bookmarks {
 pub struct LocalPlan {
     baseline: Arc<Vec<Row>>,
     cand: Arc<Vec<Row>>,
+    budget: u64,
     pub added: usize,
+}
+
+struct LocalState {
+    rows: Arc<Vec<Row>>,
+    budget: u64,
 }
 
 #[derive(Clone)]
 pub struct LocalStations {
     files: Files,
-    rows: Arc<Mutex<Arc<Vec<Row>>>>,
+    state: Arc<Mutex<LocalState>>,
 }
 
 impl LocalStations {
@@ -412,56 +400,62 @@ impl LocalStations {
         let rows = load_object(files, "local", Kind::Local, errors)
             .and_then(|v| v.get("stations").map(|s| station_rows(s, false, None, None, None)))
             .unwrap_or_default();
-        LocalStations { files: files.clone(), rows: Arc::new(Mutex::new(Arc::new(rows))) }
+        let budget = budget_of(&rows);
+        LocalStations { files: files.clone(), state: Arc::new(Mutex::new(LocalState { rows: Arc::new(rows), budget })) }
     }
 
     pub fn rows(&self) -> Arc<Vec<Row>> {
-        self.rows.lock().unwrap().clone()
+        self.state.lock().unwrap().rows.clone()
     }
 
-    fn save(&self, rows: &[Row]) -> Result<()> {
-        if estimate(&[rows]) > MAX_STORE_BYTES {
+    fn save(&self, rows: &Arc<Vec<Row>>, budget: u64) -> Result<()> {
+        if 4096 + budget > MAX_STORE_BYTES {
             return Err(StoreError::msg("Local stations would exceed the supported storage limit"));
         }
-        self.files.save("local", with_schema(vec![("stations", values(rows))]), Layout::Pretty, MAX_STORE_BYTES)
+        let rows = rows.clone();
+        self.files.save_deferred("local", move || with_schema(vec![("stations", values(&rows))]), Layout::Pretty, MAX_STORE_BYTES)
     }
 
     /// Add or replace (by URL) one station; the new row moves to the end.
     pub fn add(&self, row: &Row) -> Result<Row> {
         assert_writable(&self.files, "local")?;
         let row = normalise(row).ok_or_else(|| StoreError::msg("A supported network stream URL is required"))?;
-        let mut g = self.rows.lock().unwrap();
-        let exists = g.iter().any(|r| r.url == row.url);
-        if !exists && g.len() >= MAX_ROWS {
+        let mut g = self.state.lock().unwrap();
+        let old = g.rows.iter().find(|r| r.url == row.url);
+        if old.is_none() && g.rows.len() >= MAX_ROWS {
             return Err(StoreError::msg(format!("Local supports at most {} stations", thousands(MAX_ROWS as u64))));
         }
-        let mut next: Vec<Row> = g.iter().filter(|r| r.url != row.url).cloned().collect();
+        let budget = g.budget.saturating_sub(old.map_or(0, row_budget)) + row_budget(&row);
+        let mut next: Vec<Row> = g.rows.iter().filter(|r| r.url != row.url).cloned().collect();
         next.push(row.clone());
-        self.save(&next)?;
-        *g = Arc::new(next);
+        let next = Arc::new(next);
+        self.save(&next, budget)?;
+        *g = LocalState { rows: next, budget };
         Ok(row)
     }
 
     pub fn remove(&self, url: &str) -> Result<()> {
         assert_writable(&self.files, "local")?;
-        let mut g = self.rows.lock().unwrap();
-        if !g.iter().any(|r| r.url == url) {
-            return Ok(());
-        }
-        let next: Vec<Row> = g.iter().filter(|r| r.url != url).cloned().collect();
-        self.save(&next)?;
-        *g = Arc::new(next);
+        let mut g = self.state.lock().unwrap();
+        let Some(old) = g.rows.iter().find(|r| r.url == url) else { return Ok(()) };
+        let budget = g.budget.saturating_sub(row_budget(old));
+        let next = Arc::new(g.rows.iter().filter(|r| r.url != url).cloned().collect());
+        self.save(&next, budget)?;
+        *g = LocalState { rows: next, budget };
         Ok(())
     }
 
     pub fn list(&self, search: Option<&str>) -> Vec<Row> {
-        let g = self.rows.lock().unwrap();
+        let rows = self.rows();
         let needle = search.filter(|s| !s.is_empty()).map(str::to_lowercase);
-        g.iter().filter(|r| needle.as_ref().is_none_or(|n| r.title.to_lowercase().contains(n))).cloned().collect()
+        rows.iter().filter(|r| needle.as_ref().is_none_or(|n| r.title.to_lowercase().contains(n))).cloned().collect()
     }
 
     pub fn prepare_many(&self, rows: &Value) -> Result<LocalPlan> {
-        let baseline = self.rows();
+        let (baseline, budget) = {
+            let g = self.state.lock().unwrap();
+            (g.rows.clone(), g.budget)
+        };
         if rows.as_array().is_some_and(|a| a.len() > MAX_ROWS) {
             return Err(StoreError::msg(format!("Local import exceeds {} rows", thousands(MAX_ROWS as u64))));
         }
@@ -474,8 +468,10 @@ impl LocalStations {
                 thousands(baseline.len() as u64)
             )));
         }
-        let cand: Vec<Row> = baseline.iter().cloned().chain(additions.iter().cloned()).collect();
-        Ok(LocalPlan { added: additions.len(), cand: Arc::new(cand), baseline })
+        let budget = budget + budget_of(&additions);
+        let added = additions.len();
+        let cand = baseline.iter().cloned().chain(additions).collect();
+        Ok(LocalPlan { added, cand: Arc::new(cand), baseline, budget })
     }
 
     /// Whether the file can be replaced; an error while it is kept as found because it could not be read.
@@ -484,16 +480,16 @@ impl LocalStations {
     }
 
     pub fn apply_many_plan(&self, plan: &LocalPlan) -> Result<bool> {
-        let mut g = self.rows.lock().unwrap();
-        if !Arc::ptr_eq(&*g, &plan.baseline) {
+        let mut g = self.state.lock().unwrap();
+        if !Arc::ptr_eq(&g.rows, &plan.baseline) {
             return Ok(false);
         }
         if plan.added == 0 {
             return Ok(true);
         }
         assert_writable(&self.files, "local")?;
-        self.save(&plan.cand)?;
-        *g = plan.cand.clone();
+        self.save(&plan.cand, plan.budget)?;
+        *g = LocalState { rows: plan.cand.clone(), budget: plan.budget };
         Ok(true)
     }
 }

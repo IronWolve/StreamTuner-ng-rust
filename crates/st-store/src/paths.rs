@@ -117,8 +117,12 @@ pub fn open(loc: &Location) -> Result<DataDir> {
         }
     }
     // Writable check with a probe file we create and remove ourselves.
-    let probe = dir.join(format!("tmp-probe-{}.tmp", std::process::id()));
-    let r = OpenOptions::new().write(true).create_new(true).open(&probe).and_then(|mut f| f.write_all(b"x"));
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let probe = dir.join(format!("tmp-probe-{}-{nonce}.tmp", std::process::id()));
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&probe)
+        .map_err(|e| data_err(dir, "is not writable", &e))?;
+    let r = f.write_all(b"x");
+    drop(f);
     let _ = fs::remove_file(&probe);
     r.map_err(|e| data_err(dir, "is not writable", &e))?;
     let lock = OpenOptions::new()

@@ -124,35 +124,46 @@ impl Settings {
                 Value::String(s) => {
                     self.secrets.set(key, &s)?;
                     // a copy kept in settings.json after a failed move would come back over this value at the next start
-                    if self.map.lock().unwrap().shift_remove(key).is_some() {
-                        self.save()?;
+                    let mut map = self.map.lock().unwrap();
+                    if map.shift_remove(key).is_some() {
+                        self.save_locked(&map)?;
                     }
                     Ok(())
                 }
                 _ => Err(crate::error::StoreError::msg("Invalid credential name or value")),
             };
         }
-        self.map.lock().unwrap().insert(key.to_string(), value);
-        self.save()
+        let mut map = self.map.lock().unwrap();
+        map.insert(key.to_string(), value);
+        self.save_locked(&map)
+    }
+
+    /// Apply the backup allow-list in one ordered snapshot.
+    pub fn restore(&self, imported: &Map<String, Value>) -> Result<()> {
+        let approved = crate::transfer::allowed_settings(imported);
+        let mut map = self.map.lock().unwrap();
+        map.extend(approved);
+        self.save_locked(&map)
     }
 
     pub fn remove(&self, key: &str) -> Result<()> {
-        self.map.lock().unwrap().shift_remove(key);
-        self.save()
+        let mut map = self.map.lock().unwrap();
+        map.shift_remove(key);
+        self.save_locked(&map)
     }
 
-    fn snapshot_value(&self) -> Value {
-        let g = self.map.lock().unwrap();
+    // Keep capture and admission in the same order for concurrent callers.
+    fn save_locked(&self, settings: &Map<String, Value>) -> Result<()> {
         let mut m = Map::new();
         m.insert("schema".into(), Value::Number(crate::files::SCHEMA.into()));
-        for (k, v) in g.iter() {
+        for (k, v) in settings {
             m.insert(k.clone(), v.clone());
         }
-        Value::Object(m)
+        self.files.save("settings", Value::Object(m), Layout::Pretty, MAX_STORE_BYTES)
     }
 
     pub fn save(&self) -> Result<()> {
-        self.files.save("settings", self.snapshot_value(), Layout::Pretty, MAX_STORE_BYTES)
+        self.save_locked(&self.map.lock().unwrap())
     }
 
     /// What the secret store's filesystem can enforce (for the Options text).
