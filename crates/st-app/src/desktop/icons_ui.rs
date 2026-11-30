@@ -33,7 +33,7 @@ enum Done {
     Station { key: String, epoch: u64, img: Option<Arc<RenderImage>>, derived: bool },
     Service { cid: String, epoch: u64, img: Option<Arc<RenderImage>> },
     Art { revision: u64, token: String, img: Option<Arc<RenderImage>> },
-    Recache { epoch: u64, key: String, title: String, img: Option<Arc<RenderImage>> },
+    Recache { epoch: u64, key: String, row: Box<Row>, img: Option<Arc<RenderImage>> },
 }
 
 struct State {
@@ -338,6 +338,19 @@ impl IconManager {
         self.submit_art(&mut st);
     }
 
+    /// The art box shows this station and its stored files have just changed: ask for its picture once more. The old
+    /// one stays up until the new one arrives.
+    fn renew_art(st: &mut State, row: Row) {
+        if st.art_wanted.as_ref().is_none_or(|wanted| wanted.url != row.url) {
+            return;
+        }
+        st.art_cancel.cancel();
+        st.art_cancel = CancelToken::new();
+        st.art_revision += 1;
+        st.art_requested = false;
+        st.art_wanted = Some(row);
+    }
+
     fn submit_art(&self, st: &mut State) {
         let Some(row) = st.art_wanted.as_ref().filter(|_| !st.art_requested && st.clearing == 0).cloned() else { return };
         let (store, tx, small, revision, cancel) = (self.store.clone(), self.tx.clone(), Self::small(st), st.art_revision, st.art_cancel.clone());
@@ -374,7 +387,7 @@ impl IconManager {
                 return;
             }
             let img = store.best_station_icon(&row2, small, true, Some(&cancel)).and_then(|p| std::fs::read(p).ok()).and_then(|b| cell_image(&b));
-            let _ = tx.send(Done::Recache { epoch, key, title: row2.title, img });
+            let _ = tx.send(Done::Recache { epoch, key, row: Box::new(row2), img });
         }).is_ok()
     }
 
@@ -461,15 +474,16 @@ impl IconManager {
                         out.repaint = true;
                     }
                 }
-                Done::Recache { epoch, key, title, img } if epoch == st.svc_epoch => match img {
+                Done::Recache { epoch, key, row, img } if epoch == st.svc_epoch => match img {
                     Some(i) => {
                         let sz = i.size(0);
-                        out.messages.push(format!("Re-cached icon for {title}  ({}\u{d7}{})", i32::from(sz.width), i32::from(sz.height)));
+                        out.messages.push(format!("Re-cached icon for {}  ({}\u{d7}{})", row.title, i32::from(sz.width), i32::from(sz.height)));
                         Self::put(&mut st, &key, Slot::Ready(i));
                         Self::trim(&mut st);
+                        Self::renew_art(&mut st, *row);
                         out.repaint = true;
                     }
-                    None => out.messages.push(format!("No broadcaster logo found for {title}")),
+                    None => out.messages.push(format!("No broadcaster logo found for {}", row.title)),
                 },
                 _ => {}
             }
