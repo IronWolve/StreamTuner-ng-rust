@@ -11,6 +11,7 @@ pub const FORMAT_STRING: c_int = 1;
 pub const FORMAT_NODE: c_int = 6;
 pub const EV_NONE: c_int = 0;
 pub const EV_SHUTDOWN: c_int = 1;
+pub const EV_START_FILE: c_int = 6;
 pub const EV_END_FILE: c_int = 7;
 pub const EV_FILE_LOADED: c_int = 8;
 pub const END_ERROR: c_int = 4;
@@ -89,6 +90,7 @@ pub struct Mpv {
     get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     command: unsafe extern "C" fn(Handle, *const *const c_char) -> c_int,
+    command_ret: unsafe extern "C" fn(Handle, *const *const c_char, *mut Node) -> c_int,
     wait_event: unsafe extern "C" fn(Handle, c_double) -> *mut Event,
     #[allow(dead_code)]
     wakeup: unsafe extern "C" fn(Handle),
@@ -130,13 +132,19 @@ impl Mpv {
             None => candidates(),
         };
         let mut last = String::from("libmpv not found");
+        let mut binding_error = None;
         for path in list {
             match unsafe { Library::new(&path) } {
-                Ok(lib) => return unsafe { Self::bind(lib) },
+                Ok(lib) => match unsafe { Self::bind(lib) } {
+                    Ok(engine) => return Ok(engine),
+                    Err(e) => {
+                        binding_error.get_or_insert(e);
+                    }
+                },
                 Err(e) => last = e.to_string().lines().next().unwrap_or("libmpv not found").to_string(),
             }
         }
-        Err(last)
+        Err(binding_error.unwrap_or(last))
     }
 
     unsafe fn bind(lib: Library) -> Result<Mpv, String> {
@@ -159,6 +167,7 @@ impl Mpv {
             get_property_string: sym!("mpv_get_property_string", unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char),
             get_property: sym!("mpv_get_property", unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int),
             command: sym!("mpv_command", unsafe extern "C" fn(Handle, *const *const c_char) -> c_int),
+            command_ret: sym!("mpv_command_ret", unsafe extern "C" fn(Handle, *const *const c_char, *mut Node) -> c_int),
             wait_event: sym!("mpv_wait_event", unsafe extern "C" fn(Handle, c_double) -> *mut Event),
             wakeup: sym!("mpv_wakeup", unsafe extern "C" fn(Handle)),
             free: sym!("mpv_free", unsafe extern "C" fn(*mut c_void)),
@@ -272,6 +281,19 @@ impl Mpv {
         self.check(unsafe { (self.command)(self.handle, ptrs.as_ptr()) })
     }
 
+    pub fn load_file(&self, url: &str) -> Result<Option<i64>, String> {
+        let url = CString::new(url).map_err(|e| e.to_string())?;
+        let args = [c"loadfile".as_ptr(), url.as_ptr(), c"replace".as_ptr(), std::ptr::null()];
+        let mut result: Node = unsafe { std::mem::zeroed() };
+        self.check(unsafe { (self.command_ret)(self.handle, args.as_ptr(), &mut result) })?;
+        let copy = unsafe { Self::copy_node(&result, 0) };
+        unsafe { (self.free_node_contents)(&mut result) };
+        Ok(match copy.get("playlist_entry_id") {
+            Some(Value::Int(id)) => Some(*id),
+            _ => self.get_string("playlist/0/id").and_then(|s| s.parse().ok()),
+        })
+    }
+
     /// Wait for one event (the one waiter of this handle). Everything needed is copied before returning.
     pub fn wait(&self, timeout: f64) -> Ev {
         unsafe {
@@ -283,9 +305,12 @@ impl Mpv {
             match ev.id {
                 EV_NONE => Ev::None,
                 EV_SHUTDOWN => Ev::Shutdown,
+                EV_START_FILE if !ev.data.is_null() => Ev::StartFile(*(ev.data as *const i64)),
                 EV_END_FILE if !ev.data.is_null() => {
                     let end = &*(ev.data as *const EndFile);
-                    if end.reason == END_ERROR {
+                    if end.playlist_insert_num_entries > 0 {
+                        Ev::Playlist { entry: end.playlist_entry_id, first: end.playlist_insert_id, count: end.playlist_insert_num_entries }
+                    } else if end.reason == END_ERROR {
                         Ev::EndError { code: end.error, message: self.error_string(end.error), entry: end.playlist_entry_id }
                     } else {
                         Ev::EndOther
@@ -315,6 +340,8 @@ impl Mpv {
 pub enum Ev {
     None,
     Shutdown,
+    StartFile(i64),
+    Playlist { entry: i64, first: i64, count: i32 },
     EndError { code: i32, message: String, entry: i64 },
     EndOther,
     /// A file, or a playlist entry, has been opened and is about to play.

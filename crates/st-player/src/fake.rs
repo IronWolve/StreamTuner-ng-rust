@@ -58,6 +58,8 @@ impl Player for FakePlayer {
         let mut s = self.state.lock().unwrap();
         s.generation = generation;
         s.playing = true;
+        s.accepted = true;
+        s.retained_playback = false;
         s.heard = false;
         s.error.clear();
         true

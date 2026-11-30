@@ -7,7 +7,7 @@ use crate::{EngineState, Player, Snapshot};
 use st_core::compat::strip;
 use st_core::security::{redact_text, valid_url};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -117,14 +117,75 @@ enum Cmd {
     Shutdown(Sender<()>),
 }
 
+#[derive(Default)]
+struct Commands {
+    jobs: Vec<Cmd>,
+    closed: bool,
+}
+
+impl Commands {
+    fn push(&mut self, cmd: Cmd) -> bool {
+        if self.closed {
+            return false;
+        }
+        match cmd {
+            Cmd::Shutdown(_) => {
+                self.closed = true;
+                self.jobs.clear();
+            }
+            Cmd::Stop => self.jobs.retain(|job| !matches!(job, Cmd::Play { .. } | Cmd::Stop)),
+            _ => {
+                let kind = std::mem::discriminant(&cmd);
+                self.jobs.retain(|job| std::mem::discriminant(job) != kind);
+            }
+        }
+        self.jobs.push(cmd);
+        true
+    }
+}
+
+#[derive(Default)]
+struct StreamIdentity {
+    expected: Vec<std::ops::RangeInclusive<i64>>,
+    active: Option<i64>,
+}
+
+impl StreamIdentity {
+    fn new(entry: Option<i64>) -> Self {
+        Self { expected: entry.into_iter().map(|entry| entry..=entry).collect(), active: None }
+    }
+
+    fn contains(&self, id: i64) -> bool {
+        self.expected.iter().any(|range| range.contains(&id))
+    }
+
+    fn start(&mut self, entry: i64) {
+        self.active = self.contains(entry).then_some(entry);
+    }
+
+    fn expand(&mut self, entry: i64, first: i64, count: i32) {
+        if self.contains(entry) && count > 0 {
+            if let Some(last) = first.checked_add(i64::from(count) - 1) {
+                self.expected.push(first..=last);
+            }
+        }
+    }
+}
+
 struct Shared {
     snap: Snapshot,
 }
 
 /// The real player: libmpv on its adapter thread.
 pub struct EnginePlayer {
-    tx: Mutex<Option<Sender<Cmd>>>,
+    commands: Arc<Mutex<Commands>>,
     shared: Arc<Mutex<Shared>>,
+}
+
+impl Drop for EnginePlayer {
+    fn drop(&mut self) {
+        self.commands.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+    }
 }
 
 fn parse_level(v: Option<&Value>) -> f32 {
@@ -166,12 +227,12 @@ impl EnginePlayer {
     /// `available() == false`, the reason in `error()` and every call a safe no-op.
     pub fn new(cfg: EngineConfig) -> EnginePlayer {
         let shared = Arc::new(Mutex::new(Shared { snap: Snapshot { volume: 70, state: EngineState::Starting, ..Snapshot::default() } }));
-        let (tx, rx) = channel::<Cmd>();
-        let sh = shared.clone();
-        if let Err(e) = std::thread::Builder::new().name("audio-engine".into()).spawn(move || adapter(cfg, rx, sh)) {
+        let commands = Arc::new(Mutex::new(Commands::default()));
+        let (queue, sh) = (commands.clone(), shared.clone());
+        if let Err(e) = std::thread::Builder::new().name("audio-engine".into()).spawn(move || adapter(cfg, queue, sh)) {
             fail(&shared, e.to_string());
         }
-        EnginePlayer { tx: Mutex::new(Some(tx)), shared }
+        EnginePlayer { commands, shared }
     }
 
     /// Wait until the engine is up: true when it is `Ready`, false when it failed or `timeout` passed first. Only the
@@ -192,7 +253,7 @@ impl EnginePlayer {
     }
 
     fn send(&self, c: Cmd) -> bool {
-        self.tx.lock().unwrap().as_ref().is_some_and(|t| t.send(c).is_ok())
+        self.commands.lock().unwrap().push(c)
     }
 }
 
@@ -222,9 +283,12 @@ impl Player for EnginePlayer {
             g.snap.heard = false;
             g.snap.icy_title.clear();
             g.snap.playing = true; // not idle while connecting
+            g.snap.accepted = false;
+            g.snap.retained_playback = false;
             g.snap.bitrate_kbps = 0;
             g.snap.codec.clear();
             g.snap.buffer_percent = None;
+            g.snap.levels = None;
         }
         self.send(Cmd::Play { url: url.to_string(), generation })
     }
@@ -233,6 +297,8 @@ impl Player for EnginePlayer {
         {
             let mut g = self.shared.lock().unwrap();
             g.snap.playing = false;
+            g.snap.accepted = false;
+            g.snap.retained_playback = false;
             g.snap.heard = false;
             g.snap.icy_title.clear();
         }
@@ -271,13 +337,9 @@ impl Player for EnginePlayer {
     }
 
     fn shutdown(&self) {
-        let tx = self.tx.lock().unwrap().take();
-        if let Some(tx) = tx {
-            let (ack_tx, ack_rx) = channel();
-            if tx.send(Cmd::Shutdown(ack_tx)).is_ok() {
-                // wait at most the shutdown deadline; a stuck engine thread is abandoned, never joined
-                let _ = ack_rx.recv_timeout(Duration::from_secs(5));
-            }
+        let (ack_tx, ack_rx) = channel();
+        if self.send(Cmd::Shutdown(ack_tx)) {
+            let _ = ack_rx.recv_timeout(Duration::from_secs(5));
         }
         let mut g = self.shared.lock().unwrap();
         g.snap.state = EngineState::Failed;
@@ -293,13 +355,19 @@ fn fail(shared: &Mutex<Shared>, why: String) {
     g.snap.playing = false;
 }
 
+fn is_requested(shared: &Mutex<Shared>, generation: u64) -> bool {
+    let g = shared.lock().unwrap();
+    g.snap.playing && g.snap.generation == generation
+}
+
 /// Loads and initialises the engine first, then serves the commands in the order they were sent, so a volume or filter
 /// choice made while it was starting still applies (after the adapter's own `volume 70`).
-fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
+fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Shared>>) {
     let mut mpv = match Mpv::load(cfg.library.clone()) {
         Ok(m) => m,
         Err(e) => {
             fail(&shared, e);
+            queue.lock().unwrap().closed = true;
             return;
         }
     };
@@ -344,6 +412,7 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
     if let Err(e) = init {
         mpv.destroy();
         fail(&shared, e.lines().next().unwrap_or("engine init failed").to_string());
+        queue.lock().unwrap().closed = true;
         return;
     }
     shared.lock().unwrap().snap.state = EngineState::Ready;
@@ -353,6 +422,8 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
     let mut preroll = cfg.buffer_secs.min(MAX_BUFFER_SECS);
     let mut start = Start::default();
     let mut last_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_levels = last_poll;
+    let mut stream = StreamIdentity::default();
     let apply_filters = |mpv: &Mpv, normalize: bool, meter: bool| {
         let mut parts: Vec<&str> = Vec::new();
         if normalize {
@@ -364,45 +435,61 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
         let _ = mpv.set_property("af", &parts.join(",")); // a bad filter must never kill playback
     };
     loop {
-        // commands first
-        loop {
-            match rx.try_recv() {
-                Ok(Cmd::Play { url, generation: g }) => {
-                    generation = g;
-                    // the poll of the previous station may have latched heard after play() cleared it; this start has not been heard
-                    {
-                        let mut sh = shared.lock().unwrap();
-                        if sh.snap.generation == g {
-                            sh.snap.heard = false;
-                        }
+        // A stalled native call leaves a bounded set of latest settings and playback intents.
+        let (commands, closed) = {
+            let mut queue = queue.lock().unwrap();
+            (std::mem::take(&mut queue.jobs), queue.closed)
+        };
+        if closed && commands.is_empty() {
+            mpv.destroy();
+            return;
+        }
+        for command in commands {
+            match command {
+                Cmd::Play { url, generation: g } => {
+                    if !is_requested(&shared, g) {
+                        continue;
                     }
-                    // this start waits for the pre-roll; once the sound begins the poll sets the dropout wait again
-                    start.begin(preroll);
                     let _ = mpv.set_property("cache-pause-wait", &start_wait(preroll).to_string());
                     let muted = shared.lock().unwrap().snap.muted;
                     let _ = mpv.set_property("mute", if muted { "yes" } else { "no" });
-                    if let Err(e) = mpv.command(&["loadfile", &url, "replace"]) {
-                        let mut sh = shared.lock().unwrap();
-                        if sh.snap.generation == g {
-                            sh.snap.error = redact_text(&e, &[]);
-                            sh.snap.playing = false;
+                    if !is_requested(&shared, g) {
+                        continue;
+                    }
+                    match mpv.load_file(&url) {
+                        Ok(entry) => {
+                            generation = g;
+                            stream = StreamIdentity::new(entry);
+                            start.begin(preroll);
+                        }
+                        Err(e) => {
+                            let retained = stream.active.is_some() && mpv.get_string("idle-active").is_some_and(|s| s == "no");
+                            let mut sh = shared.lock().unwrap();
+                            if sh.snap.generation == g {
+                                sh.snap.error = redact_text(&e, &[]);
+                                sh.snap.retained_playback = retained;
+                                sh.snap.playing = retained;
+                                generation = g;
+                            }
                         }
                     }
                 }
-                Ok(Cmd::Stop) => {
+                Cmd::Stop => {
                     let _ = mpv.command(&["stop"]);
+                    stream = StreamIdentity::default();
+                    start = Start::default();
                 }
-                Ok(Cmd::Volume(v)) => {
+                Cmd::Volume(v) => {
                     let _ = mpv.set_property("volume", &v.to_string());
                 }
-                Ok(Cmd::Mute(on)) => {
+                Cmd::Mute(on) => {
                     let _ = mpv.set_property("mute", if on { "yes" } else { "no" });
                 }
-                Ok(Cmd::Normalize(on)) => {
+                Cmd::Normalize(on) => {
                     normalize = on;
                     apply_filters(&mpv, normalize, meter);
                 }
-                Ok(Cmd::Buffer(secs)) => {
+                Cmd::Buffer(secs) => {
                     preroll = secs.min(MAX_BUFFER_SECS);
                     for (k, v) in buffer_options(secs) {
                         // a station that is playing keeps its dropout wait; the new pre-roll is the wait of the next start
@@ -412,21 +499,16 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                         let _ = mpv.set_property(k, &v);
                     }
                 }
-                Ok(Cmd::Meter(on)) => {
+                Cmd::Meter(on) => {
                     meter = on;
                     apply_filters(&mpv, normalize, meter);
                     if !on {
                         shared.lock().unwrap().snap.levels = None;
                     }
                 }
-                Ok(Cmd::Shutdown(ack)) => {
+                Cmd::Shutdown(ack) => {
                     mpv.destroy();
                     let _ = ack.send(());
-                    return;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    mpv.destroy();
                     return;
                 }
             }
@@ -436,26 +518,51 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
         match ev {
             Ev::Shutdown => {
                 mpv.destroy();
+                fail(&shared, "Audio engine stopped".into());
+                queue.lock().unwrap().closed = true;
                 return;
             }
-            Ev::FileLoaded => start.file_loaded(),
+            Ev::StartFile(entry) => {
+                stream.start(entry);
+                start.loaded = false;
+            }
+            Ev::Playlist { entry, first, count } => stream.expand(entry, first, count),
+            Ev::FileLoaded if stream.active.is_some() => {
+                start.file_loaded();
+                let mut shared = shared.lock().unwrap();
+                apply_event(&mut shared.snap, generation, &ev);
+                if shared.snap.generation == generation {
+                    shared.snap.accepted = true;
+                }
+            }
+            Ev::EndError { entry, .. } if stream.contains(entry) => {
+                apply_event(&mut shared.lock().unwrap().snap, generation, &ev);
+            }
             _ => {}
         }
-        if matches!(ev, Ev::EndError { .. } | Ev::FileLoaded) {
-            apply_event(&mut shared.lock().unwrap().snap, generation, &ev);
+        if meter && start.loaded && last_levels.elapsed() >= Duration::from_millis(30) {
+            last_levels = Instant::now();
+            let levels = mpv.get_node("af-metadata/vumeter").as_ref().and_then(levels_from);
+            let mut sh = shared.lock().unwrap();
+            if sh.snap.generation == generation {
+                sh.snap.levels = levels;
+            }
         }
-        if start.watching() {
+        // Status and ICY work is independent of the faster meter cadence.
+        if last_poll.elapsed() >= Duration::from_millis(200) {
+            last_poll = Instant::now();
+            let idle = mpv.get_string("idle-active").is_some_and(|s| s == "yes");
+            if !start.loaded {
+                let mut sh = shared.lock().unwrap();
+                if sh.snap.generation == generation && !sh.snap.retained_playback {
+                    sh.snap.playing = !idle;
+                }
+                continue;
+            }
             let core_idle = mpv.get_string("core-idle").map(|s| s == "yes");
             if start.sound_began(core_idle) {
                 let _ = mpv.set_property("cache-pause-wait", &REBUFFER_SECS.to_string());
             }
-        }
-        // poll the properties the UI reads, at 5 Hz (30 Hz while metering)
-        let due = if meter { Duration::from_millis(30) } else { Duration::from_millis(200) };
-        if last_poll.elapsed() >= due {
-            last_poll = Instant::now();
-            let idle = mpv.get_string("idle-active").is_some_and(|s| s == "yes");
-            let core_idle = mpv.get_string("core-idle").map(|s| s == "yes");
             let title = match mpv.get_node("metadata") {
                 Some(md @ Value::Map(_)) => {
                     let pick = |k: &str| match md.get(k) {
@@ -469,7 +576,6 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
             let bitrate = mpv.get_string("audio-bitrate").and_then(|s| strip(&s).parse::<f64>().ok()).filter(|b| b.is_finite() && *b > 0.0).map_or(0, |b| (b / 1000.0).round() as u32);
             let codec = mpv.get_string("audio-codec-name").unwrap_or_default();
             let buffer = mpv.get_string("cache-buffering-state").and_then(|s| strip(&s).parse::<f64>().ok()).map(|b| b.clamp(0.0, 100.0) as u8);
-            let levels = if meter { mpv.get_node("af-metadata/vumeter").as_ref().and_then(levels_from) } else { None };
             let mut sh = shared.lock().unwrap();
             // a reply is accepted only for the current playback generation
             if sh.snap.generation == generation {
@@ -482,16 +588,10 @@ fn adapter(cfg: EngineConfig, rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>) {
                 sh.snap.bitrate_kbps = bitrate;
                 sh.snap.codec = codec;
                 sh.snap.buffer_percent = buffer;
-                if meter {
-                    sh.snap.levels = levels;
-                }
             }
         }
     }
 }
-
-#[allow(dead_code)]
-fn _recv_timeout_used(_: RecvTimeoutError) {}
 
 #[cfg(test)]
 include!("engine.tests.rs");

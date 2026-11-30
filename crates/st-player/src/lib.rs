@@ -31,6 +31,10 @@ pub struct Snapshot {
     pub generation: u64,
     /// Not idle: loading, buffering or playing.
     pub playing: bool,
+    /// The requested file has opened on the audio thread.
+    pub accepted: bool,
+    /// A rejected switch left the prior file running.
+    pub retained_playback: bool,
     pub bitrate_kbps: u32,
     pub codec: String,
     pub buffer_percent: Option<u8>,
