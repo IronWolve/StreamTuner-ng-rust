@@ -275,3 +275,6 @@ impl Controller {
         }
     }
 }
+
+#[cfg(test)]
+include!("search.tests.rs");
