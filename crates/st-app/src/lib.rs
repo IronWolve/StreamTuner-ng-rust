@@ -2,6 +2,7 @@
 //! flows and the bootstrap that wires the stores, the provider host and the player. GUI-free (plan 9.2).
 
 pub mod bootstrap;
+pub mod cli;
 pub mod controller;
 pub mod discord;
 #[cfg(feature = "desktop")]

@@ -1,8 +1,9 @@
 //! `--selftest` (plan 6.9, R4 §12.1): headless checks, one `[PASS]`/`[FAIL]` line each, then `N/M checks passed`.
 //! The original's 22 named checks: 17 base, 2 engine (`--engine-check`), 1 window (`--gui-smoke`), 2 live (`--network`).
 //! Flags: `--selftest-report FILE` writes the JSON report. The checks use a scratch folder under the data folder,
-//! which is deleted before exit.
+//! which is deleted before exit; nothing else there is read or written. Each line is printed as its check ends.
 
+use crate::cli::Options;
 use st_core::identity;
 use st_core::security::{csv_cell, valid_url};
 use st_core::{Row, Status};
@@ -10,7 +11,7 @@ use st_host::{Call, CallContext, Method, NoOptions, PluginHost, Priority, Provid
 use st_net::HttpService;
 use st_store::cache::{DiskCache, Payload, CATEGORIES_KEY};
 use st_store::files::{Files, Kind, Layout};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -82,12 +83,94 @@ fn tone_wav() -> Vec<u8> {
 /// What a caller adds to the base set: the window check, which needs the desktop feature.
 pub type GuiCheck<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
-pub fn run(args: &[String], root: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode {
-    let scratch = root.join("tmp").join("selftest").join(std::process::id().to_string());
-    let _ = std::fs::create_dir_all(&scratch);
+/// The one panic the checks make on purpose.
+const PANIC_ON_PURPOSE: &str = "selftest panic";
+
+/// The scratch folder, and the folders that had to be made on the way to it. Dropping it removes them again.
+struct Scratch {
+    dir: PathBuf,
+    made: Vec<PathBuf>,
+}
+
+impl Scratch {
+    fn new(data_dir: &Path) -> std::io::Result<Scratch> {
+        let dir = data_dir.join("tmp").join("selftest").join(std::process::id().to_string());
+        let made = dir.ancestors().skip(1).take_while(|p| !p.as_os_str().is_empty() && !p.exists()).map(Path::to_path_buf).collect();
+        std::fs::create_dir_all(&dir)?;
+        Ok(Scratch { dir, made })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        // innermost first; a folder that holds anything else stays
+        for p in &self.made {
+            let _ = std::fs::remove_dir(p);
+        }
+    }
+}
+
+/// The deliberate panic is not reported: it would read as a crash. Any other panic is, as always.
+fn quiet_the_deliberate_panic() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.payload().downcast_ref::<&str>() != Some(&PANIC_ON_PURPOSE) {
+            usual(info);
+        }
+    }));
+}
+
+/// The line of one check, as printed.
+fn line(name: &str, outcome: &Result<Option<String>, String>) -> String {
+    match outcome {
+        Ok(None) => format!("[PASS] {name}"),
+        Ok(Some(note)) => format!("[PASS] {name}: {note}"),
+        Err(e) => format!("[FAIL] {name}: {e}"),
+    }
+}
+
+/// A misbehaving provider that only returns junk must come out as an empty list.
+fn junk_verdict(status: Status, rows: usize) -> Result<(), String> {
+    if rows == 0 && status == Status::Empty { Ok(()) } else { Err(format!("{rows} junk rows passed ({status:?})")) }
+}
+
+/// The secret store of a fresh folder loads without complaint, holds nothing, and knows a secret by its name.
+fn secret_store_check(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut errors = Vec::new();
+    let protection = st_store::secrets::check_protection(dir);
+    let secrets = st_store::secrets::Secrets::load(&Files::new(dir), protection, &mut errors);
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let empty = secrets.redaction_values().is_empty() && secrets.get("example_secret").is_empty();
+    if empty && secrets.is_secret("example_secret") && secrets.protection() == protection { Ok(()) } else { Err("the empty store does not answer as one".into()) }
+}
+
+fn write_report(path: &Path, report: &serde_json::Value) -> Result<(), String> {
+    let mut text = serde_json::to_string_pretty(report).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(path, text).map_err(|e| e.to_string())
+}
+
+pub fn run(options: &Options, data_dir: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode {
+    let holder = match Scratch::new(data_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("The self-test cannot make a scratch folder under {}: {e}", data_dir.display());
+            return ExitCode::from(3);
+        }
+    };
+    let scratch = holder.dir.clone();
+    quiet_the_deliberate_panic();
     let mut results: Vec<(String, Result<(), String>)> = Vec::new();
-    let mut notes: Vec<(String, String)> = Vec::new();
-    let mut check = |name: &str, f: &dyn Fn() -> Result<(), String>| results.push((name.to_string(), f()));
+    let mut record = |name: &str, outcome: Result<Option<String>, String>| {
+        // at once: a crash or a hang in a later check still leaves this line
+        println!("{}", line(name, &outcome));
+        results.push((name.to_string(), outcome.map(|_| ())));
+    };
+    let mut check = |name: &str, f: &dyn Fn() -> Result<(), String>| record(name, f().map(|()| None));
 
     check("plugin exception is contained", &|| {
         let host = host_with(&[("boom", "panic")])?;
@@ -108,7 +191,7 @@ pub fn run(args: &[String], root: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode 
             Some(st_host::CallData::Rows(rows)) => rows.len(),
             _ => 0,
         };
-        if rows == 0 && r.status != Status::Timeout { Ok(()) } else { Err(format!("{rows} junk rows passed ({:?})", r.status)) }
+        junk_verdict(r.status, rows)
     });
     check("crash budget disables plugin", &|| {
         let host = host_with(&[("flaky", "fail")])?;
@@ -187,14 +270,9 @@ pub fn run(args: &[String], root: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode 
         Ok(i) if i.width() > 0 => Ok(()),
         _ => Err("the logo does not decode".into()),
     });
-    check("secret store opens without reading credentials", &|| {
-        let files = Files::new(&scratch);
-        let protection = st_store::secrets::check_protection(&scratch);
-        let _ = st_store::secrets::Secrets::load(&files, protection, &mut Vec::new());
-        Ok(())
-    });
+    check("secret store opens without reading credentials", &|| secret_store_check(&scratch.join("secrets")));
 
-    let engine = args.iter().any(|a| a == "--engine-check");
+    let engine = options.engine_check;
     if engine {
         check("native audio engine initializes with null output", &|| {
             let p = st_player::EnginePlayer::new(st_player::EngineConfig { audio_driver: Some("null".into()), ..Default::default() });
@@ -232,18 +310,17 @@ pub fn run(args: &[String], root: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode 
             if started && saw { Ok(()) } else { Err(format!("tone did not play: {err}")) }
         });
     }
-    let gui_on = args.iter().any(|a| a == "--gui-smoke");
+    let gui_on = options.gui_smoke;
     if gui_on {
         match gui {
             Some(f) => check("offscreen UI initializes", &|| f(&scratch)),
             None => check("offscreen UI initializes", &|| Err("this build has no window".into())),
         }
     }
-    let network = args.iter().any(|a| a == "--network");
+    let network = options.network;
     if network {
         for (id, cat, name) in [("radiobrowser", "jazz", "radiobrowser live directory fetch"), ("somafm", "All", "somafm live directory fetch")] {
-            let found = std::cell::Cell::new(0usize);
-            check(name, &|| {
+            let fetch = || -> Result<Option<String>, String> {
                 let host = PluginHost::new(Arc::new(HttpService::new()), Arc::new(NoOptions), Arc::new(|_| {}));
                 st_providers::registry::register_all(&host)?;
                 let mut call = Call::new(id, Method::UpdateStreams);
@@ -251,39 +328,27 @@ pub fn run(args: &[String], root: &Path, gui: Option<GuiCheck<'_>>) -> ExitCode 
                 call.timeout = Duration::from_secs(45);
                 let r = host.call(&call);
                 match &r.data {
-                    Some(st_host::CallData::Rows(rows)) if r.ok() && !rows.is_empty() => {
-                        found.set(rows.len());
-                        Ok(())
-                    }
+                    Some(st_host::CallData::Rows(rows)) if r.ok() && !rows.is_empty() => Ok(Some(format!("{} stations", rows.len()))),
                     _ => Err(format!("{:?}: {}", r.status, r.message)),
                 }
-            });
-            if found.get() > 0 {
-                notes.push((name.to_string(), format!("{} stations", found.get())));
-            }
+            };
+            record(name, fetch());
         }
     }
-    let _ = std::fs::remove_dir_all(&scratch);
+    drop(holder);
     let passed = results.iter().filter(|(_, r)| r.is_ok()).count();
-    for (name, r) in &results {
-        match r {
-            Ok(()) => match notes.iter().find(|(n, _)| n == name) {
-                Some((_, d)) => println!("[PASS] {name}: {d}"),
-                None => println!("[PASS] {name}"),
-            },
-            Err(e) => println!("[FAIL] {name}: {e}"),
-        }
-    }
     println!("{passed}/{} checks passed", results.len());
-    if let Some(i) = args.iter().position(|a| a == "--selftest-report") {
-        if let Some(path) = args.get(i + 1) {
-            let checks: Vec<serde_json::Value> = results.iter().map(|(n, r)| serde_json::json!({"name": n, "passed": r.is_ok(), "detail": r.as_ref().err().cloned().unwrap_or_default()})).collect();
-            let report = serde_json::json!({"version": identity::VERSION, "network": network, "gui": gui_on, "null_audio": engine, "loaded_plugins": st_providers::registry::all().iter().map(|p| p.meta().id).collect::<Vec<_>>(), "plugin_load_errors": [], "checks": checks});
-            if let Ok(mut s) = serde_json::to_string_pretty(&report) {
-                s.push('\n');
-                let _ = std::fs::write(path, s);
-            }
+    if let Some(path) = &options.report {
+        let checks: Vec<serde_json::Value> = results.iter().map(|(n, r)| serde_json::json!({"name": n, "passed": r.is_ok(), "detail": r.as_ref().err().cloned().unwrap_or_default()})).collect();
+        let report = serde_json::json!({"version": identity::VERSION, "network": network, "gui": gui_on, "null_audio": engine, "loaded_plugins": st_providers::registry::all().iter().map(|p| p.meta().id).collect::<Vec<_>>(), "plugin_load_errors": [], "checks": checks});
+        // a report that was not written must not pass for one: an older file would read as this run's
+        if let Err(e) = write_report(path, &report) {
+            eprintln!("The self-test report {} could not be written: {e}", path.display());
+            return ExitCode::from(1);
         }
     }
     if passed == results.len() { ExitCode::SUCCESS } else { ExitCode::from(1) }
 }
+
+#[cfg(test)]
+include!("selftest.tests.rs");

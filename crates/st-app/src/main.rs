@@ -2,6 +2,7 @@
 // a Windows window application has no console of its own; a command line that started it still gets the output
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use st_app::cli::{self, Command};
 use st_core::identity;
 use st_store::paths::{self, Env, Platform};
 use std::path::PathBuf;
@@ -61,42 +62,35 @@ mod winio {
 fn main() -> ExitCode {
     #[cfg(windows)]
     winio::attach_parent_console();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version") {
-        println!("{}", identity::version_line());
-        return ExitCode::SUCCESS;
-    }
-    let mut data_override: Option<PathBuf> = None;
-    let mut it = args.iter();
-    while let Some(a) = it.next() {
-        if a == "--data" {
-            match it.next() {
-                Some(d) => data_override = Some(PathBuf::from(d)),
-                None => return fail("--data needs a folder", 2),
-            }
+    let options = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(Command::Run(o)) => o,
+        Ok(Command::Version) => {
+            println!("{}", identity::version_line());
+            return ExitCode::SUCCESS;
         }
-    }
-    st_app::bootstrap::set_null_audio(args.iter().any(|a| a == "--null-audio"));
-    st_app::desktop::set_tray_menu_demo(args.iter().any(|a| a == "--tray-menu-demo"));
-    let selftest = args.iter().any(|a| a == "--selftest");
-    for m in ["--network", "--gui-smoke", "--engine-check", "--selftest-report"] {
-        if args.iter().any(|a| a == m) && !selftest {
-            return fail("verification options require --selftest", 2);
+        Ok(Command::Help) => {
+            println!("{}", cli::help(identity::APP_ID));
+            return ExitCode::SUCCESS;
         }
-    }
+        Err(e) => return fail(&format!("{e} (see --help)"), 2),
+    };
+    st_app::bootstrap::set_null_audio(options.null_audio);
+    st_app::desktop::set_tray_menu_demo(options.tray_menu_demo);
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map(paths::plain_path).unwrap_or_else(|_| PathBuf::from("."));
-    let loc = match paths::resolve(data_override.as_deref(), &exe, &Env::from_process(), Platform::current()) {
+    let loc = match paths::resolve(options.data.as_deref(), &exe, &Env::from_process(), Platform::current()) {
         Ok(l) => l,
         Err(e) => return fail(&e.to_string(), e.exit_code() as u8),
     };
+    // the self-check only borrows a scratch folder there: it takes no instance lock and writes no panic log, so it
+    // runs beside an open program and leaves that program's files alone
+    if options.selftest {
+        return st_app::desktop::selftest(&options, &loc.dir);
+    }
     let data = match paths::open(&loc) {
         Ok(d) => d,
         Err(e) => return fail(&e.to_string(), e.exit_code() as u8),
     };
     install_panic_hook(&data.root);
-    if selftest {
-        return st_app::desktop::selftest(&args, data);
-    }
     st_app::desktop::run(data)
 }
 

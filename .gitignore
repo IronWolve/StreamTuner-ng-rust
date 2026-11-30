@@ -52,6 +52,7 @@
 !/crates/st-app/Cargo.toml
 !/crates/st-app/build.rs
 !/crates/st-app/src/bootstrap.rs
+!/crates/st-app/src/cli.rs
 !/crates/st-app/src/controller.rs
 !/crates/st-app/src/controller/browse.rs
 !/crates/st-app/src/controller/pager.rs

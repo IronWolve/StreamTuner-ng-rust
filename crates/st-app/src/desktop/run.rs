@@ -76,8 +76,8 @@ pub fn set_tray_menu_demo(on: bool) {
 }
 
 /// `--selftest`: headless checks; `--gui-smoke` adds one that opens the window on a fake player and closes it again.
-pub fn selftest(args: &[String], data: DataDir) -> ExitCode {
-    crate::selftest::run(args, &data.root, Some(&gui_smoke))
+pub fn selftest(options: &crate::cli::Options, data_dir: &std::path::Path) -> ExitCode {
+    crate::selftest::run(options, data_dir, Some(&gui_smoke))
 }
 
 /// The window check: build the application on a scratch data folder with a silent player, open the real window,
