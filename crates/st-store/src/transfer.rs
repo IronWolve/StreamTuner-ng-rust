@@ -212,11 +212,13 @@ enum CsvStop {
 /// swallow the lines after it.
 struct CsvReader<'a> {
     it: std::iter::Peekable<std::str::Chars<'a>>,
+    /// The record last read was an empty line.
+    blank: bool,
 }
 
 impl<'a> CsvReader<'a> {
     fn new(text: &'a str) -> CsvReader<'a> {
-        CsvReader { it: text.chars().peekable() }
+        CsvReader { it: text.chars().peekable(), blank: false }
     }
 
     /// The next record, or `None` at the end. Only the first `keep` cells are stored; the others are read past and
@@ -227,6 +229,7 @@ impl<'a> CsvReader<'a> {
         let mut cell = String::new();
         let (mut done, mut in_q, mut any) = (0usize, false, false);
         let mut field_start = true;
+        self.blank = false;
         while let Some(c) = self.it.next() {
             any = true;
             let first = std::mem::replace(&mut field_start, false);
@@ -254,6 +257,8 @@ impl<'a> CsvReader<'a> {
                         }
                     }
                     '\r' | '\n' => {
+                        // nothing before the line end: not even a comma or an empty pair of quotes
+                        self.blank = first && done == 0;
                         if c == '\r' && self.it.peek() == Some(&'\n') {
                             self.it.next();
                         }
@@ -328,6 +333,10 @@ pub fn import_csv(bytes: &[u8]) -> std::result::Result<CsvImport, String> {
         seen += 1;
         if seen > MAX_ROWS {
             return Err("CSV has too many rows".into());
+        }
+        // an empty line is no station and no mistake
+        if reader.blank {
+            continue;
         }
         let get = |i: Option<usize>| i.and_then(|i| rec.get(i)).map(|s| strip(s).to_string()).unwrap_or_default();
         let url = tokenized_url(&get(Some(url_col)));
