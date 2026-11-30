@@ -203,7 +203,7 @@ impl IHeart {
             let loc_state = if national { String::new() } else { state.clone() };
             let loc = [city.clone(), loc_state].into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(", ");
             let tag = st_core::compat::strip(&format!("{} {}", get(o, "band"), get(o, "callLetters"))).to_string();
-            let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters")).map(py_str).unwrap_or_default();
+            let name = o.get("name").filter(|x| py_truthy(x)).or_else(|| o.get("callLetters").filter(|x| py_truthy(x))).map(py_str).unwrap_or_default();
             let mut r = Row::make(&name, &url);
             r.homepage = format!("https://www.iheart.com/live/{}/", get(o, "id"));
             r.genre = Self::genre(o)?;

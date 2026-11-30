@@ -147,6 +147,8 @@ impl Provider for SomaFm {
                 match o.get(k) {
                     None => Ok(String::new()),
                     Some(Value::String(s)) => Ok(s.clone()),
+                    // a null is a missing text; only a search, which joins the texts, fails on it as it always has
+                    Some(Value::Null) if q.is_none() => Ok(String::new()),
                     Some(_) => Err(ProviderError::new("TypeError", "can only concatenate str", origin)),
                 }
             };

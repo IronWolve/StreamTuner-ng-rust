@@ -77,6 +77,7 @@ impl AudioAddict {
             let name = match c.get("name") {
                 None => String::new(),
                 Some(Value::String(s)) => s.clone(),
+                Some(Value::Null) if q.is_none() => String::new(),
                 Some(_) => return Err(ProviderError::new("TypeError", "can only concatenate str", origin)),
             };
             let desc = c.get("description").filter(|d| py_truthy(d)).map(st_core::compat::py_str).unwrap_or_default();
