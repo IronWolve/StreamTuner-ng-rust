@@ -103,6 +103,8 @@ pub struct RootView {
     data_rev_seen: u64,
     /// The service and category the search box belongs to; leaving them empties it.
     list_seen: Shown,
+    /// The categories the list was last drawn with: a new set opens at the top, with the current one in view.
+    cats_seen: Vec<String>,
     extra_cid: Option<String>,
     /// Whether the columns now applied are those of a list that mixes services.
     mixed_seen: bool,
@@ -339,7 +341,7 @@ impl RootView {
         let favs_seen = app.controller.deps().bookmarks.favorites();
         let theme_hook = me.clone();
         let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
-        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, list_seen: (None, None), extra_cid: None, mixed_seen: false, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
+        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, list_seen: (None, None), cats_seen: Vec::new(), extra_cid: None, mixed_seen: false, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -402,9 +404,15 @@ impl RootView {
         }
         // another service or category: the search box and its filter belonged to the list that was left
         let view = &self.app.controller.view;
-        if view.current_service != self.list_seen.0 || view.current_category != self.list_seen.1 {
+        let moved = view.current_service != self.list_seen.0 || view.current_category != self.list_seen.1;
+        let replaced = view.categories != self.cats_seen;
+        if moved || replaced {
             let now = (view.current_service.clone(), view.current_category.clone());
             let was = std::mem::replace(&mut self.list_seen, now);
+            if replaced {
+                self.cats_seen = view.categories.clone();
+            }
+            self.show_selection(was.0 != self.list_seen.0, replaced);
             if left_the_list(&was, &self.list_seen) {
                 self.empty_search_box(window, cx);
                 changed = true;

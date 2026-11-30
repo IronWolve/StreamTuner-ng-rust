@@ -65,7 +65,49 @@ impl RootView {
                 window.focus(&f, cx);
             }
         }
+        self.select_first_if_none(pane, cx);
         cx.notify();
+    }
+
+    /// Entering a pane that has no selection lands on its first entry, so Enter and the arrows work at once.
+    fn select_first_if_none(&mut self, pane: usize, cx: &mut Context<Self>) {
+        let view = &self.app.controller.view;
+        match pane {
+            0 if view.current_service.is_none() => {
+                if let Some(first) = view.services.first().map(|s| s.id.clone()) {
+                    self.app.controller.select_service(&first);
+                }
+            }
+            1 if view.current_category.is_none() => {
+                if let Some(first) = view.categories.first().cloned() {
+                    self.app.controller.select_category(&first);
+                }
+            }
+            2 => self.table.update(cx, |t, cx| {
+                if t.selected_row().is_none() && t.displayed() > 0 {
+                    t.select_displayed_index(0, cx);
+                }
+            }),
+            _ => {}
+        }
+    }
+
+    /// Bring the current service and category into view after a change made elsewhere (a click, Back, a restored list).
+    pub(crate) fn show_selection(&self, service_changed: bool, categories_replaced: bool) {
+        let view = &self.app.controller.view;
+        if service_changed {
+            if let Some(i) = view.services.iter().position(|s| Some(&s.id) == view.current_service.as_ref()) {
+                self.svc_scroll.scroll_to_item(i);
+            }
+        }
+        if categories_replaced {
+            // a new list starts at the top, not where the one before it was left
+            let base = self.cats_scroll.0.borrow().base_handle.clone();
+            base.set_offset(point(px(0.0), px(0.0)));
+        }
+        if let Some(i) = view.current_category.as_ref().and_then(|c| view.categories.iter().position(|x| x == c)) {
+            self.cat_scroll_to(i);
+        }
     }
 
     /// Tab (or F6) to the next pane, Shift+Tab (or Shift+F6) to the one before; with no pane focused, the first or the last.
