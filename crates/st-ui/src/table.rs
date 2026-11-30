@@ -113,6 +113,26 @@ fn parse_utc(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").ok().map(|n| n.and_utc())
 }
 
+/// The day typed in a date filter: a four-digit year, month and day (those two may be one digit).
+pub fn parse_day(text: &str) -> Option<chrono::NaiveDate> {
+    let mut parts = text.trim().split('-');
+    let (y, m, d) = (parts.next()?, parts.next()?, parts.next()?);
+    let digits = |s: &str, lo: usize, hi: usize| (lo..=hi).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    if parts.next().is_some() || !digits(y, 4, 4) || !digits(m, 1, 2) || !digits(d, 1, 2) {
+        return None;
+    }
+    chrono::NaiveDate::from_ymd_opt(y.parse().ok()?, m.parse().ok()?, d.parse().ok()?)
+}
+
+/// Is the stored moment (UTC text; a bare day counts as its start) on or after `day` as the zone `tz` counts days?
+fn on_or_after<Tz: chrono::TimeZone>(text: &str, day: chrono::NaiveDate, tz: &Tz) -> bool {
+    let t = text.trim();
+    let moment = parse_utc(t)
+        .or_else(|| ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"].iter().find_map(|f| chrono::NaiveDateTime::parse_from_str(t, f).ok()).map(|n| n.and_utc()))
+        .or_else(|| parse_day(t).and_then(|d| d.and_hms_opt(0, 0, 0)).map(|n| n.and_utc()));
+    moment.is_some_and(|m| m.with_timezone(tz).date_naive() >= day)
+}
+
 /// A moment in a given time zone as people read it: `2026-11-06 1:45 PM`. A one-digit hour gets a figure space (as wide as
 /// a digit) in front, so the minutes of a column of times line up.
 pub fn format_time_in<Tz: chrono::TimeZone>(text: &str, tz: &Tz) -> Option<String>
@@ -182,7 +202,7 @@ pub enum FieldFilter {
     Text { text: String, exact: bool },
     /// A number between the bounds; either bound may be open.
     Range { min: Option<f64>, max: Option<f64> },
-    /// A date (ISO text) on or after the day typed.
+    /// A moment on or after the start of the day typed (YYYY-MM-DD, the computer's own days).
     Since(String),
 }
 
@@ -192,7 +212,8 @@ impl FieldFilter {
         match self {
             FieldFilter::Text { text, .. } => text.trim().is_empty(),
             FieldFilter::Range { min, max } => min.is_none() && max.is_none(),
-            FieldFilter::Since(day) => day.trim().is_empty(),
+            // a half-typed day or other words filter nothing
+            FieldFilter::Since(day) => parse_day(day).is_none(),
         }
     }
 }
@@ -255,8 +276,7 @@ pub fn passes(r: &Row, col: &Col, f: &FieldFilter) -> bool {
 
 fn prepare_filter(filter: FieldFilter) -> FieldFilter {
     match filter {
-        FieldFilter::Text { text, exact } => FieldFilter::Text { text: text.trim().to_lowercase(), exact },
-        FieldFilter::Since(day) => FieldFilter::Since(day.trim().to_lowercase()),
+        FieldFilter::Text { text, exact } => FieldFilter::Text { text: st_core::compat::case_fold(text.trim()), exact },
         other => other,
     }
 }
@@ -267,17 +287,15 @@ fn passes_prepared(r: &Row, col: &Col, f: &FieldFilter) -> bool {
     }
     match f {
         FieldFilter::Text { text, exact } => {
-            let v = StationTable::key_text(r, col);
+            // folded as the search box folds, so "strasse" finds "Stra\u{df}e" in both
+            let v = st_core::compat::case_fold(&StationTable::raw_text(r, col));
             if *exact { v == *text } else { v.contains(text) }
         }
         FieldFilter::Range { min, max } => match num_opt(r, col) {
             Some(n) => min.is_none_or(|m| n >= m) && max.is_none_or(|m| n <= m),
             None => false,
         },
-        FieldFilter::Since(day) => {
-            let v = StationTable::key_text(r, col);
-            !v.is_empty() && v.as_str() >= day.as_str()
-        }
+        FieldFilter::Since(day) => parse_day(day).is_some_and(|d| on_or_after(&StationTable::raw_text(r, col), d, &chrono::Local)),
     }
 }
 
@@ -391,6 +409,91 @@ impl Selection {
         let at = self.at?;
         if rows.get(at).is_some_and(|r| r.url == url) { Some(at) } else { Self::find(rows, url) }
     }
+}
+
+/// The width of an extra column that is (re)created: the one it has now, else the feed's saved one, else 100.
+fn extra_width(key: &str, current: &[(String, f32)], saved: &[(String, f32)]) -> f32 {
+    current.iter().chain(saved).find(|(k, _)| k == key).map_or(100.0, |(_, w)| *w)
+}
+
+/// Note a width the user has just given a column, so that it is the one a re-created column gets.
+fn remember_width(saved: &mut Vec<(String, f32)>, key: &str, width: f32) {
+    match saved.iter_mut().find(|(k, _)| k == key) {
+        Some((_, old)) => *old = width,
+        None => saved.push((key.to_string(), width)),
+    }
+}
+
+/// How long after the last character a word is still being spelled.
+const FIND_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// The word being spelled on the table to jump to a row.
+#[derive(Debug, Default)]
+struct Find {
+    typed: String,
+    at: Option<std::time::Instant>,
+    /// The last look found no row.
+    missed: bool,
+}
+
+impl Find {
+    fn active(&self, now: std::time::Instant) -> bool {
+        !self.typed.is_empty() && self.at.is_some_and(|t| now.saturating_duration_since(t) <= FIND_TIMEOUT)
+    }
+
+    /// What to look for, and whether the search starts after the current row: a first letter, and the same letter
+    /// again and again, step on to the next entry; a longer word may stay on the current one.
+    fn target(&self) -> (String, bool) {
+        let first = self.typed.chars().next();
+        let n = self.typed.chars().count();
+        let repeated = n > 1 && self.typed.chars().all(|c| Some(c) == first);
+        let prefix = if repeated { first.into_iter().collect() } else { self.typed.clone() };
+        (prefix, n == 1 || repeated)
+    }
+
+    fn push(&mut self, c: &str, now: std::time::Instant) -> (String, bool) {
+        if !self.active(now) {
+            self.typed.clear();
+        }
+        self.at = Some(now);
+        self.typed.push_str(&st_core::compat::case_fold(c));
+        self.target()
+    }
+
+    /// Take the last character back; None once nothing is left. The current row stays if it still matches.
+    fn pop(&mut self, now: std::time::Instant) -> Option<(String, bool)> {
+        self.typed.pop();
+        self.at = Some(now);
+        (!self.typed.is_empty()).then(|| (self.target().0, false))
+    }
+}
+
+/// The first of `n` shown rows that matches, looking from the current one (or after it) and wrapping.
+fn find_from(n: usize, cur: Option<usize>, after: bool, matches: impl Fn(usize) -> bool) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    let start = match cur {
+        None => 0,
+        Some(i) if after => i + 1,
+        Some(i) => i,
+    };
+    (0..n).map(|k| (start + k) % n).find(|&i| matches(i))
+}
+
+/// The column typing searches: the one last clicked while it is shown, else Station.
+fn find_column(wanted: &Col, shown: &[ColumnDef]) -> Col {
+    if shown.iter().any(|c| c.col == *wanted) { wanted.clone() } else { Col::Title }
+}
+
+/// What typing is compared with: the text in the cell, without the favourite star and the thousands commas.
+fn match_text(cell: &str, col: &Col, numeric: bool) -> String {
+    let text = match col {
+        Col::Title => cell.strip_prefix("\u{2605} ").unwrap_or(cell).to_string(),
+        _ if numeric => cell.replace(',', ""),
+        _ => cell.to_string(),
+    };
+    st_core::compat::case_fold(&text)
 }
 
 /// The shown place to select after the row at `old` leaves a list that now has `shown` rows.
@@ -620,8 +723,7 @@ pub struct StationTable {
     width_hint: Vec<(String, f32)>,
     /// The column the last click was in: letters typed afterwards jump to its entries.
     find_col: Col,
-    typed: String,
-    typed_at: Option<std::time::Instant>,
+    find: Find,
     focus: FocusHandle,
     is_fav: FavFn,
     visible_cols: Vec<String>,
@@ -844,8 +946,7 @@ impl StationTable {
             hscroll: ScrollHandle::new(),
             width_hint: Vec::new(),
             find_col: Col::Title,
-            typed: String::new(),
-            typed_at: None,
+            find: Find::default(),
             focus: cx.focus_handle(),
             is_fav,
             visible_cols: Vec::new(),
@@ -1040,7 +1141,10 @@ impl StationTable {
     /// The button was let go (anywhere): finish a resize or drop the dragged header.
     fn drag_end(&mut self, x: f32, cx: &mut Context<Self>) {
         self.drag_x = x;
-        if self.resizing.take().is_some() {
+        if let Some((key, _, _)) = self.resizing.take() {
+            if let Some(c) = self.columns.iter().find(|c| col_key(&c.col) == key) {
+                remember_width(&mut self.width_hint, &key, c.width);
+            }
             cx.emit(TableEvent::ColumnsChanged);
         }
         if let Some((key, _, active)) = self.reorder.take() {
@@ -1109,7 +1213,7 @@ impl StationTable {
         self.columns.retain(|c| !matches!(c.col, Col::Extra(_)));
         for e in &self.extra {
             let key = format!("x:{}", e.key);
-            let width = self.width_hint.iter().find(|(k, _)| *k == key).or_else(|| kept.iter().find(|(k, _)| *k == key)).map_or(100.0, |(_, w)| *w);
+            let width = extra_width(&key, &kept, &self.width_hint);
             self.columns.push(ColumnDef { col: Col::Extra(e.key.clone()), label: e.label.clone(), width, numeric: matches!(e.kind, st_core::ExtraKind::Int | st_core::ExtraKind::Float) });
         }
         self.apply_order();
@@ -1353,47 +1457,113 @@ impl StationTable {
         if self.step_selection(delta, cx) { self.selected_row() } else { None }
     }
 
-    /// What a row holds in a column, as typed: lower case, numbers as plain digits (blank for 0).
-    fn match_text(r: &Row, c: &Col) -> String {
-        let num = |n: u32| if n > 0 { n.to_string() } else { String::new() };
-        match c {
-            Col::Bitrate => num(r.bitrate),
-            Col::Listeners => num(r.listeners),
-            Col::Votes => num(r.votes),
-            other => Self::key_text(r, other),
-        }
+    /// What a row holds in a column, as typing compares it.
+    fn typed_text(&self, r: &Row, c: &Col) -> String {
+        let numeric = self.columns.iter().any(|d| d.col == *c && d.numeric);
+        match_text(&self.cell(r, c), c, numeric)
     }
 
-    /// Type-ahead: letters typed within a second pick the first entry of the clicked column that starts with them; the
-    /// same letter again steps on to the next entry that starts with it.
+    /// Type-ahead: characters typed within a second pick the first entry of the clicked column that starts with them;
+    /// the same letter again steps on to the next entry that starts with it.
     fn type_ahead(&mut self, typed: &str, cx: &mut Context<Self>) {
-        let now = std::time::Instant::now();
-        if self.typed_at.is_none_or(|t| now.duration_since(t) > std::time::Duration::from_millis(1000)) {
-            self.typed.clear();
-        }
-        self.typed_at = Some(now);
-        self.typed.push_str(&typed.to_lowercase());
-        let first = self.typed.chars().next();
-        let n_typed = self.typed.chars().count();
-        let repeated = n_typed > 1 && self.typed.chars().all(|c| Some(c) == first);
-        let prefix: String = if repeated { first.into_iter().collect() } else { self.typed.clone() };
-        let n = self.list.order.len();
-        if n == 0 {
-            return;
-        }
-        let cur = self.selected_place();
-        // a first or repeated letter looks after the selected row; a longer prefix may stay on it
-        let start = match cur {
-            None => 0,
-            Some(i) if n_typed == 1 || repeated => i + 1,
-            Some(i) => i,
-        };
-        let col = self.find_col.clone();
-        let hit = (0..n).map(|k| (start + k) % n).find(|vi| Self::match_text(&self.list.index.playing.get(&self.list.rows, self.list.order[*vi] as usize), &col).starts_with(&prefix));
+        let (prefix, after) = self.find.push(typed, std::time::Instant::now());
+        self.jump(&prefix, after, cx);
+    }
+
+    fn jump(&mut self, prefix: &str, after: bool, cx: &mut Context<Self>) {
+        let col = find_column(&self.find_col, &self.visible());
+        let hit = find_from(self.list.order.len(), self.selected_place(), after, |vi| {
+            let row = self.list.index.playing.get(&self.list.rows, self.list.order[vi] as usize);
+            self.typed_text(&row, &col).starts_with(prefix)
+        });
+        self.find.missed = hit.is_none();
         if let Some(vi) = hit {
             let url = self.list.rows[self.list.order[vi] as usize].url.clone();
             self.select_url(Some(url), cx);
-            self.scroll.scroll_to_item(vi, ScrollStrategy::Nearest);
+            // a row already on screen does not move; a long jump lands in the middle
+            self.scroll.scroll_to_item(vi, ScrollStrategy::Center);
+        }
+        // repaint once more when the word has run out, so the note of it goes
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FIND_TIMEOUT + std::time::Duration::from_millis(50)).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Forget the word being spelled; true when there was one.
+    pub fn end_find(&mut self, cx: &mut Context<Self>) -> bool {
+        let was = self.find.active(std::time::Instant::now());
+        self.find = Find::default();
+        if was {
+            cx.notify();
+        }
+        was
+    }
+
+    /// `Find in Genre:  ro` while a word is being spelled.
+    fn find_note(&self) -> Option<(String, bool)> {
+        if !self.find.active(std::time::Instant::now()) {
+            return None;
+        }
+        let col = find_column(&self.find_col, &self.visible());
+        let label = self.columns.iter().find(|c| c.col == col).map_or("", |c| c.label.as_str());
+        let missed = if self.find.missed { "   \u{b7}   no match" } else { "" };
+        Some((format!("Find in {label}:  {}{missed}", self.find.typed), self.find.missed))
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let m = &ev.keystroke.modifiers;
+        let command = m.control || m.alt || m.platform;
+        let now = std::time::Instant::now();
+        let spelling = self.find.active(now);
+        let key = ev.keystroke.key.as_str();
+        let page = 15;
+        match key {
+            // a word being spelled keeps the space; otherwise a plain space is play and stop
+            "space" if spelling && !command => self.type_ahead(" ", cx),
+            "space" => {
+                if !(command || m.shift) {
+                    cx.emit(TableEvent::Space);
+                }
+            }
+            "backspace" if spelling && !command => match self.find.pop(now) {
+                Some((prefix, after)) => self.jump(&prefix, after, cx),
+                None => cx.notify(),
+            },
+            "escape" => {
+                self.end_find(cx);
+            }
+            "down" | "up" | "pagedown" | "pageup" | "home" | "end" | "enter" | "delete" => {
+                self.end_find(cx);
+                match key {
+                    "down" => self.move_selection(1, cx),
+                    "up" => self.move_selection(-1, cx),
+                    "pagedown" => self.move_selection(page, cx),
+                    "pageup" => self.move_selection(-page, cx),
+                    "home" => self.move_selection(isize::MIN / 2, cx),
+                    "end" => self.move_selection(isize::MAX / 2, cx),
+                    "enter" => {
+                        if let Some(r) = self.selected_row() {
+                            cx.emit(TableEvent::Activate(r));
+                        }
+                    }
+                    _ => {
+                        if !(command || m.shift) {
+                            cx.emit(TableEvent::Delete);
+                        }
+                    }
+                }
+            }
+            _ if !command => {
+                // a letter or a digit starts a word; once started, any character belongs to it
+                let typed = ev.keystroke.key_char.as_deref().filter(|c| c.chars().count() == 1 && c.chars().all(|ch| ch.is_alphanumeric() || (spelling && !ch.is_control())));
+                if let Some(c) = typed {
+                    self.type_ahead(&c.to_string(), cx);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1624,43 +1794,7 @@ impl Render for StationTable {
             .id("station-table")
             .track_focus(&self.focus)
             .key_context("StationTable")
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| match ev.keystroke.key.as_str() {
-                "down" => this.move_selection(1, cx),
-                "up" => this.move_selection(-1, cx),
-                "pagedown" => this.move_selection(15, cx),
-                "pageup" => this.move_selection(-15, cx),
-                "home" => this.move_selection(isize::MIN / 2, cx),
-                "end" => this.move_selection(isize::MAX / 2, cx),
-                "enter" => {
-                    if let Some(r) = this.selected_row() {
-                        cx.emit(TableEvent::Activate(r));
-                    }
-                }
-                "space" => {
-                    let m = &ev.keystroke.modifiers;
-                    let plain = !(m.control || m.alt || m.platform || m.shift);
-                    // a word being spelled keeps the space (#12); a modified space is a shortcut
-                    let typing = !this.typed.is_empty() && this.typed_at.is_some_and(|t| t.elapsed() <= std::time::Duration::from_millis(1000));
-                    if plain && !typing {
-                        cx.emit(TableEvent::Space);
-                    }
-                }
-                "delete" => {
-                    let m = &ev.keystroke.modifiers;
-                    if !(m.control || m.alt || m.platform || m.shift) {
-                        cx.emit(TableEvent::Delete);
-                    }
-                }
-                _ => {
-                    let m = &ev.keystroke.modifiers;
-                    if !(m.control || m.alt || m.platform) {
-                        if let Some(c) = ev.keystroke.key_char.as_deref().filter(|c| c.chars().count() == 1 && c.chars().all(char::is_alphanumeric)) {
-                            let c = c.to_string();
-                            this.type_ahead(&c, cx);
-                        }
-                    }
-                }
-            }))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _w, cx| this.on_key(ev, cx)))
             .size_full()
             .flex()
             .flex_col()
@@ -1747,6 +1881,9 @@ impl Render for StationTable {
                     .h(Scrollbar::width())
                     .child(Scrollbar::horizontal(&self.hscroll).mode(ScrollbarMode::Always).viewport_from_layout()),
             )
+            .when_some(self.find_note(), |d, (note, missed)| {
+                d.child(div().absolute().left(px(12.0)).bottom(px(24.0)).px(px(14.0)).py(px(5.0)).rounded(px(12.0)).bg(t.panel2).border_1().border_color(if missed { rgb(0xcd5f5f).into() } else { t.accent }).text_color(t.text).font_weight(FontWeight::SEMIBOLD).child(note))
+            })
     }
 }
 

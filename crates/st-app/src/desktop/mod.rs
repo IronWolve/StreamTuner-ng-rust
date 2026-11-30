@@ -1281,7 +1281,13 @@ impl Render for RootView {
                 this.space_pressed(table_focused, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleMute, _w, cx| this.set_mute_from_ui(cx)))
-            .on_action(cx.listener(|this, _: &ClearSearch, w, cx| this.clear_search(w, cx)))
+            .on_action(cx.listener(|this, _: &ClearSearch, w, cx| {
+                // Esc while a word is being spelled on the table only forgets the word
+                let on_table = this.table.read(cx).focus_handle().is_focused(w);
+                if !(on_table && this.table.update(cx, |t, cx| t.end_find(cx))) {
+                    this.clear_search(w, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &NavBack, _w, cx| {
                 this.app.controller.nav_back();
                 cx.notify();
