@@ -842,7 +842,7 @@ impl Controller {
             let mut rows = loaded.entries;
             let new = self.song_history.snapshot();
             let first_is_repeat = rows.last().zip(new.first()).is_some_and(|(a, b)| a.song == b.song && a.station == b.station);
-            rows.extend(new.iter().skip(usize::from(first_is_repeat)).cloned());
+            rows.extend(new.iter().skip(usize::from(first_is_repeat)).map(|e| crate::songlog::SongEntry::clone(e)));
             self.song_history = crate::songlog::SongHistory::from_oldest_first(rows);
         }
         self.song_rev += 1;
@@ -862,6 +862,14 @@ impl Controller {
     /// Forget one entry.
     pub fn remove_song(&mut self, at: i64, song: &str, station: &str) {
         if self.song_history.remove(at, song, station) {
+            self.song_rev += 1;
+            self.save_songs();
+        }
+    }
+
+    /// Forget several entries, each named by its time, song and station: one change and one save.
+    pub fn remove_songs(&mut self, keys: &[(i64, String, String)]) {
+        if self.song_history.remove_all(keys) > 0 {
             self.song_rev += 1;
             self.save_songs();
         }
@@ -1580,7 +1588,7 @@ impl Controller {
             }
             // the last song heard must not depend on a background job finishing before the process ends
             if !self.history_unread {
-                let _ = crate::songlog::save(self.d.files.root(), &self.song_history.snapshot(), self.song_rev);
+                let _ = crate::songlog::save_shared(self.d.files.root(), &self.song_history.snapshot(), self.song_rev);
             }
         }
         self.keep_unread_songs();

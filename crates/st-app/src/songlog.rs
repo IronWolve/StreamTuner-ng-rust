@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use st_core::row::station_row;
 use st_store::files::atomic_write_with;
 use st_store::StoreError;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, BufWriter, ErrorKind, Write};
 use std::ops::Index;
@@ -47,17 +48,20 @@ impl SongEntry {
     }
 }
 
+/// The list as stored, oldest first. Each entry is shared, so copying the list never copies an entry's text.
+pub type Songs = Vec<Arc<SongEntry>>;
+
 /// The history in memory: oldest first, so a new song is a push at the end, and behind an `Arc`, so the save job and the
-/// history window share the list instead of copying it. A change copies the list only while one of them still holds the
-/// previous version. Everything the app reads counts from the newest entry, the way the file and the window list them:
-/// `iter`, `first` and indexing. `snapshot` is the list as stored, oldest first.
+/// history window share the list instead of copying it. A change copies the list (its pointers, not the entries) only
+/// while one of them still holds the previous version. Everything the app reads counts from the newest entry, the way the
+/// file and the window list them: `iter`, `first` and indexing. `snapshot` is the list as stored, oldest first.
 #[derive(Debug, Clone, Default)]
-pub struct SongHistory(Arc<Vec<SongEntry>>);
+pub struct SongHistory(Arc<Songs>);
 
 impl SongHistory {
     /// From a list that is already oldest first (what `load` returns).
     pub fn from_oldest_first(list: Vec<SongEntry>) -> SongHistory {
-        SongHistory(Arc::new(list))
+        SongHistory(Arc::new(list.into_iter().map(Arc::new).collect()))
     }
 
     pub fn len(&self) -> usize {
@@ -70,22 +74,22 @@ impl SongHistory {
 
     /// The newest entry.
     pub fn first(&self) -> Option<&SongEntry> {
-        self.0.last()
+        self.0.last().map(Arc::as_ref)
     }
 
     /// Newest first.
-    pub fn iter(&self) -> std::iter::Rev<std::slice::Iter<'_, SongEntry>> {
-        self.0.iter().rev()
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &SongEntry> + ExactSizeIterator {
+        self.0.iter().rev().map(Arc::as_ref)
     }
 
     /// The list as stored (oldest first), shared, not copied.
-    pub fn snapshot(&self) -> Arc<Vec<SongEntry>> {
+    pub fn snapshot(&self) -> Arc<Songs> {
         self.0.clone()
     }
 
     /// A new newest entry.
     pub fn push(&mut self, entry: SongEntry) {
-        Arc::make_mut(&mut self.0).push(entry);
+        Arc::make_mut(&mut self.0).push(Arc::new(entry));
     }
 
     /// Forget the newest entry with this time, song and station; false when there is none.
@@ -93,6 +97,29 @@ impl SongHistory {
         let Some(i) = self.0.iter().rposition(|e| e.at == at && e.song == song && e.station == station) else { return false };
         Arc::make_mut(&mut self.0).remove(i);
         true
+    }
+
+    /// Forget one entry for each `(time, song, station)` given, the newest that reads so, in one pass; how many went.
+    pub fn remove_all(&mut self, keys: &[(i64, String, String)]) -> usize {
+        let mut wanted: HashMap<(i64, &str, &str), usize> = HashMap::new();
+        for (at, song, station) in keys {
+            *wanted.entry((*at, song.as_str(), station.as_str())).or_default() += 1;
+        }
+        let mut gone = HashSet::new();
+        for (i, e) in self.0.iter().enumerate().rev() {
+            if let Some(left) = wanted.get_mut(&(e.at, e.song.as_str(), e.station.as_str())).filter(|left| **left > 0) {
+                *left -= 1;
+                gone.insert(i);
+            }
+        }
+        if !gone.is_empty() {
+            let mut i = 0;
+            Arc::make_mut(&mut self.0).retain(|_| {
+                i += 1;
+                !gone.contains(&(i - 1))
+            });
+        }
+        gone.len()
     }
 
     /// Forget everything. The old list is let go, not copied first.
@@ -114,7 +141,7 @@ impl FromIterator<SongEntry> for SongHistory {
     fn from_iter<I: IntoIterator<Item = SongEntry>>(newest_first: I) -> SongHistory {
         let mut list: Vec<SongEntry> = newest_first.into_iter().collect();
         list.reverse();
-        SongHistory(Arc::new(list))
+        SongHistory::from_oldest_first(list)
     }
 }
 
@@ -209,7 +236,7 @@ fn unsaved_files(root: &Path) -> Vec<(u32, PathBuf)> {
 /// Keep the songs heard while the saved history could not be read in a file of their own, for the next load that
 /// succeeds (history saves always). `replace`: the history was cleared meanwhile, so what was kept before goes too.
 /// `entries` is oldest first.
-pub fn keep_unsaved(root: &Path, entries: &[SongEntry], replace: bool) -> std::io::Result<()> {
+pub fn keep_unsaved(root: &Path, entries: &[Arc<SongEntry>], replace: bool) -> std::io::Result<()> {
     if replace {
         for (_, path) in unsaved_files(root) {
             std::fs::remove_file(path)?;
@@ -420,6 +447,15 @@ fn written() -> &'static Mutex<HashMap<PathBuf, u64>> {
 /// A version already saved, or an older one, is skipped, so quitting does not write the file again.
 /// `entries` is oldest first; the file lists the newest first.
 pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()> {
+    save_list(root, entries, rev)
+}
+
+/// `save` for the shared list the history holds.
+pub fn save_shared(root: &Path, entries: &[Arc<SongEntry>], rev: u64) -> std::io::Result<()> {
+    save_list(root, entries, rev)
+}
+
+fn save_list<E: Borrow<SongEntry>>(root: &Path, entries: &[E], rev: u64) -> std::io::Result<()> {
     let mut last = written().lock().unwrap_or_else(|e| e.into_inner());
     if last.get(root).is_some_and(|w| *w >= rev) {
         return Ok(());
@@ -442,11 +478,11 @@ pub fn save(root: &Path, entries: &[SongEntry], rev: u64) -> std::io::Result<()>
 }
 
 /// Write the list (oldest first) as the file's contents, newest first.
-fn write_list(target: &Path, entries: &[SongEntry]) -> std::io::Result<()> {
+fn write_list<E: Borrow<SongEntry>>(target: &Path, entries: &[E]) -> std::io::Result<()> {
     atomic_write_with(target, true, |file| {
         let mut out = BufWriter::new(file);
         out.write_all(b"[")?;
-        for (index, e) in entries.iter().rev().enumerate() {
+        for (index, e) in entries.iter().rev().map(Borrow::borrow).enumerate() {
             if index != 0 {
                 out.write_all(b",")?;
             }
@@ -466,11 +502,11 @@ fn write_list(target: &Path, entries: &[SongEntry]) -> std::io::Result<()> {
 
 /// Saves the history in the background without ever making the caller wait or write: only the newest version is kept
 /// for the worker, so a burst of songs (or a busy queue) costs one write of the latest list, never one per song.
-type SongWrite = dyn Fn(&[SongEntry], u64) -> std::io::Result<()> + Send + Sync;
+type SongWrite = dyn Fn(&[Arc<SongEntry>], u64) -> std::io::Result<()> + Send + Sync;
 
 #[derive(Default)]
 struct SaveState {
-    latest: Option<(Arc<Vec<SongEntry>>, u64)>,
+    latest: Option<(Arc<Songs>, u64)>,
     queued: bool,
     failed: bool,
     error: Option<String>,
@@ -484,11 +520,11 @@ pub struct Saver {
 impl Saver {
     pub fn new(root: &Path) -> Arc<Saver> {
         let root = root.to_path_buf();
-        Arc::new(Saver { write: Box::new(move |list, rev| save(&root, list, rev)), state: Mutex::default() })
+        Arc::new(Saver { write: Box::new(move |list, rev| save_shared(&root, list, rev)), state: Mutex::default() })
     }
 
     #[cfg(test)]
-    fn with_writer(write: Box<dyn Fn(&[SongEntry], u64) + Send + Sync>) -> Arc<Saver> {
+    fn with_writer(write: Box<dyn Fn(&[Arc<SongEntry>], u64) + Send + Sync>) -> Arc<Saver> {
         Arc::new(Saver {
             write: Box::new(move |list, rev| {
                 write(list, rev);
@@ -498,7 +534,7 @@ impl Saver {
         })
     }
 
-    pub fn submit(self: &Arc<Saver>, pool: &Pool, list: Arc<Vec<SongEntry>>, rev: u64) {
+    pub fn submit(self: &Arc<Saver>, pool: &Pool, list: Arc<Songs>, rev: u64) {
         {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             state.latest = Some((list, rev));

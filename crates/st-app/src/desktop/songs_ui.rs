@@ -1,12 +1,13 @@
 //! The Song History window (plan 4.13): the songs heard, newest first, in day groups (Today, Yesterday, a date) with
 //! the time of each, the artist, the title, the station and the feed it came from. A filter box narrows the list as
-//! you type, a row can be selected with the mouse or the keyboard, the right-click menu copies, searches the web,
-//! replays the station or forgets the entry, and the footer copies or exports the list. The list follows the player:
+//! you type, rows can be picked with the mouse or the keyboard, the right-click menu copies, searches the web,
+//! replays the station or forgets the entries, and the footer copies or exports the list. The list follows the player:
 //! a song that is announced while the window is open appears at the top.
 
 use super::dialogwin::{self, buttons, Builder, Parts};
+use super::songs_select::{part_text, table_text, Part, Picks};
 use super::RootView;
-use crate::songlog::{now_secs, SongEntry};
+use crate::songlog::{now_secs, SongEntry, Songs};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
@@ -19,6 +20,8 @@ use st_core::compat::thousands;
 use st_core::security::redact_url;
 use st_core::Row;
 use st_ui::tokens;
+use std::borrow::Borrow;
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,11 +156,6 @@ pub(crate) fn csv_text(entries: &[&SongEntry]) -> String {
     s
 }
 
-/// The entries as plain lines for the clipboard: `2026-11-08 3:09 PM    Artist - Title    Station`.
-pub(crate) fn plain_text(entries: &[&SongEntry]) -> String {
-    entries.iter().map(|e| format!("{}\t{}\t{}\r\n", full_time(e.at), e.song, e.station)).collect()
-}
-
 /// The "Search the web for this song" menu item: opens the default browser on a search for the song. Used by every
 /// menu that has a song to offer (the player bar, a station row, this window's rows).
 pub(crate) fn search_item(song: &str) -> PopupMenuItem {
@@ -212,17 +210,43 @@ fn entry_key(e: &SongEntry) -> EntryKey {
 }
 
 /// The line that shows the entry with this key, if the list shows it. `entries` is the snapshot the lines index into.
-fn line_of(lines: &[Line], entries: &[SongEntry], key: &EntryKey) -> Option<usize> {
-    lines.iter().position(|l| matches!(l, Line::Entry(i) if entries.get(*i).is_some_and(|e| e.at == key.0 && e.song == key.1 && e.station == key.2)))
+fn line_of<E: Borrow<SongEntry>>(lines: &[Line], entries: &[E], key: &EntryKey) -> Option<usize> {
+    lines.iter().position(|l| matches!(l, Line::Entry(i) if entries.get(*i).map(Borrow::borrow).is_some_and(|e: &SongEntry| e.at == key.0 && e.song == key.1 && e.station == key.2)))
 }
 
-/// The entry that takes the selection when the one on `line` goes: the next one down, else the one above.
-fn successor_key(lines: &[Line], entries: &[SongEntry], line: usize) -> Option<EntryKey> {
-    let key = |l: &Line| match l {
-        Line::Entry(i) => entries.get(*i).map(entry_key),
-        Line::Heading { .. } => None,
+/// The picks named by their entries, so they can be found again in a new list.
+#[derive(Default)]
+struct Kept {
+    picked: HashSet<EntryKey>,
+    anchor: Option<EntryKey>,
+    lead: Option<EntryKey>,
+}
+
+fn kept_of<E: Borrow<SongEntry>>(picks: &Picks, lines: &[Line], entries: &[E]) -> Kept {
+    let key = |l: usize| match lines.get(l) {
+        Some(Line::Entry(i)) => entries.get(*i).map(|e| entry_key(e.borrow())),
+        _ => None,
     };
-    lines.iter().skip(line + 1).find_map(key).or_else(|| lines.iter().take(line).rev().find_map(key))
+    Kept { picked: picks.lines.iter().filter_map(|l| key(*l)).collect(), anchor: picks.anchor.and_then(key), lead: picks.lead.and_then(key) }
+}
+
+/// The picks in a new list: an entry that is no longer shown is no longer picked.
+fn picks_in<E: Borrow<SongEntry>>(kept: &Kept, lines: &[Line], entries: &[E]) -> Picks {
+    if kept.picked.is_empty() && kept.lead.is_none() {
+        return Picks::default();
+    }
+    let mut picks = Picks::default();
+    for (at, line) in lines.iter().enumerate() {
+        let Line::Entry(i) = line else { continue };
+        let Some(e) = entries.get(*i) else { continue };
+        let key = entry_key(e.borrow());
+        if kept.picked.contains(&key) {
+            picks.lines.insert(at);
+        }
+    }
+    picks.lead = kept.lead.as_ref().and_then(|k| line_of(lines, entries, k));
+    picks.anchor = kept.anchor.as_ref().and_then(|k| line_of(lines, entries, k)).or(picks.lead);
+    picks
 }
 
 /// The lines for a snapshot held oldest first, listed newest first: a heading starts each day, and an entry line holds
@@ -272,15 +296,15 @@ pub struct SongHistoryView {
     root: Entity<RootView>,
     /// The history as it was last read from the controller: the controller's own list, shared, oldest first. The
     /// lines list it newest first, and an entry line holds the entry's index in this list.
-    entries: Arc<Vec<SongEntry>>,
+    entries: Arc<Songs>,
     rev: u64,
     filter: Entity<InputState>,
     words: Vec<String>,
     lines: Vec<Line>,
     visible: Vec<usize>,
     entry_text: Vec<EntryText>,
-    /// The line of the selected entry.
-    selected: Option<usize>,
+    /// The lines of the picked entries.
+    picks: Picks,
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     /// Clear was pressed once; the next press clears.
@@ -293,20 +317,20 @@ pub struct SongHistoryView {
 
 impl SongHistoryView {
     /// Built while the main view is still being updated: the history comes in as an argument, the root is read later.
-    pub fn new(root: Entity<RootView>, entries: Arc<Vec<SongEntry>>, rev: u64, window: &mut Window, cx: &mut Context<Self>) -> SongHistoryView {
+    pub fn new(root: Entity<RootView>, entries: Arc<Songs>, rev: u64, window: &mut Window, cx: &mut Context<Self>) -> SongHistoryView {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter by artist, title or station"));
         cx.subscribe(&filter, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
-                this.words = filter_words(&input.read(cx).value());
-                this.rebuild(cx);
+                let text = input.read(cx).value();
+                this.filter_by(&text, cx);
             }
         })
         .detach();
         // the main view redraws when a song is announced; the list follows when the history has changed
         cx.observe(&root, |this, _root, cx| this.follow_history(None, cx)).detach();
-        let entry_text = entries.iter().map(EntryText::from).collect();
-        let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), visible: Vec::new(), entry_text, selected: None, scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
-        v.rebuild(cx);
+        let entry_text = entries.iter().map(|e| EntryText::from(e.as_ref())).collect();
+        let mut v = SongHistoryView { root, entries, rev, filter, words: Vec::new(), lines: Vec::new(), visible: Vec::new(), entry_text, picks: Picks::default(), scroll: UniformListScrollHandle::new(), focus: cx.focus_handle(), confirm_clear: false, confirm_seq: 0, menu_row: None };
+        v.rebuild_keeping(Kept::default(), cx);
         v
     }
 
@@ -314,36 +338,46 @@ impl SongHistoryView {
         &self.focus
     }
 
-    /// Take the controller's history when it has changed. `keep` is the entry to select afterwards, else the selected one
-    /// stays selected. Either way it is named before the snapshot is replaced: the lines index into the old snapshot,
+    /// Take the controller's history when it has changed. `keep` is the entry to pick afterwards, else the picked ones
+    /// stay picked. Either way they are named before the snapshot is replaced: the lines index into the old snapshot,
     /// and the same index means another entry in the new one.
     fn follow_history(&mut self, keep: Option<EntryKey>, cx: &mut Context<Self>) {
         let rev = self.root.read(cx).app.controller.song_rev;
         if rev == self.rev {
             return;
         }
-        let keep = keep.or_else(|| self.selected_entry().map(entry_key));
+        let kept = match keep {
+            Some(k) => Kept { picked: HashSet::from([k.clone()]), anchor: Some(k.clone()), lead: Some(k) },
+            None => kept_of(&self.picks, &self.lines, &self.entries),
+        };
         let entries = self.root.read(cx).app.controller.song_history.snapshot();
-        let common = self.entries.iter().zip(entries.iter()).take_while(|(a, b)| a == b).count();
+        let common = self.entries.iter().zip(entries.iter()).take_while(|(a, b)| Arc::ptr_eq(a, b)).count();
         self.entry_text.truncate(common);
-        self.entry_text.extend(entries[common..].iter().map(EntryText::from));
+        self.entry_text.extend(entries[common..].iter().map(|e| EntryText::from(e.as_ref())));
         self.entries = entries;
         self.rev = rev;
-        self.rebuild_keeping(keep, cx);
+        self.rebuild_keeping(kept, cx);
     }
 
-    /// The lines from the snapshot and the filter, the selection staying on the same entry.
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
-        let keep = self.selected_entry().map(entry_key);
-        self.rebuild_keeping(keep, cx);
+    /// The box holds `text`: the list follows it.
+    fn filter_by(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.words = filter_words(text);
+        let kept = kept_of(&self.picks, &self.lines, &self.entries);
+        self.rebuild_keeping(kept, cx);
     }
 
-    /// The lines from the snapshot and the filter: a heading starts each day. `keep` is the entry to select, if the list
+    /// Put `text` in the box from the program. The box reports only what is typed into it, so the list is told here.
+    fn set_filter(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |i, cx| i.set_value(text.clone(), window, cx));
+        self.filter_by(&text, cx);
+    }
+
+    /// The lines from the snapshot and the filter: a heading starts each day. `kept` is what to pick, where the list
     /// still shows it.
-    fn rebuild_keeping(&mut self, keep: Option<EntryKey>, cx: &mut Context<Self>) {
+    fn rebuild_keeping(&mut self, kept: Kept, cx: &mut Context<Self>) {
         let (today, _) = local_parts(now_secs());
         (self.lines, self.visible) = build_index(&self.entry_text, &self.words, &today);
-        self.selected = keep.and_then(|k| line_of(&self.lines, &self.entries, &k));
+        self.picks = picks_in(&kept, &self.lines, &self.entries);
         cx.notify();
     }
 
@@ -354,28 +388,35 @@ impl SongHistoryView {
 
     /// The entries shown now, in order.
     fn shown(&self) -> Vec<&SongEntry> {
-        self.lines.iter().filter_map(|l| match l { Line::Entry(i) => Some(&self.entries[*i]), _ => None }).collect()
+        self.lines.iter().filter_map(|l| match l { Line::Entry(i) => Some(self.entries[*i].as_ref()), _ => None }).collect()
     }
 
-    fn selected_entry(&self) -> Option<&SongEntry> {
-        match self.selected.and_then(|s| self.lines.get(s)) {
-            Some(Line::Entry(i)) => self.entries.get(*i),
+    fn entry_on(&self, line: usize) -> Option<&SongEntry> {
+        match self.lines.get(line) {
+            Some(Line::Entry(i)) => self.entries.get(*i).map(Arc::as_ref),
             _ => None,
         }
     }
 
-    fn select(&mut self, line: Option<usize>, cx: &mut Context<Self>) {
-        self.selected = line.filter(|l| matches!(self.lines.get(*l), Some(Line::Entry(_))));
+    /// The picked entries, in the order shown.
+    fn picked(&self) -> Vec<&SongEntry> {
+        self.picks.lines.iter().filter_map(|l| self.entry_on(*l)).collect()
+    }
+
+    /// A left click on a line.
+    fn click_line(&mut self, line: usize, ctrl: bool, shift: bool, cx: &mut Context<Self>) {
+        self.picks.click(line, ctrl, shift, &self.visible);
         cx.notify();
     }
 
-    /// Move the selection by `delta` entries (headings are skipped); clamped, no wrap. The row scrolls into view.
-    fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+    /// Move the selection by `delta` entries (headings are skipped); clamped, no wrap. With `extend` the run from the
+    /// anchor grows or shrinks to the new line. The row scrolls into view.
+    fn move_selection(&mut self, delta: isize, extend: bool, cx: &mut Context<Self>) {
         let entries = &self.visible;
         if entries.is_empty() {
             return;
         }
-        let cur = self.selected.and_then(|s| entries.binary_search(&s).ok());
+        let cur = self.picks.lead.and_then(|s| entries.binary_search(&s).ok());
         let last = entries.len() as isize - 1;
         // with nothing selected a move down starts above the first row and a move up below the last, so Down and
         // Page Down land on the first rows, Up on the last, End on the last and Home on the first
@@ -386,16 +427,20 @@ impl SongHistoryView {
         };
         let next = (from + delta).clamp(0, last) as usize;
         let line = entries[next];
-        self.select(Some(line), cx);
+        if extend {
+            self.picks.extend(line, false, &self.visible);
+        } else {
+            self.picks = Picks::one(line);
+        }
         // show the heading too when the row is the first of its day
         let target = if next == 0 || line > 0 && matches!(self.lines.get(line - 1), Some(Line::Heading { .. })) && delta < 0 { line.saturating_sub(1) } else { line };
         self.scroll.scroll_to_item(target, ScrollStrategy::Nearest);
+        cx.notify();
     }
 
-    fn copy_selected(&self, cx: &mut App) {
-        if let Some(e) = self.selected_entry() {
-            copy(&self.root, &e.song.clone(), "Song", cx);
-        }
+    fn copy_part(&self, part: Part, cx: &mut App) {
+        let text = part_text(&self.picked(), part);
+        copy(&self.root, &text, part.name(), cx);
     }
 
     fn copy_list(&self, cx: &mut App) {
@@ -404,35 +449,28 @@ impl SongHistoryView {
         if n == 0 {
             return;
         }
-        let text = plain_text(&shown);
+        let text = table_text(&shown, full_time);
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         status(&self.root, &format!("{} {} copied", thousands(n as u64), songs(n)), cx);
     }
 
-    fn remove(&mut self, e: &SongEntry, cx: &mut Context<Self>) {
-        // keep the place: the selection stays on its entry, and when that is the one going the next entry down takes it
-        let keep = match (self.selected, self.selected_entry()) {
-            (Some(line), Some(sel)) if entry_key(sel) == entry_key(e) => successor_key(&self.lines, &self.entries, line),
-            (_, Some(sel)) => Some(entry_key(sel)),
-            _ => None,
-        };
-        let (at, song, station) = (e.at, e.song.clone(), e.station.clone());
+    fn remove_picked(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<EntryKey> = self.picked().into_iter().map(entry_key).collect();
+        if keys.is_empty() {
+            return;
+        }
+        // keep the place: the next entry down that stays takes the selection
+        let next = self.picks.successor(&self.visible).and_then(|l| self.entry_on(l)).map(entry_key);
         self.root.update(cx, |r, cx| {
-            r.app.controller.remove_song(at, &song, &station);
+            r.app.controller.remove_songs(&keys);
             cx.notify();
         });
         // the observer only runs once this update is over, so take the new history now
-        self.follow_history(keep, cx);
-    }
-
-    fn remove_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(e) = self.selected_entry().cloned() {
-            self.remove(&e, cx);
-        }
+        self.follow_history(next, cx);
     }
 
     fn play_selected(&self, cx: &mut App) {
-        if let Some(e) = self.selected_entry() {
+        if let Some(e) = self.picks.lead.filter(|l| self.picks.contains(*l)).and_then(|l| self.entry_on(l)).or_else(|| self.picked().first().copied()) {
             play(&self.root, &e.clone(), cx);
         }
     }
@@ -452,7 +490,7 @@ impl SongHistoryView {
             r.pick_save("song-history.csv", cx, move |r, path, cx| {
                 let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
                 r.app.controller.export_generated(path, format!("{} {} saved to {name}", thousands(n as u64), songs(n)), move || {
-                    let shown = indices.into_iter().map(|index| &entries[index]).collect::<Vec<_>>();
+                    let shown = indices.into_iter().map(|index| entries[index].as_ref()).collect::<Vec<_>>();
                     csv_text(&shown)
                 });
                 cx.notify();
@@ -495,34 +533,36 @@ impl SongHistoryView {
 
     /// Typing while the list has the focus goes to the filter box.
     fn type_into_filter(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let text = text.to_string();
-        self.filter.update(cx, |i, cx| {
-            let mut v = i.value().to_string();
-            v.push_str(&text);
-            i.set_value(v, window, cx);
-            i.focus(window, cx);
-        });
+        let mut value = self.filter.read(cx).value().to_string();
+        value.push_str(text);
+        self.set_filter(value, window, cx);
+        self.filter.update(cx, |i, cx| i.focus(window, cx));
     }
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.filter.update(cx, |i, cx| i.set_value("", window, cx));
+        self.set_filter(String::new(), window, cx);
         window.focus(&self.focus, cx);
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let m = &ev.keystroke.modifiers;
         let ctrl = m.control || m.platform;
+        let shift = m.shift;
         match ev.keystroke.key.as_str() {
-            "down" => self.move_selection(1, cx),
-            "up" => self.move_selection(-1, cx),
-            "pagedown" => self.move_selection(PAGE, cx),
-            "pageup" => self.move_selection(-PAGE, cx),
-            "home" => self.move_selection(isize::MIN / 2, cx),
-            "end" => self.move_selection(isize::MAX / 2, cx),
+            "down" => self.move_selection(1, shift, cx),
+            "up" => self.move_selection(-1, shift, cx),
+            "pagedown" => self.move_selection(PAGE, shift, cx),
+            "pageup" => self.move_selection(-PAGE, shift, cx),
+            "home" => self.move_selection(isize::MIN / 2, shift, cx),
+            "end" => self.move_selection(isize::MAX / 2, shift, cx),
+            "a" if ctrl => {
+                self.picks.all(&self.visible);
+                cx.notify();
+            }
             "enter" => self.play_selected(cx),
             // Delete only: Backspace is for correcting text, and a removal cannot be undone
-            "delete" => self.remove_selected(cx),
-            "c" if ctrl => self.copy_selected(cx),
+            "delete" => self.remove_picked(cx),
+            "c" if ctrl => self.copy_part(Part::Song, cx),
             "f" if ctrl => self.filter.update(cx, |i, cx| i.focus(window, cx)),
             _ => {
                 if !(ctrl || m.alt) {
@@ -566,22 +606,20 @@ fn play(root: &Entity<RootView>, e: &SongEntry, cx: &mut App) {
     });
 }
 
-/// The right-click menu of a row.
-fn row_menu(menu: PopupMenu, e: &SongEntry, root: &Entity<RootView>, me: &Entity<SongHistoryView>) -> PopupMenu {
-    let (artist, title) = e.artist_title();
-    let (artist, title) = (artist.to_string(), title.to_string());
-    let (r1, r2, r3, r4, r5) = (root.clone(), root.clone(), root.clone(), root.clone(), root.clone());
-    let (e1, e2, e5, e6, e7) = (e.clone(), e.clone(), e.clone(), e.clone(), e.clone());
-    let m7 = me.clone();
+/// The right-click menu of a row: play and search act on that row, copy and remove on every picked one.
+fn row_menu(menu: PopupMenu, e: &SongEntry, root: &Entity<RootView>, me: &Entity<SongHistoryView>, cx: &App) -> PopupMenu {
+    let has_artist = me.read(cx).picked().iter().any(|p| !p.artist_title().0.is_empty());
+    let (r1, e1) = (root.clone(), e.clone());
     let mut menu = menu.item(PopupMenuItem::new("Play this station").on_click(move |_ev, _w, cx| play(&r1, &e1, cx))).separator();
-    menu = menu.item(PopupMenuItem::new("Copy song").on_click(move |_ev, _w, cx| copy(&r2, &e2.song, "Song", cx)));
-    if !artist.is_empty() {
-        menu = menu.item(PopupMenuItem::new("Copy artist").on_click(move |_ev, _w, cx| copy(&r3, &artist, "Artist", cx)));
-        menu = menu.item(PopupMenuItem::new("Copy title").on_click(move |_ev, _w, cx| copy(&r4, &title, "Title", cx)));
+    for (label, part) in [("Copy song", Part::Song), ("Copy artist", Part::Artist), ("Copy title", Part::Title), ("Copy station", Part::Station)] {
+        if has_artist || !matches!(part, Part::Artist | Part::Title) {
+            let me = me.clone();
+            menu = menu.item(PopupMenuItem::new(label).on_click(move |_ev, _w, cx| me.update(cx, |v, cx| v.copy_part(part, cx))));
+        }
     }
-    menu = menu.item(PopupMenuItem::new("Copy station").on_click(move |_ev, _w, cx| copy(&r5, &e5.station, "Station", cx)));
-    menu = menu.separator().item(search_item(&e6.song));
-    menu.separator().item(PopupMenuItem::new("Remove from history").on_click(move |_ev, _w, cx| m7.update(cx, |v, cx| v.remove(&e7, cx))))
+    let me = me.clone();
+    menu = menu.separator().item(search_item(&e.song));
+    menu.separator().item(PopupMenuItem::new("Remove from history").on_click(move |_ev, _w, cx| me.update(cx, |v, cx| v.remove_picked(cx))))
 }
 
 /// A cell of the table: one line, cut with an ellipsis, never wrapped. The text sits in a block of its own inside the
@@ -657,7 +695,7 @@ impl Render for SongHistoryView {
                                 .into_any_element(),
                             Line::Entry(i) => {
                                 let e = this.entries[i].clone();
-                                let selected = this.selected == Some(li);
+                                let selected = this.picks.contains(li);
                                 let time = this.entry_text[i].time.clone();
                                 let (artist, title) = e.artist_title();
                                 let (artist, title) = (artist.to_string(), title.to_string());
@@ -689,7 +727,8 @@ impl Render for SongHistoryView {
                                     }))
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                         window.focus(&this.focus, cx);
-                                        this.select(Some(li), cx);
+                                        let m = ev.modifiers();
+                                        this.click_line(li, m.control || m.platform, m.shift, cx);
                                         if ev.click_count() >= 2 {
                                             play(&this.root, &e_click, cx);
                                         }
@@ -699,10 +738,11 @@ impl Render for SongHistoryView {
                                         cx.listener(move |this, _ev: &MouseDownEvent, window, cx| {
                                             window.focus(&this.focus, cx);
                                             this.menu_row = Some(li);
-                                            this.select(Some(li), cx);
+                                            this.picks.context(li);
+                                            cx.notify();
                                         }),
                                     )
-                                    .context_menu(move |menu, _window, _cx| row_menu(menu, &e_ctx, &root_menu, &me_menu))
+                                    .context_menu(move |menu, _window, cx| row_menu(menu, &e_ctx, &root_menu, &me_menu, cx))
                                     .into_any_element()
                             }
                         })
