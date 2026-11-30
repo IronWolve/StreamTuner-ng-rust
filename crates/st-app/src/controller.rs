@@ -445,7 +445,10 @@ impl Controller {
         Self::with_history(d, false)
     }
 
-    pub(crate) fn with_history(d: Deps, deferred: bool) -> Controller {
+    /// `deferred`: the saved song history is read in the background, as the application opens a data folder (public so
+    /// the tests can open one the same way).
+    #[doc(hidden)]
+    pub fn with_history(d: Deps, deferred: bool) -> Controller {
         let (tx, rx) = sync_channel(RESULT_QUEUE);
         let (resolve_tx, resolve_rx) = sync_channel(4);
         let io_threads = d.settings.get_int("io_threads", 4).clamp(1, 32) as usize;
@@ -2933,8 +2936,10 @@ impl Controller {
         self.io.shutdown();
     }
 
-    #[cfg(feature = "desktop")]
-    pub(crate) fn retry_saves(&mut self) {
+    // The window quits with these four, in this order (public so the tests can do the same): `retry_saves` once, wait
+    // while `unsaved_work`, `begin_shutdown`, then wait for its answer and for `cache_idle`.
+    #[doc(hidden)]
+    pub fn retry_saves(&mut self) {
         // songs heard while the saved history could not be read: one more try before the program ends
         if self.history_unread && !self.history_loading && self.song_rev != 0 {
             let loaded = crate::songlog::load(self.d.files.root());
@@ -2944,17 +2949,18 @@ impl Controller {
         self.songs_saver.retry_failed(&self.cache);
     }
 
-    #[cfg(feature = "desktop")]
-    pub(crate) fn unsaved_work(&self) -> bool {
+    #[doc(hidden)]
+    pub fn unsaved_work(&self) -> bool {
         // queues the settings.json that no longer holds a moved credential, so that a close waits for it too
         let _ = self.d.settings.finish_moves();
         self.transfer_pending != 0 || (self.history_loading && self.song_rev != 0)
             || self.d.files.unsaved() || self.songs_saver.unsaved()
     }
 
-    #[cfg(feature = "desktop")]
-    pub(crate) fn begin_shutdown(&mut self) -> Receiver<()> {
+    #[doc(hidden)]
+    pub fn begin_shutdown(&mut self) -> Receiver<()> {
         self.cancel_for_shutdown();
+        self.keep_unread_songs();
         self.shut_down_pools();
         let player = self.d.player.clone();
         let (tx, rx) = sync_channel(1);
@@ -2965,9 +2971,17 @@ impl Controller {
         rx
     }
 
-    #[cfg(feature = "desktop")]
-    pub(crate) fn cache_idle(&self) -> bool {
+    #[doc(hidden)]
+    pub fn cache_idle(&self) -> bool {
         self.cache.wait_idle(Duration::ZERO)
+    }
+
+    /// Quitting while the saved history still cannot be read: this session's songs go to a file of their own, which the
+    /// next successful load takes in. The history file itself is not touched.
+    fn keep_unread_songs(&self) {
+        if self.history_unread && self.song_rev > 0 {
+            let _ = crate::songlog::keep_unsaved(self.d.files.root(), &self.song_history.snapshot(), self.discard_loaded_history);
+        }
     }
 
     /// Blocking shutdown for callers without a window event loop.
@@ -2986,6 +3000,7 @@ impl Controller {
                 let _ = crate::songlog::save(self.d.files.root(), &self.song_history.snapshot(), self.song_rev);
             }
         }
+        self.keep_unread_songs();
         self.d.files.retry_failed();
         self.d.files.flush(Duration::from_secs(5));
         let _ = self.d.settings.finish_moves();

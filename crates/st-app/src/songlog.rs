@@ -190,11 +190,95 @@ fn cannot_read(root: &Path, why: &dyn std::fmt::Display) -> Loaded {
     Loaded { entries: Vec::new(), note: Some(note), unread: true }
 }
 
+/// The songs of sessions that ended while the history could not be read are in `song_history.json.unsaved-<n>`.
+const UNSAVED: &str = ".unsaved-";
+
+/// Those files, oldest session first.
+fn unsaved_files(root: &Path) -> Vec<(u32, PathBuf)> {
+    let prefix = format!("{FILE}{UNSAVED}");
+    let mut found: Vec<(u32, PathBuf)> = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|e| Some((e.file_name().to_str()?.strip_prefix(&prefix)?.parse().ok()?, e.path())))
+        .collect();
+    found.sort();
+    found
+}
+
+/// Keep the songs heard while the saved history could not be read in a file of their own, for the next load that
+/// succeeds (history saves always). `replace`: the history was cleared meanwhile, so what was kept before goes too.
+/// `entries` is oldest first.
+pub fn keep_unsaved(root: &Path, entries: &[SongEntry], replace: bool) -> std::io::Result<()> {
+    if replace {
+        for (_, path) in unsaved_files(root) {
+            std::fs::remove_file(path)?;
+        }
+    }
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let first = unsaved_files(root).last().map_or(1, |(n, _)| n.saturating_add(1));
+    for n in first..=u32::MAX {
+        let to = root.join(format!("{FILE}{UNSAVED}{n}"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&to) {
+            Ok(claim) => {
+                drop(claim);
+                return write_list(&to, entries).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&to);
+                });
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("no free name for the unsaved songs"))
+}
+
+/// Put the songs kept aside into a history that was read, and let their files go once the history file holds them.
+fn take_unsaved(root: &Path, mut found: Loaded) -> Loaded {
+    let mut seen: HashSet<(i64, String, String)> = found.entries.iter().map(|e| (e.at, e.song.clone(), e.station.clone())).collect();
+    let (mut taken, mut added) = (Vec::new(), 0);
+    for (_, path) in unsaved_files(root) {
+        let Ok(file) = std::fs::File::open(&path) else { continue };
+        use serde::Deserializer as _;
+        let Ok(kept) = serde_json::Deserializer::from_reader(BufReader::new(file)).deserialize_any(HistoryVisitor) else { continue };
+        for e in kept.entries {
+            if seen.insert((e.at, e.song.clone(), e.station.clone())) {
+                found.entries.push(e);
+                added += 1;
+            }
+        }
+        taken.push(path);
+    }
+    if taken.is_empty() {
+        return found;
+    }
+    found.entries.sort_by_key(|e| e.at);
+    let blocked = stuck().lock().unwrap_or_else(|e| e.into_inner()).contains(root);
+    if !blocked && write_list(&root.join(FILE), &found.entries).is_ok() {
+        for path in taken {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+    if added > 0 {
+        let said = format!("{added} songs heard while the song history could not be read were added to it.");
+        found.note = Some(found.note.map_or_else(|| said.clone(), |n| format!("{n} {said}")));
+    }
+    found
+}
+
 /// The saved history, oldest first (the file lists the newest first). A missing file gives an empty list. A file whose
 /// contents are not a list is damaged: it is moved aside (see `set_aside`) and the history starts empty, so the next
 /// save can never replace it. A file that cannot be opened or read may well be good: it stays where it is and nothing is
-/// saved over it. An entry that cannot be read inside a good list is skipped.
+/// saved over it. An entry that cannot be read inside a good list is skipped. Songs kept aside by `keep_unsaved` join a
+/// history that was read.
 pub fn load(root: &Path) -> Loaded {
+    let found = load_file(root);
+    if found.unread { found } else { take_unsaved(root, found) }
+}
+
+fn load_file(root: &Path) -> Loaded {
     written().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     stuck().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
     unread().lock().unwrap_or_else(|e| e.into_inner()).remove(root);
