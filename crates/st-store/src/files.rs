@@ -348,9 +348,7 @@ impl Files {
             None => {
                 if original_file(kind, &obj) {
                     self.protect(name);
-                    errors.push(format!(
-                        "{name}.json is an original-app file; it was preserved and not loaded. Use Import (backup or CSV) to migrate."
-                    ));
+                    errors.push(format!("{name}.json is an original-app file; it was preserved and not loaded. {}", migration_steps(kind)));
                     return None;
                 }
             }
@@ -580,6 +578,16 @@ impl Files {
         let mut g = self.shared.inner.lock().unwrap();
         g.stop = true;
         self.shared.cv.notify_all();
+    }
+}
+
+/// What gets the user past a preserved original-app file. Nothing can be saved or imported into it while it is in the
+/// data folder, so moving it out comes first.
+fn migration_steps(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Bookmarks | Kind::Local => "To migrate: close the program, move or rename that file in the data folder, start again, then use Import (backup or CSV).",
+        Kind::Settings => "No setting can be saved while it is there: close the program, move or rename that file in the data folder and start again; Import of a backup brings settings over.",
+        Kind::Secrets => "Close the program, move or rename that file in the data folder, start again and type the listen key in Options.",
     }
 }
 
