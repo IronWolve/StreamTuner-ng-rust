@@ -657,7 +657,7 @@ impl super::RootView {
             return TrayFacts { playing: false, title: "Not playing".into(), subtitle: "Pick a station to start".into(), info: String::new(), can_resume: self.last_row.is_some(), is_favorite: false, muted: view.muted };
         };
         let station = playing.row.title.clone();
-        let song = st_player::clean_icy_title(self.app.controller.track_title());
+        let song = st_player::clean_icy_title(&self.app.controller.shown_track_title());
         let song = if song == station { String::new() } else { song };
         let snap = self.app.controller.deps().player.snapshot();
         let bitrate = if snap.bitrate_kbps > 0 { snap.bitrate_kbps } else { playing.row.bitrate };
