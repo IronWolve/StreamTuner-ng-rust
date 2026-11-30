@@ -488,6 +488,13 @@ fn row_shown(r: &Row, haystack: &str, q: &Query) -> bool {
     (q.filter.is_empty() || haystack.contains(q.filter)) && q.fields.iter().all(|(c, f)| passes_prepared(r, c, f))
 }
 
+/// Where the selected row is in `rows`, only while the search and the Fields box show it. A row they hide stays
+/// remembered (its highlight comes back with it), but no command may act on a station that is not on screen.
+fn shown_selection(sel: &Selection, rows: &[Row], haystack: &[String], playing: &PlayingRows, q: &Query) -> Option<usize> {
+    let i = sel.index(rows)?;
+    row_shown(&playing.get(rows, i), haystack.get(i)?, q).then_some(i)
+}
+
 /// The displayed rows: indices into `rows`, filtered and sorted (ties keep the order of the list).
 #[cfg(test)]
 fn build_order(rows: &[Row], haystack: &[String], q: &Query) -> Vec<u32> {
@@ -1174,8 +1181,11 @@ impl StationTable {
         self.rows.len()
     }
 
+    /// The selected station, or None when there is none or the list as shown does not hold it.
     pub fn selected_row(&self) -> Option<Row> {
-        Some(self.playing_rows.get(&self.rows, self.selected.index(&self.rows)?).into_owned())
+        let query = Query { filter: &self.filter, fields: &self.prepared_fields, sort: None };
+        let at = shown_selection(&self.selected, &self.rows, &self.haystack, &self.playing_rows, &query)?;
+        Some(self.playing_rows.get(&self.rows, at).into_owned())
     }
 
     pub fn select_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
