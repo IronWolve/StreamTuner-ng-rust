@@ -88,6 +88,8 @@
 !/crates/st-app/src/desktop/options/themes.rs
 !/crates/st-app/src/desktop/keys.rs
 !/crates/st-app/src/desktop/menus.rs
+!/crates/st-app/src/desktop/menus/
+!/crates/st-app/src/desktop/menus/defs.rs
 !/crates/st-app/src/desktop/mod.rs
 !/crates/st-app/src/desktop/options.rs
 !/crates/st-app/src/desktop/panes.rs
