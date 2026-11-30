@@ -350,6 +350,14 @@ impl Mpv {
     }
 }
 
+/// The handle never outlives the adapter that owns it, also when that thread unwinds: the engine's own threads are
+/// ended before the library can be unloaded (the library field is dropped after this runs).
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ev {
     None,
