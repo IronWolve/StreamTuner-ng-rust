@@ -81,13 +81,8 @@ pub struct RootView {
     /// The Fields box's filters by feed (column key, filter); they last for the session.
     pub(crate) field_filters: std::collections::HashMap<String, Vec<(String, FieldFilter)>>,
     pub(crate) font_px: f32,
-    pub(crate) vu: st_ui::viz::VuState,
-    pub(crate) hist: st_ui::viz::LevelHistory,
-    pub(crate) hist_img: Option<Arc<RenderImage>>,
-    pub(crate) viz_width: f32,
-    pub(crate) viz_drag: Option<f32>,
-    pub(crate) viz_last: std::time::Instant,
-    pub(crate) win_w: f32,
+    /// The level meter or history in the player bar.
+    pub(crate) viz: Entity<viz_ui::VizView>,
     /// Scroll positions of the Services and Categories lists.
     pub(crate) svc_scroll: ScrollHandle,
     pub(crate) cats_scroll: UniformListScrollHandle,
@@ -341,7 +336,7 @@ impl RootView {
         let favs_seen = app.controller.deps().bookmarks.favorites();
         let theme_hook = me.clone();
         let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
-        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, vu: Default::default(), hist: Default::default(), hist_img: None, viz_width: viz_ui::VIZ_W, viz_drag: None, viz_last: std::time::Instant::now(), win_w: 0.0, svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, list_seen: (None, None), cats_seen: Vec::new(), extra_cid: None, mixed_seen: false, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
+        let mut view = RootView { app, table, search, volume, favorite_star: None, themes, theme_id, last_rev: u64::MAX, ticks: 0, services_w: sw.clamp(0.0, 2000.0), categories_w: cw.clamp(0.0, 2000.0), search_scope: Scope::Loaded, filter_seq: 0, match_report: None, field_filters: Default::default(), font_px, viz: cx.new(|_| viz_ui::VizView::new()), svc_scroll: ScrollHandle::new(), cats_scroll: UniformListScrollHandle::new(), svc_focus: cx.focus_handle(), cat_focus: cx.focus_handle(), svc_typed: Default::default(), cat_typed: Default::default(), np_menu: false, win_bounds: Bounds::default(), data_rev_seen: 0, list_seen: (None, None), cats_seen: Vec::new(), extra_cid: None, mixed_seen: false, icon_category: None, dragging: None, closing: None, retry_pending: false, shut: false, closing_engine: None, last_row: None, wp: wallpaper::WallpaperState::new(), icons, integration, menu_defs: menus::menu_defs(&me), menu_slots: (0..6).map(|_| Default::default()).collect(), open_menu: None, menu_focus: (0..6).map(|_| Default::default()).collect(), focus: focus.clone(), window_hidden: false, tray_menu: None, icon_repaint_at: None, sort_seen: 0, art_url: String::new(), favs_seen, theme_menu: None, theme_ids: Vec::new(), theme_cursor: 0, theme_keys };
         view.data_rev_seen = view.app.controller.data_rev;
         view.apply_columns_from_settings(cx);
         view.sync_wallpaper(cx);
@@ -470,9 +465,7 @@ impl RootView {
             self.table.update(cx, |_, cx| cx.notify());
             changed = true;
         }
-        if self.update_viz(window, cx) {
-            changed = true;
-        }
+        self.update_viz(window, cx);
         for (title, body) in self.app.controller.take_notifications() {
             integration::notify(&title, &body);
         }
@@ -726,8 +719,8 @@ impl RootView {
     }
 
     /// A pane or visualiser drag is over: save the pane sizes.
-    fn end_drags(&mut self, window: &Window) {
-        self.viz_drag = None;
+    fn end_drags(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.viz.update(cx, |v, _| v.end_drag());
         if self.dragging.take().is_some() {
             let total: f32 = window.bounds().size.width.into();
             let rest = (total - 2.0 * MARGIN - 2.0 * HANDLE - self.services_w - self.categories_w).max(0.0);
@@ -1091,8 +1084,7 @@ impl Render for RootView {
                     menu
                 })
             })
-            .when(v.visualization == "vu" && playing, |d| d.child(self.vu_element()))
-            .when(v.visualization == "spectrogram" && playing, |d| d.child(self.history_element(cx)))
+            .when((v.visualization == "vu" || v.visualization == "spectrogram") && playing, |d| d.child(self.viz.clone()))
             .child(div().w(px(1.0)).h_full().my(px(3.0)).mx(px(6.0)).flex_none().bg(color([120, 120, 120])))
             .child({
                 let muted = v.muted;
@@ -1264,12 +1256,15 @@ impl Render for RootView {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
                 // the button can have been released outside the window, where no release is reported here
                 if ev.pressed_button != Some(MouseButton::Left) {
-                    this.end_drags(window);
+                    this.end_drags(window, cx);
                     return;
                 }
-                if this.viz_drag.is_some() {
-                    this.drag_viz(ev.position.x.into());
-                    cx.notify();
+                if this.viz.read(cx).dragging() {
+                    let x: f32 = ev.position.x.into();
+                    this.viz.update(cx, |v, cx| {
+                        v.drag_to(x);
+                        cx.notify();
+                    });
                 }
                 if let Some(which) = this.dragging {
                     let x: f32 = ev.position.x.into();
@@ -1282,7 +1277,7 @@ impl Render for RootView {
                     cx.notify();
                 }
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(|this, _e, window, _cx| this.end_drags(window)))
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, _e, window, cx| this.end_drags(window, cx)))
             .on_action(cx.listener(|this, _: &OpenLocation, w, cx| this.open_location_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &AddStation, w, cx| this.add_station_dialog(w, cx)))
             .on_action(cx.listener(|this, _: &Quit, w, cx| this.quit_app(w, cx)))

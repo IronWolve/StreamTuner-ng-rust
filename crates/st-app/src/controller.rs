@@ -1003,10 +1003,8 @@ impl Controller {
         }
         if want {
             let lv = self.d.player.snapshot().levels;
-            if lv != self.view.levels {
-                self.view.levels = lv;
-                changed = true;
-            }
+            // not a change of the view: only the visualiser draws a level, and it reads this at every tick
+            self.view.levels = lv;
         }
         changed
     }

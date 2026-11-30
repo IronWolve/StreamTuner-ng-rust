@@ -217,7 +217,7 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
                 for (label, mode) in [("Off", "off"), ("VU Meter", "vu"), ("Level history", "spectrogram")] {
                     sub = sub.item(check(label, viz == mode, &mv, move |t, _w, cx| {
                         t.app.controller.set_visualization(mode);
-                        t.viz_width = super::viz_ui::VIZ_W;
+                        t.viz.update(cx, |v, _| v.reset_width());
                         cx.notify();
                     }));
                 }

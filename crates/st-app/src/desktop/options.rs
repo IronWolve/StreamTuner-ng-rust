@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use st_store::secrets::Protection;
 use st_theme::Theme;
 use st_ui::{tokens, Tokens};
+use std::rc::Rc;
 
 const TABS: [&str; 5] = ["Plugins", "Themes", "General", "Tray", "Cache & Data"];
 /// The index of "Cache & Data" in `TABS`.
@@ -30,6 +31,8 @@ const TRAY_ICONS: [(&str, &str, &str); 6] = [("note", "\u{1f3b5}", "Music note")
 
 pub struct OptionsView {
     root: Entity<RootView>,
+    /// The services of the Plugins tab, by title; the set does not change while the program runs.
+    plugins: Rc<Vec<(String, st_host::ProviderMeta)>>,
     tab: usize,
     key: Entity<InputState>,
     key_shown: bool,
@@ -133,8 +136,8 @@ fn theme_label(t: &Theme) -> String {
 }
 
 impl OptionsView {
-    /// `settings` is passed in because the root view is being updated while this is built and cannot be read.
-    pub fn new(root: Entity<RootView>, settings: st_store::settings::Settings, window: &mut Window, cx: &mut Context<Self>) -> OptionsView {
+    /// `settings` and `root_host` are passed in because the root view is being updated while this is built and cannot be read.
+    pub fn new(root: Entity<RootView>, settings: st_store::settings::Settings, root_host: std::sync::Arc<st_host::PluginHost>, window: &mut Window, cx: &mut Context<Self>) -> OptionsView {
         let shown = false;
         let key = cx.new(|cx| InputState::new(window, cx).masked(true).placeholder("your DI.FM / AudioAddict listen key"));
         let current = settings.get_str("audioaddict_listen_key", "");
@@ -227,9 +230,12 @@ impl OptionsView {
             }
         })
         .detach();
+        let host = root_host;
+        let mut plugins: Vec<(String, st_host::ProviderMeta)> = host.ids().into_iter().filter(|i| i != "bookmarks" && i != "local").filter_map(|id| host.meta(&id).filter(|m| !m.test_only).map(|m| (id, m))).collect();
+        plugins.sort_by_cached_key(|(_, m)| m.title.to_lowercase());
         // the listen key is saved when the window goes, however it is closed
         cx.on_release(|this, cx| this.flush_key(cx)).detach();
-        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), font, dim, threads, buffer, scroll: Default::default(), usage: None, usage_seq: 0 }
+        OptionsView { root, plugins: Rc::new(plugins), tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), font, dim, threads, buffer, scroll: Default::default(), usage: None, usage_seq: 0 }
     }
 
     /// Measure the data folder on a background thread and show the result when it is back. A newer request supersedes an
@@ -303,8 +309,6 @@ impl OptionsView {
     fn plugins_tab(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let host = self.root.read(cx).app.controller.deps().host.clone();
         let settings = self.root.read(cx).app.controller.deps().settings.clone();
-        let mut ids: Vec<String> = host.ids().into_iter().filter(|i| i != "bookmarks" && i != "local").filter(|i| host.meta(i).is_some_and(|m| !m.test_only)).collect();
-        ids.sort_by_key(|i| host.meta(i).map(|m| m.title.to_lowercase()).unwrap_or_default());
         let mut col = div().flex().flex_col().gap_2().child(heading("Channel plugins")).child(hint(t, "Checked = on \u{b7} icons = load per-station stream icons"));
         for fixed in ["bookmarks", "local"] {
             if let Some(m) = host.meta(fixed) {
@@ -313,8 +317,8 @@ impl OptionsView {
                 );
             }
         }
-        for id in ids {
-            let Some(m) = host.meta(&id) else { continue };
+        for (id, m) in self.plugins.clone().iter() {
+            let id = id.clone();
             let (enabled, visible) = (host.is_enabled(&id), host.is_visible(&id));
             let icons = settings.get_bool(&format!("stream_icons_{id}"), true);
             let dot = super::dot(host.status(&id));

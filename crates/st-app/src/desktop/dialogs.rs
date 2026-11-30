@@ -429,10 +429,11 @@ impl RootView {
     pub(crate) fn options_dialog(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let me = cx.entity();
         let settings = self.app.controller.deps().settings.clone();
+        let host = self.app.controller.deps().host.clone();
         let mut spec = self.dialog_spec("options", "Options", (880.0, 720.0), (640.0, 440.0));
         spec.scroll = false;
         dialogwin::open(cx, spec, move |window, cx| -> Builder {
-            let view = cx.new(|cx| OptionsView::new(me, settings, window, cx));
+            let view = cx.new(|cx| OptionsView::new(me, settings, host, window, cx));
             Box::new(move |_w, _cx| {
                 let v = view.clone();
                 Parts {
