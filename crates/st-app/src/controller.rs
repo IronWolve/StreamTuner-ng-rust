@@ -164,6 +164,8 @@ enum Event {
     /// A favorite's stream announced (or did not announce) its song.
     SongFound { round: u64, url: String, title: Option<String> },
     SongsLoaded(crate::songlog::Loaded),
+    /// The cache files are gone; how many there were.
+    CacheCleared(usize),
 }
 
 struct CatalogWork {
@@ -349,6 +351,8 @@ pub struct Controller {
     /// The Options "Cache & Data" message line and the busy flag of an export or import.
     pub data_msg: String,
     pub data_busy: bool,
+    /// The station cache is being cleared (the button is disabled meanwhile).
+    pub cache_clearing: bool,
     transfer_pending: usize,
     /// Bumped when a backup import changed settings or lists, so the window re-reads what it shows.
     pub data_rev: u64,
@@ -548,6 +552,7 @@ impl Controller {
             disk_cancel: CancelToken::new(),
             data_msg: String::new(),
             data_busy: false,
+            cache_clearing: false,
             transfer_pending: 0,
             data_rev: 0,
             batch_pending: false,
@@ -667,6 +672,16 @@ impl Controller {
         others.sort_by_key(|e| e.title.to_lowercase());
         list.extend(others);
         self.view.services = list;
+    }
+
+    /// The user showed, hid, enabled or disabled a service: rebuild the sidebar, and when the service on screen left
+    /// it, open the first one (as the original does).
+    pub fn services_changed(&mut self) {
+        self.refresh_services();
+        let gone = self.view.current_service.as_ref().is_some_and(|cur| !self.view.services.iter().any(|s| s.id == *cur));
+        if let Some(first) = self.view.services.first().map(|s| s.id.clone()).filter(|_| gone) {
+            self.select_service(&first);
+        }
     }
 
     fn meta(&self, cid: &str) -> Option<ProviderMeta> {
@@ -2132,15 +2147,36 @@ impl Controller {
         count
     }
 
-    /// Options: Clear station cache. Memory and disk snapshots go, running background refreshes are discarded.
-    pub fn clear_station_cache(&mut self) -> usize {
+    /// Options: Clear station cache. Memory snapshots go and running background refreshes are discarded at once; the
+    /// files are removed on the cache pool, ahead of reads queued later, and the open list is then loaded afresh.
+    pub fn clear_station_cache(&mut self) {
+        if self.cache_clearing {
+            return;
+        }
         self.cache_gen += 1;
         for (_, j) in self.bg.drain() {
             j.cancel.cancel();
         }
         self.mem.clear();
         self.cat_mem.clear();
-        self.d.disk.clear_disk()
+        let (disk, tx) = (self.d.disk.clone(), self.tx.clone());
+        let queued = self.cache.submit(0, move || {
+            let _ = tx.send(Event::CacheCleared(disk.clear_disk()));
+        });
+        self.cache_clearing = queued.is_ok();
+        self.data_msg = match queued {
+            Ok(()) => "Clearing station cache\u{2026}".into(),
+            Err(full) => full.into(),
+        };
+    }
+
+    fn on_cache_cleared(&mut self, files: usize) {
+        self.cache_clearing = false;
+        self.data_msg = format!("Cleared {} station-cache file(s).", n(files));
+        // what is on screen came from what was just removed
+        self.mem.clear();
+        self.cat_mem.clear();
+        self.reload();
     }
 
     // ------------------------------------------------------------------ event handling
@@ -2369,6 +2405,7 @@ impl Controller {
             Event::BgDone { job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error } => self.on_bg_done(job, run, cid, cat, epoch, cgen, cats, rows, prepared, complete, error),
             Event::SongFound { round, url, title } => self.on_song_found(round, url, title),
             Event::SongsLoaded(loaded) => self.take_history(loaded),
+            Event::CacheCleared(files) => self.on_cache_cleared(files),
             Event::Resolved { lookup, row, result } => {
                 if lookup == self.pb.lookup_gen {
                     self.on_resolved(row, result);

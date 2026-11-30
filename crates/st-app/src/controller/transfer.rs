@@ -389,7 +389,8 @@ impl Controller {
                             1 => "Added 1 station to Local".to_string(),
                             k => format!("Added {k} stations to Local"),
                         };
-                        return TransferDone { text, error: false, imported: false, lists: false, local_added: plan.added > 0 };
+                        // Local is shown after any batch that ran, also one with nothing new (plan 5.6)
+                        return TransferDone { text, error: false, imported: false, lists: false, local_added: true };
                     }
                     Ok(false) if attempt < 4 => continue,
                     Ok(false) => return fail("\u{26a0} Local stations changed repeatedly during this batch; nothing was saved. Try again.".into()),

@@ -291,7 +291,7 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
                     menu.item(check(&title, visible, &m3, move |t, _w, cx| {
                         let vis = t.app.controller.deps().host.is_visible(&idc);
                         t.app.controller.deps().host.set_visible(&idc, !vis);
-                        t.app.controller.refresh_services();
+                        t.app.controller.services_changed();
                         cx.notify();
                     }))
                 } else {

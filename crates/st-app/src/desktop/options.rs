@@ -165,7 +165,7 @@ impl OptionsView {
                 cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
                 let Ok(now) = this.update(cx, |t, cx| {
                     let r = t.root.read(cx);
-                    (r.app.controller.data_busy, r.app.controller.data_msg.clone())
+                    (r.app.controller.data_busy || r.app.controller.cache_clearing, r.app.controller.data_msg.clone())
                 }) else {
                     break;
                 };
@@ -295,7 +295,7 @@ impl OptionsView {
                                 // the box is drawn from the last render: store the state it asks for and redraw this window
                                 h1.set_enabled(&i1, *on);
                                 r1.update(cx, |r, cx| {
-                                    r.app.controller.refresh_services();
+                                    r.app.controller.services_changed();
                                     cx.notify();
                                 });
                                 cx.notify();
@@ -307,7 +307,7 @@ impl OptionsView {
                             .child(Checkbox::new(SharedString::from(format!("sb-{id}"))).label("Show in sidebar").checked(visible).disabled(!enabled).on_click(cx.listener(move |_this, on: &bool, _w, cx| {
                                 h2.set_visible(&i3, *on);
                                 r2.update(cx, |r, cx| {
-                                    r.app.controller.refresh_services();
+                                    r.app.controller.services_changed();
                                     cx.notify();
                                 });
                                 cx.notify();
@@ -534,6 +534,7 @@ impl OptionsView {
         let threads = r.app.controller.deps().settings.get_int("io_threads", 4).clamp(4, 20);
         let buffer_secs = r.app.controller.deps().settings.get_int("stream_preroll_secs", st_player::DEFAULT_BUFFER_SECS as i64).clamp(0, st_player::MAX_BUFFER_SECS as i64);
         let (busy, msg) = (r.app.controller.data_busy, r.app.controller.data_msg.clone());
+        let clearing = r.app.controller.cache_clearing;
         let root = self.root.clone();
         let (r1, r2, r3, r4, r5) = (root.clone(), root.clone(), root.clone(), root.clone(), root.clone());
         let open_dir = data_dir.clone();
@@ -570,10 +571,13 @@ impl OptionsView {
                     .flex()
                     .flex_row()
                     .gap_2()
-                    .child(Button::new("clr-cache").label("Clear station cache").on_click(cx.listener(move |this, _e, _w, cx| {
-                        let n = r1.update(cx, |r, _| r.app.controller.clear_station_cache());
-                        this.set_data_msg(format!("Cleared {} station-cache file(s).", st_core::compat::thousands(n as u64)), cx);
-                        this.refresh_usage(cx);
+                    .child(Button::new("clr-cache").label("Clear station cache").disabled(clearing).on_click(cx.listener(move |_this, _e, _w, cx| {
+                        // the result line and the disk usage follow when the files are gone (see the watcher in `new`)
+                        r1.update(cx, |r, cx| {
+                            r.app.controller.clear_station_cache();
+                            cx.notify();
+                        });
+                        cx.notify();
                     })))
                     .child(Button::new("clr-icons").label("Clear icon cache").on_click(cx.listener(move |_this, _e, _w, cx| {
                         let icons = r2.read(cx).icons.clone();
