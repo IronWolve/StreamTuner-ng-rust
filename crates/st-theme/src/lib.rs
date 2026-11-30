@@ -135,7 +135,7 @@ pub fn validate_theme(id: &str, d: &Value) -> Result<Theme, String> {
     if let Some(Value::String(w)) = obj.get("wallpaper") {
         let w = st_core::compat::strip(w);
         if !w.is_empty() {
-            // "C:x.png" names a drive's current folder on Windows, which joining to the themes folder would not keep
+            // "C:x.png" names the current folder of a drive, so joining it to the themes folder would leave that folder
             if w.contains('/') || w.contains('\\') || w == "." || w == ".." || w.chars().nth(1) == Some(':') {
                 return Err("Theme wallpaper must be a filename within the themes folder".into());
             }
