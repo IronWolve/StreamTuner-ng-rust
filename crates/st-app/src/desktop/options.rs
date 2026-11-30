@@ -338,6 +338,7 @@ fn dir_total(p: &std::path::Path) -> u64 {
 
 impl Render for OptionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.root.read(cx).options_drawn.set(true);
         let t = tokens(cx).clone();
         let scroll = self.scroll[self.tab].clone();
         // the card grows with the tab's contents; it scrolls only when the window is too short to show them all

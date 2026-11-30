@@ -89,6 +89,7 @@
 !/crates/st-app/src/desktop/shutdown.rs
 !/crates/st-app/src/desktop/sidebar.rs
 !/crates/st-app/src/desktop/sidepanes.rs
+!/crates/st-app/src/desktop/smoke.rs
 !/crates/st-app/src/desktop/songs_select.rs
 !/crates/st-app/src/desktop/songs_ui.rs
 !/crates/st-app/src/desktop/station_menu.rs

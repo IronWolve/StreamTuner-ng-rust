@@ -26,6 +26,7 @@ mod shell;
 mod shutdown;
 mod sidebar;
 mod sidepanes;
+mod smoke;
 mod songs_select;
 mod songs_ui;
 mod station_menu;

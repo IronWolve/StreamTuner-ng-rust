@@ -130,7 +130,8 @@ fn system_pop_up(title: String, body: String) {
 }
 
 pub(crate) struct Integration {
-    p: sys::Platform,
+    /// None for the window check: no tray icon, no media keys, nothing on the session bus, no pop-ups.
+    p: Option<sys::Platform>,
     queue: Queue,
     visible: bool,
     icon: String,
@@ -143,58 +144,72 @@ pub(crate) struct Integration {
 
 impl Integration {
     pub fn new(enabled: bool, icon_key: &str) -> Integration {
-        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), track: String::new(), favs: Vec::new(), playback: Playback::default(), muted: false }
+        Integration::on(Some(sys::Platform::new(icon_key, enabled)), enabled, icon_key)
+    }
+
+    /// An integration that reaches nothing of the desktop.
+    pub fn none() -> Integration {
+        Integration::on(None, false, "")
+    }
+
+    fn on(p: Option<sys::Platform>, enabled: bool, icon_key: &str) -> Integration {
+        Integration { p, queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), track: String::new(), favs: Vec::new(), playback: Playback::default(), muted: false }
     }
 
     /// Tell the media-player service and the tray menu what is playing; cheap when nothing changed.
     pub fn set_playback(&mut self, pb: Playback) {
         if pb != self.playback {
-            self.p.set_playback(&pb);
+            if let Some(p) = &self.p {
+                p.set_playback(&pb);
+            }
             self.playback = pb;
         }
     }
 
     /// True when a tray icon exists and is shown (close-to-tray needs this).
     pub fn tray_visible(&self) -> bool {
-        self.p.has_tray() && self.visible
+        self.p.as_ref().is_some_and(|p| p.has_tray()) && self.visible
     }
 
     /// Show a pop-up; it never disturbs playback.
     pub fn notify(&self, title: &str, body: &str) {
-        self.p.notify(title, body);
+        if let Some(p) = &self.p {
+            p.notify(title, body);
+        }
     }
 
     /// Bring the tray in line with the settings and what is playing; cheap when nothing changed. `now_playing` is the
     /// menu's first line, `track` the announced song the tooltip shows (empty when there is none).
     pub fn sync(&mut self, enabled: bool, icon_key: &str, now_playing: &str, track: &str, favorites: &[FavoriteEntry], muted: bool) {
+        let Some(p) = &self.p else { return };
         if enabled != self.visible {
             self.visible = enabled;
-            self.p.set_visible(enabled);
+            p.set_visible(enabled);
         }
         if icon_key != self.icon {
             self.icon = icon_key.to_string();
-            self.p.set_icon(icon_key);
+            p.set_icon(icon_key);
         }
         if muted != self.muted {
             self.muted = muted;
-            self.p.set_muted(muted);
+            p.set_muted(muted);
         }
         if now_playing != self.text {
             self.text = now_playing.to_string();
-            self.p.set_now_playing(now_playing);
+            p.set_now_playing(now_playing);
         }
         if track != self.track {
             self.track = track.to_string();
-            self.p.set_tooltip(track);
+            p.set_tooltip(track);
         }
         if favorites != self.favs.as_slice() {
             self.favs = favorites.to_vec();
-            self.p.set_favorites(&self.favs);
+            p.set_favorites(&self.favs);
         }
     }
 
     pub fn poll(&self) -> Vec<UiEvent> {
-        let mut out = self.p.poll();
+        let mut out = self.p.as_ref().map(|p| p.poll()).unwrap_or_default();
         out.append(&mut self.queue.lock().unwrap());
         out
     }

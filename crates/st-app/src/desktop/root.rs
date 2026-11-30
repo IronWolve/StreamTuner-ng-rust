@@ -76,6 +76,10 @@ pub struct RootView {
     /// The window's own focus: shortcuts work from the first frame and after a menu or dialog closes.
     pub(crate) focus: FocusHandle,
     pub(crate) window_hidden: bool,
+    /// The rows revision of the last frame drawn (none before the first), and whether Options has drawn one: what the
+    /// window check waits for.
+    pub(crate) drawn: Option<u64>,
+    pub(crate) options_drawn: std::cell::Cell<bool>,
     /// The open tray menu, if any.
     pub(crate) tray_menu: Option<std::rc::Rc<traymenu::Session>>,
     pub(super) icon_repaint_at: Option<std::time::Instant>,
@@ -118,7 +122,10 @@ impl RootView {
         window.focus(&focus, cx);
         let integration = {
             let s = app.controller.deps().settings.clone();
-            integration::Integration::new(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"))
+            match app.isolated {
+                true => integration::Integration::none(),
+                false => integration::Integration::new(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note")),
+            }
         };
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
         let favs_seen = app.controller.deps().bookmarks.favorites();
@@ -171,6 +178,8 @@ impl RootView {
             menu_focus: (0..6).map(|_| Default::default()).collect(),
             focus,
             window_hidden: false,
+            drawn: None,
+            options_drawn: Default::default(),
             tray_menu: None,
             icon_repaint_at: None,
             sort_seen: 0,

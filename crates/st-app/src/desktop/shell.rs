@@ -8,6 +8,7 @@ use st_ui::tokens;
 impl Render for RootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.win_bounds = window.bounds();
+        self.drawn = Some(self.last_rev);
         let t = tokens(cx).clone();
         let menubar = self.menubar(&t, cx);
         let toolbar = self.toolbar(&t, window, cx);

@@ -118,7 +118,9 @@ impl RootView {
             self.table.update(cx, |_, cx| cx.notify());
             let host = self.app.controller.deps().host.clone();
             let wanted: Vec<(String, String)> = self.app.controller.view.services.iter().filter(|s| s.id != "bookmarks" && s.id != "local").filter_map(|s| host.meta(&s.id).map(|m| (s.id.clone(), m.homepage))).collect();
-            self.icons.request_services(&wanted);
+            if !self.app.isolated {
+                self.icons.request_services(&wanted);
+            }
         }
         changed
     }
