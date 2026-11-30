@@ -37,6 +37,7 @@
 !/crates/st-theme/src/
 !/crates/st-ui/
 !/crates/st-ui/src/
+!/crates/st-ui/src/table/
 !/.gitignore
 !/Cargo.lock
 !/Cargo.toml
@@ -150,6 +151,13 @@
 !/crates/st-ui/src/lib.rs
 !/crates/st-ui/src/menuicons.rs
 !/crates/st-ui/src/table.rs
+!/crates/st-ui/src/table/columns.rs
+!/crates/st-ui/src/table/filtering.rs
+!/crates/st-ui/src/table/find.rs
+!/crates/st-ui/src/table/ordering.rs
+!/crates/st-ui/src/table/render.rs
+!/crates/st-ui/src/table/selection.rs
+!/crates/st-ui/src/table/time.rs
 !/crates/st-ui/src/theme.rs
 !/crates/st-ui/src/trayicon.rs
 !/crates/st-ui/src/viz.rs
