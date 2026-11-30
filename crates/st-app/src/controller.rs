@@ -2,7 +2,7 @@
 //! Only the UI thread mutates it; workers post `Event`s on one channel that `pump` drains. Every message carries the
 //! token of its own operation, so a stale completion can never replace a newer view.
 
-use crate::discord::{self, Action as DiscordAction, DiscordPresence, Throttle};
+use crate::presence::{self, Action as PresenceAction, Presence, Throttle};
 use crate::list_providers::{BookmarksProvider, LocalProvider, FAVORITES, LOCAL};
 use crate::memcache::{MemCache, Stamp, row_cost};
 use crate::pool::Pool;
@@ -365,9 +365,9 @@ pub struct Controller {
     notice_hold: Option<(String, Instant)>,
     /// Start-up messages about preserved data files still waiting their turn (see `show_startup_notes`).
     startup_notes: Vec<String>,
-    discord: Option<DiscordPresence>,
-    discord_throttle: Throttle,
-    discord_connector: Option<Arc<dyn Fn() -> discord::Connector + Send + Sync>>,
+    presence: Option<Presence>,
+    presence_throttle: Throttle,
+    presence_connector: Option<Arc<dyn Fn() -> presence::Connector + Send + Sync>>,
     /// Desktop pop-ups waiting for the window: (title, message).
     pub notifications: Vec<(String, String)>,
     last_notified: String,
@@ -565,9 +565,9 @@ impl Controller {
             batch_pending: false,
             notice_hold: None,
             startup_notes: Vec::new(),
-            discord: None,
-            discord_throttle: Throttle::new(),
-            discord_connector: None,
+            presence: None,
+            presence_throttle: Throttle::new(),
+            presence_connector: None,
             notifications: Vec::new(),
             last_notified: String::new(),
             view,
@@ -1160,60 +1160,60 @@ impl Controller {
 
     // ------------------------------------------------------------------ presence and notifications
 
-    /// Tests supply their own connection to a fake Discord.
-    pub fn set_discord_connector(&mut self, f: Arc<dyn Fn() -> discord::Connector + Send + Sync>) {
-        self.discord_connector = Some(f);
+    /// Tests supply their own connection to a stand-in peer.
+    pub fn set_presence_connector(&mut self, f: Arc<dyn Fn() -> presence::Connector + Send + Sync>) {
+        self.presence_connector = Some(f);
     }
 
     /// Follow the `discord_rpc` setting: build the presence when it is on, close it when it is off.
-    fn sync_discord(&mut self, announce: bool) {
+    fn sync_presence(&mut self, announce: bool) {
         let on = self.d.settings.get_bool("discord_rpc", false);
-        match (on, self.discord.is_some()) {
+        match (on, self.presence.is_some()) {
             (true, false) => {
-                let conn = match &self.discord_connector {
+                let conn = match &self.presence_connector {
                     Some(f) => f(),
-                    None => discord::system_connector(),
+                    None => presence::system_connector(),
                 };
-                self.discord = Some(DiscordPresence::new(discord::APP_ID, conn));
+                self.presence = Some(Presence::new(presence::APP_ID, conn));
                 // turning it on while something plays shows it at once
                 if let Some(p) = self.view.playing.clone().filter(|_| announce) {
                     let details = if p.row.playing.is_empty() { p.row.title.clone() } else { p.row.playing.clone() };
-                    self.discord_queue(DiscordAction::Update { details, state: p.row.title.clone(), reset: true });
+                    self.queue_presence(PresenceAction::Update { details, state: p.row.title.clone(), reset: true });
                 }
             }
             (false, true) => {
-                if let Some(d) = self.discord.take() {
+                if let Some(d) = self.presence.take() {
                     d.close();
                 }
-                self.discord_throttle.drop_pending();
+                self.presence_throttle.drop_pending();
             }
             _ => {}
         }
     }
 
-    fn discord_queue(&mut self, action: DiscordAction) {
-        if self.discord.is_none() {
-            self.discord_throttle.drop_pending();
+    fn queue_presence(&mut self, action: PresenceAction) {
+        if self.presence.is_none() {
+            self.presence_throttle.drop_pending();
             return;
         }
-        if let Some(a) = self.discord_throttle.queue(action, Instant::now()) {
-            self.discord_write(a);
+        if let Some(a) = self.presence_throttle.queue(action, Instant::now()) {
+            self.write_presence(a);
         }
     }
 
-    fn discord_write(&self, a: DiscordAction) {
-        if let Some(d) = &self.discord {
+    fn write_presence(&self, a: PresenceAction) {
+        if let Some(d) = &self.presence {
             match a {
-                DiscordAction::Update { details, state, reset } => d.update(&details, &state, reset),
-                DiscordAction::Clear => d.clear(),
+                PresenceAction::Update { details, state, reset } => d.update(&details, &state, reset),
+                PresenceAction::Clear => d.clear(),
             }
         }
     }
 
-    fn discord_tick(&mut self) {
-        self.sync_discord(true);
-        if let Some(a) = self.discord_throttle.due(Instant::now()) {
-            self.discord_write(a);
+    fn presence_tick(&mut self) {
+        self.sync_presence(true);
+        if let Some(a) = self.presence_throttle.due(Instant::now()) {
+            self.write_presence(a);
         }
     }
 
@@ -1323,7 +1323,7 @@ impl Controller {
         }
         self.run_due_refresh();
         self.poll_playback();
-        self.discord_tick();
+        self.presence_tick();
         if self.history_unread && !self.history_loading {
             self.history_retry_secs += 1;
             if self.history_retry_secs >= HISTORY_RETRY_SECS {
@@ -1510,7 +1510,7 @@ impl Controller {
     }
 
     fn cancel_for_shutdown(&mut self) {
-        if let Some(d) = self.discord.take() {
+        if let Some(d) = self.presence.take() {
             d.close();
         }
         self.cancel_load();

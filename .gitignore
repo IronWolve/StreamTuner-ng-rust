@@ -7,7 +7,7 @@
 !/crates/st-app/src/
 !/crates/st-app/src/controller/
 !/crates/st-app/src/desktop/
-!/crates/st-app/src/discord/
+!/crates/st-app/src/presence/
 !/crates/st-app/src/desktop/integration/
 !/crates/st-app/src/desktop/options/
 !/crates/st-core/
@@ -100,9 +100,9 @@
 !/crates/st-app/src/desktop/traymenu.rs
 !/crates/st-app/src/desktop/viz_ui.rs
 !/crates/st-app/src/desktop/wallpaper.rs
-!/crates/st-app/src/discord.rs
-!/crates/st-app/src/discord/pipe.rs
-!/crates/st-app/src/discord/timed.rs
+!/crates/st-app/src/presence.rs
+!/crates/st-app/src/presence/pipe.rs
+!/crates/st-app/src/presence/timed.rs
 !/crates/st-app/src/icons.rs
 !/crates/st-app/src/lib.rs
 !/crates/st-app/src/list_providers.rs
@@ -140,7 +140,7 @@
 !/crates/st-player/src/fake.rs
 !/crates/st-player/src/icy.rs
 !/crates/st-player/src/lib.rs
-!/crates/st-player/src/mpv.rs
+!/crates/st-player/src/binding.rs
 !/crates/st-providers/Cargo.toml
 !/crates/st-providers/src/audioaddict/mod.rs
 !/crates/st-providers/src/example/mod.rs

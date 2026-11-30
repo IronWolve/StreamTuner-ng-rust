@@ -1,5 +1,5 @@
 #![allow(unsafe_op_in_unsafe_fn)]
-//! A thin wrapper of our own over the few libmpv C entry points the player needs, bound at run time
+//! A thin wrapper of our own over the few C entry points of the engine library the player needs, bound at run time
 //! (plan 9.5): the app starts without the library and reports why.
 
 use libloading::Library;
@@ -79,7 +79,7 @@ impl Value {
 
 type Handle = *mut c_void;
 
-pub struct Mpv {
+pub struct EngineLib {
     _lib: Library,
     handle: Handle,
     create: unsafe extern "C" fn() -> Handle,
@@ -100,7 +100,7 @@ pub struct Mpv {
 }
 
 // The handle is only ever used from the adapter thread that owns it.
-unsafe impl Send for Mpv {}
+unsafe impl Send for EngineLib {}
 
 fn candidates() -> Vec<PathBuf> {
     let mut v = Vec::new();
@@ -124,9 +124,9 @@ fn candidates() -> Vec<PathBuf> {
     v
 }
 
-impl Mpv {
+impl EngineLib {
     /// Load the library from `explicit` or the usual places, check its API version, create (not initialise) a handle.
-    pub fn load(explicit: Option<PathBuf>) -> Result<Mpv, String> {
+    pub fn load(explicit: Option<PathBuf>) -> Result<EngineLib, String> {
         Self::load_from(match explicit {
             Some(p) => vec![p],
             None => candidates(),
@@ -136,7 +136,7 @@ impl Mpv {
     /// Try each place in turn. When none works the reason is, in this order: a library that loaded but is not usable,
     /// the first file that is there but would not load (a missing dependency, the wrong architecture), the last name
     /// that was not found.
-    fn load_from(list: Vec<PathBuf>) -> Result<Mpv, String> {
+    fn load_from(list: Vec<PathBuf>) -> Result<EngineLib, String> {
         let mut last = String::from("libmpv not found");
         let mut binding_error = None;
         let mut present_error = None;
@@ -161,7 +161,7 @@ impl Mpv {
         Err(binding_error.or(present_error).unwrap_or(last))
     }
 
-    unsafe fn bind(lib: Library) -> Result<Mpv, String> {
+    unsafe fn bind(lib: Library) -> Result<EngineLib, String> {
         macro_rules! sym {
             ($name:literal, $t:ty) => {
                 *lib.get::<$t>(concat!($name, "\0").as_bytes()).map_err(|e| format!("libmpv is missing {}: {e}", $name))?
@@ -172,7 +172,7 @@ impl Mpv {
         if v >> 16 != 2 {
             return Err(format!("unsupported libmpv API version {}.{}", v >> 16, v & 0xffff));
         }
-        let m = Mpv {
+        let m = EngineLib {
             create: sym!("mpv_create", unsafe extern "C" fn() -> Handle),
             initialize: sym!("mpv_initialize", unsafe extern "C" fn(Handle) -> c_int),
             terminate_destroy: sym!("mpv_terminate_destroy", unsafe extern "C" fn(Handle)),
@@ -352,7 +352,7 @@ impl Mpv {
 
 /// The handle never outlives the adapter that owns it, also when that thread unwinds: the engine's own threads are
 /// ended before the library can be unloaded (the library field is dropped after this runs).
-impl Drop for Mpv {
+impl Drop for EngineLib {
     fn drop(&mut self) {
         self.destroy();
     }
@@ -372,4 +372,4 @@ pub enum Ev {
 }
 
 #[cfg(test)]
-include!("mpv.tests.rs");
+include!("binding.tests.rs");

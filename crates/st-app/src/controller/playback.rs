@@ -100,7 +100,7 @@ impl Controller {
                     self.view.playing = None;
                     self.view.player_text = "Connection failed".into();
                     self.view.stream_info.clear();
-                    self.discord_queue(DiscordAction::Clear);
+                    self.queue_presence(PresenceAction::Clear);
                 }
                 true
             }
@@ -385,9 +385,9 @@ impl Controller {
         self.last_notified.clear();
         let blurb = [original.genre.as_str(), original.description.as_str()].into_iter().find(|t| !t.is_empty()).unwrap_or("Now playing").to_string();
         self.notify(&original.title, &blurb);
-        self.sync_discord(false);
+        self.sync_presence(false);
         let state = if original.genre.is_empty() { "Internet radio".to_string() } else { original.genre.clone() };
-        self.discord_queue(DiscordAction::Update { details: original.title.clone(), state, reset: true });
+        self.queue_presence(PresenceAction::Update { details: original.title.clone(), state, reset: true });
         if !self.view.in_search && self.view.current_category.as_deref() == Some("History") && self.view.current_service.as_deref() == Some(FAVORITES) {
             // History refreshes on play
             self.show_bookmarks("History");
@@ -408,7 +408,7 @@ impl Controller {
         self.view.playing = None;
         self.last_np.clear();
         self.set_status("Stopped", false, None);
-        self.discord_queue(DiscordAction::Clear);
+        self.queue_presence(PresenceAction::Clear);
     }
 
     /// The app is closing: no lookup answer, try or engine report is acted on any more. The engine is stopped by the caller.
@@ -456,7 +456,7 @@ impl Controller {
         self.pb.held = None;
         self.pb.heard = false;
         self.pb.retries = 0;
-        self.discord_queue(DiscordAction::Clear);
+        self.queue_presence(PresenceAction::Clear);
         let (text, error) = end_text(&self.redact(reason), exhausted);
         self.set_status(&text, error, None);
     }
@@ -524,7 +524,7 @@ impl Controller {
             self.last_notified = t.clone();
             self.notify(&t, &station);
         }
-        self.discord_queue(DiscordAction::Update { details: t.clone(), state: station, reset: false });
+        self.queue_presence(PresenceAction::Update { details: t.clone(), state: station, reset: false });
         if let Some(p) = self.view.playing.as_ref() {
             let entry = crate::songlog::SongEntry {
                 song: t.clone(),

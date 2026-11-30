@@ -4,7 +4,7 @@
 pub mod bootstrap;
 pub mod cli;
 pub mod controller;
-pub mod discord;
+pub mod presence;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod icons;

@@ -1,4 +1,4 @@
-//! Discord rich presence (plan 4.17, R8 §6): a worker thread that speaks the local IPC protocol, a capacity-one queue
+//! Now-playing presence on the user's chat profile (plan 4.17, R8 §6): a worker thread that speaks the local IPC protocol, a capacity-one queue
 //! where the newest item wins, and the 30 s throttle the window applies between writes.
 
 use serde_json::{json, Value};
@@ -18,7 +18,7 @@ impl<T: Read + Write + Send> Channel for T {}
 
 pub type Connector = Box<dyn Fn() -> std::io::Result<Box<dyn Channel>> + Send + Sync>;
 
-/// Discord accepts 2 to 128 characters; anything shorter is left out of the payload.
+/// The service accepts 2 to 128 characters; anything shorter is left out of the payload.
 pub fn fit(value: &str) -> Option<String> {
     let t = value.trim();
     (t.chars().count() >= 2).then(|| t.chars().take(128).collect())
@@ -62,7 +62,7 @@ struct Queue {
 }
 
 /// The connection side. `update`, `clear` and `close` never block the caller.
-pub struct DiscordPresence {
+pub struct Presence {
     client_id: String,
     connector: Arc<Connector>,
     queue: Arc<Queue>,
@@ -70,9 +70,9 @@ pub struct DiscordPresence {
     closed: Mutex<bool>,
 }
 
-impl DiscordPresence {
-    pub fn new(client_id: &str, connector: Connector) -> DiscordPresence {
-        DiscordPresence { client_id: client_id.trim().to_string(), connector: Arc::new(connector), queue: Arc::new(Queue { item: Mutex::new(None), cv: Condvar::new() }), thread: Mutex::new(None), closed: Mutex::new(false) }
+impl Presence {
+    pub fn new(client_id: &str, connector: Connector) -> Presence {
+        Presence { client_id: client_id.trim().to_string(), connector: Arc::new(connector), queue: Arc::new(Queue { item: Mutex::new(None), cv: Condvar::new() }), thread: Mutex::new(None), closed: Mutex::new(false) }
     }
 
     fn submit(&self, item: Item) {
@@ -84,7 +84,7 @@ impl DiscordPresence {
         let mut t = self.thread.lock().unwrap();
         if t.is_none() {
             let (q, c, id) = (self.queue.clone(), self.connector.clone(), self.client_id.clone());
-            *t = std::thread::Builder::new().name("discord-presence".into()).spawn(move || run(q, c, id)).ok();
+            *t = std::thread::Builder::new().name("presence".into()).spawn(move || run(q, c, id)).ok();
         }
     }
 
@@ -298,4 +298,4 @@ pub fn system_connector() -> Connector {
 }
 
 #[cfg(test)]
-include!("discord.tests.rs");
+include!("presence.tests.rs");

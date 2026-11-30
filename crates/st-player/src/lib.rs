@@ -1,10 +1,10 @@
-//! st-player: the audio engine binding (libmpv, loaded at run time, on its own adapter thread), the `Player`
+//! st-player: the audio engine binding (a library loaded at run time, on its own adapter thread), the `Player`
 //! trait with a fake for tests, and the ICY title cleaner. GUI-free. See plan 9.5.
 
 mod engine;
 pub mod fake;
 pub mod icy;
-mod mpv;
+mod binding;
 
 pub use engine::{buffer_options, levels_from, EngineConfig, EnginePlayer, DEFAULT_BUFFER_SECS, MAX_BUFFER_SECS, REBUFFER_SECS};
 pub use fake::FakePlayer;

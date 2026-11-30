@@ -9,8 +9,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const APP_ID: &str = "streamtuner-ng";
 /// Repository shown in the About dialog.
 pub const REPOSITORY_URL: &str = "https://github.com/IronWolve/StreamTuner-ng";
-/// Public Discord application id (not a credential).
-pub const DISCORD_APP_ID: &str = "1511972697310105722";
+/// Public application id of the presence service (not a credential).
+pub const PRESENCE_APP_ID: &str = "1511972697310105722";
 
 /// The one-line `--version` output.
 pub fn version_line() -> String {

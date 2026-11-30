@@ -1,8 +1,8 @@
-//! The engine adapter thread (plan 9.5): one thread owns the libmpv handle, performs every potentially blocking
+//! The engine adapter thread (plan 9.5): one thread owns the engine library handle, performs every potentially blocking
 //! call, receives the events and publishes owned snapshots. The UI never calls the engine.
 
 use crate::icy::clean_icy_title;
-use crate::mpv::{Ev, Mpv, Value};
+use crate::binding::{Ev, EngineLib, Value};
 use crate::{EngineState, Player, Snapshot};
 use st_core::compat::strip;
 use st_core::security::{redact_text, valid_url};
@@ -183,7 +183,7 @@ struct Shared {
     snap: Snapshot,
 }
 
-/// The real player: libmpv on its adapter thread.
+/// The real player: the engine library on its adapter thread.
 pub struct EnginePlayer {
     commands: Arc<Mutex<Commands>>,
     shared: Arc<Mutex<Shared>>,
@@ -370,7 +370,7 @@ fn is_requested(shared: &Mutex<Shared>, generation: u64) -> bool {
 /// Loads and initialises the engine first, then serves the commands in the order they were sent, so a volume or filter
 /// choice made while it was starting still applies (after the adapter's own `volume 70`).
 fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Shared>>) {
-    let mut mpv = match Mpv::load(cfg.library.clone()) {
+    let mut lib = match EngineLib::load(cfg.library.clone()) {
         Ok(m) => m,
         Err(e) => {
             fail(&shared, e);
@@ -389,35 +389,35 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
             ("tls-verify", "yes"),
             ("network-timeout", "15"),
         ] {
-            mpv.set_option(k, v)?;
+            lib.set_option(k, v)?;
         }
         for (k, v) in buffer_options(cfg.buffer_secs) {
-            let _ = mpv.set_option(k, &v);
+            let _ = lib.set_option(k, &v);
         }
         // scripts and ytdl are disabled when the build knows the options (a minimal build does not)
-        let _ = mpv.set_option("load-scripts", "no");
-        let _ = mpv.set_option("ytdl", "no");
+        let _ = lib.set_option("load-scripts", "no");
+        let _ = lib.set_option("ytdl", "no");
         if let Some(ua) = &cfg.user_agent {
-            let _ = mpv.set_option("user-agent", ua);
+            let _ = lib.set_option("user-agent", ua);
         }
         if cfg!(target_os = "linux") {
             let ca = cfg.ca_file.clone().or_else(|| ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"].iter().map(PathBuf::from).find(|p| p.exists()));
             if let Some(ca) = ca {
-                mpv.set_option("tls-ca-file", &ca.to_string_lossy())?;
+                lib.set_option("tls-ca-file", &ca.to_string_lossy())?;
             }
             if cfg.audio_driver.is_none() {
-                mpv.set_option("ao", "pulse,pipewire,alsa")?;
+                lib.set_option("ao", "pulse,pipewire,alsa")?;
             }
         }
         if let Some(ao) = &cfg.audio_driver {
-            mpv.set_option("ao", ao)?;
+            lib.set_option("ao", ao)?;
         }
-        mpv.initialize()?;
-        mpv.set_property("volume", "70")?;
+        lib.initialize()?;
+        lib.set_property("volume", "70")?;
         Ok(())
     })();
     if let Err(e) = init {
-        mpv.destroy();
+        lib.destroy();
         fail(&shared, e.lines().next().unwrap_or("engine init failed").to_string());
         queue.lock().unwrap().close();
         return;
@@ -431,7 +431,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
     let mut last_poll = Instant::now() - Duration::from_secs(1);
     let mut last_levels = last_poll;
     let mut stream = StreamIdentity::default();
-    let apply_filters = |mpv: &Mpv, normalize: bool, meter: bool| {
+    let apply_filters = |lib: &EngineLib, normalize: bool, meter: bool| {
         let mut parts: Vec<&str> = Vec::new();
         if normalize {
             parts.push(NORMALIZE);
@@ -439,7 +439,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
         if meter {
             parts.push(METER); // the meter goes last so it measures the final output
         }
-        let _ = mpv.set_property("af", &parts.join(",")); // a bad filter must never kill playback
+        let _ = lib.set_property("af", &parts.join(",")); // a bad filter must never kill playback
     };
     loop {
         // A stalled native call leaves a bounded set of latest settings and playback intents.
@@ -448,7 +448,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
             (std::mem::take(&mut queue.jobs), queue.closed)
         };
         if closed && commands.is_empty() {
-            mpv.destroy();
+            lib.destroy();
             return;
         }
         for command in commands {
@@ -457,20 +457,20 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
                     if !is_requested(&shared, g) {
                         continue;
                     }
-                    let _ = mpv.set_property("cache-pause-wait", &start_wait(preroll).to_string());
+                    let _ = lib.set_property("cache-pause-wait", &start_wait(preroll).to_string());
                     let muted = shared.lock().unwrap().snap.muted;
-                    let _ = mpv.set_property("mute", if muted { "yes" } else { "no" });
+                    let _ = lib.set_property("mute", if muted { "yes" } else { "no" });
                     if !is_requested(&shared, g) {
                         continue;
                     }
-                    match mpv.load_file(&url) {
+                    match lib.load_file(&url) {
                         Ok(entry) => {
                             generation = g;
                             stream = StreamIdentity::new(entry);
                             start.begin(preroll);
                         }
                         Err(e) => {
-                            let retained = stream.active.is_some() && mpv.get_string("idle-active").is_some_and(|s| s == "no");
+                            let retained = stream.active.is_some() && lib.get_string("idle-active").is_some_and(|s| s == "no");
                             let mut sh = shared.lock().unwrap();
                             if sh.snap.generation == g {
                                 sh.snap.error = redact_text(&e, &[]);
@@ -482,19 +482,19 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
                     }
                 }
                 Cmd::Stop => {
-                    let _ = mpv.command(&["stop"]);
+                    let _ = lib.command(&["stop"]);
                     stream = StreamIdentity::default();
                     start = Start::default();
                 }
                 Cmd::Volume(v) => {
-                    let _ = mpv.set_property("volume", &v.to_string());
+                    let _ = lib.set_property("volume", &v.to_string());
                 }
                 Cmd::Mute(on) => {
-                    let _ = mpv.set_property("mute", if on { "yes" } else { "no" });
+                    let _ = lib.set_property("mute", if on { "yes" } else { "no" });
                 }
                 Cmd::Normalize(on) => {
                     normalize = on;
-                    apply_filters(&mpv, normalize, meter);
+                    apply_filters(&lib, normalize, meter);
                 }
                 Cmd::Buffer(secs) => {
                     preroll = secs.min(MAX_BUFFER_SECS);
@@ -503,28 +503,28 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
                         if k == "cache-pause-wait" && !start.waiting {
                             continue;
                         }
-                        let _ = mpv.set_property(k, &v);
+                        let _ = lib.set_property(k, &v);
                     }
                 }
                 Cmd::Meter(on) => {
                     meter = on;
-                    apply_filters(&mpv, normalize, meter);
+                    apply_filters(&lib, normalize, meter);
                     if !on {
                         shared.lock().unwrap().snap.levels = None;
                     }
                 }
                 Cmd::Shutdown(ack) => {
-                    mpv.destroy();
+                    lib.destroy();
                     let _ = ack.send(());
                     return;
                 }
             }
         }
         // one event wait (short: the metering cadence is 33 ms)
-        let ev = mpv.wait(if meter { 0.02 } else { 0.05 });
+        let ev = lib.wait(if meter { 0.02 } else { 0.05 });
         match ev {
             Ev::Shutdown => {
-                mpv.destroy();
+                lib.destroy();
                 fail(&shared, "Audio engine stopped".into());
                 queue.lock().unwrap().close();
                 return;
@@ -549,7 +549,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
         }
         if meter && start.loaded && last_levels.elapsed() >= Duration::from_millis(30) {
             last_levels = Instant::now();
-            let levels = mpv.get_node("af-metadata/vumeter").as_ref().and_then(levels_from);
+            let levels = lib.get_node("af-metadata/vumeter").as_ref().and_then(levels_from);
             let mut sh = shared.lock().unwrap();
             if sh.snap.generation == generation {
                 sh.snap.levels = levels;
@@ -558,7 +558,7 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
         // Status and ICY work is independent of the faster meter cadence.
         if last_poll.elapsed() >= Duration::from_millis(200) {
             last_poll = Instant::now();
-            let idle = mpv.get_string("idle-active").is_some_and(|s| s == "yes");
+            let idle = lib.get_string("idle-active").is_some_and(|s| s == "yes");
             if !start.loaded {
                 let mut sh = shared.lock().unwrap();
                 if sh.snap.generation == generation && !sh.snap.retained_playback {
@@ -566,11 +566,11 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
                 }
                 continue;
             }
-            let core_idle = mpv.get_string("core-idle").map(|s| s == "yes");
+            let core_idle = lib.get_string("core-idle").map(|s| s == "yes");
             if start.sound_began(core_idle) {
-                let _ = mpv.set_property("cache-pause-wait", &REBUFFER_SECS.to_string());
+                let _ = lib.set_property("cache-pause-wait", &REBUFFER_SECS.to_string());
             }
-            let title = match mpv.get_node("metadata") {
+            let title = match lib.get_node("metadata") {
                 Some(md @ Value::Map(_)) => {
                     let pick = |k: &str| match md.get(k) {
                         Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
@@ -580,9 +580,9 @@ fn adapter(cfg: EngineConfig, queue: Arc<Mutex<Commands>>, shared: Arc<Mutex<Sha
                 }
                 _ => String::new(),
             };
-            let bitrate = mpv.get_string("audio-bitrate").and_then(|s| strip(&s).parse::<f64>().ok()).filter(|b| b.is_finite() && *b > 0.0).map_or(0, |b| (b / 1000.0).round() as u32);
-            let codec = mpv.get_string("audio-codec-name").unwrap_or_default();
-            let buffer = mpv.get_string("cache-buffering-state").and_then(|s| strip(&s).parse::<f64>().ok()).map(|b| b.clamp(0.0, 100.0) as u8);
+            let bitrate = lib.get_string("audio-bitrate").and_then(|s| strip(&s).parse::<f64>().ok()).filter(|b| b.is_finite() && *b > 0.0).map_or(0, |b| (b / 1000.0).round() as u32);
+            let codec = lib.get_string("audio-codec-name").unwrap_or_default();
+            let buffer = lib.get_string("cache-buffering-state").and_then(|s| strip(&s).parse::<f64>().ok()).map(|b| b.clamp(0.0, 100.0) as u8);
             let mut sh = shared.lock().unwrap();
             // a reply is accepted only for the current playback generation
             if sh.snap.generation == generation {
