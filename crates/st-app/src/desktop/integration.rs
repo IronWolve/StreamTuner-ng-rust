@@ -11,6 +11,9 @@ use st_core::compat::cut;
 mod linux;
 #[cfg(target_os = "linux")]
 mod mpris;
+pub(crate) mod rules;
+#[cfg(windows)]
+mod windows;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MediaKey {
@@ -29,6 +32,8 @@ pub(crate) struct Playback {
     pub station: String,
     /// The track title the station announced last, if any.
     pub track: String,
+    /// The volume setting, 0 to 100.
+    pub volume: u8,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +59,9 @@ pub(crate) enum UiEvent {
     Stop,
     /// The tray's Mute / Unmute row, and the mute key.
     ToggleMute,
+    /// A media controller set the volume (percent).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    SetVolume(u8),
     /// The tray card's "Favorite this station": the station that is playing, not a row of the Favorites submenu.
     FavoritePlaying,
     Favorite(String),
@@ -77,131 +85,8 @@ pub(crate) fn clip60(s: &str) -> String {
     }
 }
 
-/// An OS pop-up for five seconds; never disturbs playback.
-pub(crate) fn notify(title: &str, body: &str) {
-    let (t, b) = (title.to_string(), body.to_string());
-    let _ = std::thread::Builder::new().name("notify".into()).spawn(move || {
-        let _ = notify_rust::Notification::new().appname(st_core::identity::APP_NAME).summary(&t).body(&b).timeout(notify_rust::Timeout::Milliseconds(5000)).show();
-    });
-}
-
 #[cfg(windows)]
-mod sys {
-    use super::{clip60, FavoriteEntry, MediaKey, Playback, UiEvent};
-    use global_hotkey::hotkey::{Code, HotKey};
-    use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-    use std::collections::HashMap;
-    use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-
-    struct Look {
-        key: String,
-        muted: bool,
-        text: String,
-    }
-
-    pub struct Platform {
-        tray: Option<TrayIcon>,
-        look: std::sync::Mutex<Look>,
-        _hotkeys: Option<GlobalHotKeyManager>,
-        keys: HashMap<u32, MediaKey>,
-    }
-
-    fn icon(key: &str, muted: bool) -> Option<Icon> {
-        let img = st_ui::trayicon::glyph_muted(key, 32, muted);
-        Icon::from_rgba(img.into_raw(), 32, 32).ok()
-    }
-
-    /// The station line, cut, with " (muted)" kept whole when the sound is off.
-    fn tip(text: &str, muted: bool) -> String {
-        let base = clip60(text);
-        let base = if base.is_empty() { st_core::identity::APP_NAME.to_string() } else { base };
-        if muted { format!("{base} (muted)") } else { base }
-    }
-
-    impl Platform {
-        pub fn new(icon_key: &str, visible: bool) -> Platform {
-            // no native menu: a right-click is reported and the app draws its own, in the theme's colours
-            let look = Look { key: icon_key.to_string(), muted: false, text: String::new() };
-            let mut b = TrayIconBuilder::new().with_tooltip(tip("", false));
-            if let Some(i) = icon(icon_key, false) {
-                b = b.with_icon(i);
-            }
-            let tray = b.build().ok();
-            if let Some(t) = &tray {
-                let _ = t.set_visible(visible);
-            }
-            // media keys: each dedicated key, registered best effort
-            let mut keys = HashMap::new();
-            let hotkeys = GlobalHotKeyManager::new().ok();
-            if let Some(m) = &hotkeys {
-                for (code, key) in [(Code::MediaPlayPause, MediaKey::PlayPause), (Code::MediaStop, MediaKey::Stop), (Code::MediaTrackNext, MediaKey::Next), (Code::MediaTrackPrevious, MediaKey::Prev)] {
-                    let hk = HotKey::new(None, code);
-                    if m.register(hk).is_ok() {
-                        keys.insert(hk.id(), key);
-                    }
-                }
-            }
-            Platform { tray, look: std::sync::Mutex::new(look), _hotkeys: hotkeys, keys }
-        }
-
-        fn repaint(&self) {
-            let look = self.look.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(t) = &self.tray else { return };
-            if let Some(i) = icon(&look.key, look.muted) {
-                let _ = t.set_icon(Some(i));
-            }
-            let _ = t.set_tooltip(Some(tip(&look.text, look.muted)));
-        }
-
-        pub fn has_tray(&self) -> bool {
-            self.tray.is_some()
-        }
-
-        pub fn set_visible(&self, v: bool) {
-            if let Some(t) = &self.tray {
-                let _ = t.set_visible(v);
-            }
-        }
-
-        pub fn set_icon(&self, key: &str) {
-            self.look.lock().unwrap_or_else(|e| e.into_inner()).key = key.to_string();
-            self.repaint();
-        }
-
-        pub fn set_muted(&self, on: bool) {
-            self.look.lock().unwrap_or_else(|e| e.into_inner()).muted = on;
-            self.repaint();
-        }
-
-        pub fn set_now_playing(&self, text: &str) {
-            self.look.lock().unwrap_or_else(|e| e.into_inner()).text = text.to_string();
-            self.repaint();
-        }
-
-        // the menu is drawn by the app from the window's own copy of these
-        pub fn set_favorites(&self, _titles: &[FavoriteEntry]) {}
-        pub fn set_playback(&self, _pb: &Playback) {}
-
-        pub fn poll(&self) -> Vec<UiEvent> {
-            let mut out = Vec::new();
-            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                match ev {
-                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => out.push(UiEvent::ToggleWindow),
-                    TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, position, .. } => out.push(UiEvent::TrayMenu { x: position.x as i32, y: position.y as i32 }),
-                    _ => {}
-                }
-            }
-            while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                if ev.state == HotKeyState::Pressed {
-                    if let Some(k) = self.keys.get(&ev.id) {
-                        out.push(UiEvent::Media(*k));
-                    }
-                }
-            }
-            out
-        }
-    }
-}
+use windows as sys;
 
 #[cfg(target_os = "linux")]
 use linux as sys;
@@ -224,6 +109,10 @@ mod sys {
         pub fn set_icon(&self, _key: &str) {}
         pub fn set_muted(&self, _on: bool) {}
         pub fn set_now_playing(&self, _text: &str) {}
+        pub fn set_tooltip(&self, _track: &str) {}
+        pub fn notify(&self, title: &str, body: &str) {
+            super::system_pop_up(title.to_string(), body.to_string());
+        }
         pub fn set_favorites(&self, _titles: &[FavoriteEntry]) {}
         pub fn set_playback(&self, _pb: &Playback) {}
         pub fn poll(&self) -> Vec<UiEvent> {
@@ -232,12 +121,21 @@ mod sys {
     }
 }
 
+/// An OS pop-up for five seconds, handed to the system's notification service off the calling thread.
+#[cfg(not(windows))]
+fn system_pop_up(title: String, body: String) {
+    let _ = std::thread::Builder::new().name("notify".into()).spawn(move || {
+        let _ = notify_rust::Notification::new().appname(st_core::identity::APP_NAME).summary(&title).body(&body).timeout(notify_rust::Timeout::Milliseconds(5000)).show();
+    });
+}
+
 pub(crate) struct Integration {
     p: sys::Platform,
     queue: Queue,
     visible: bool,
     icon: String,
     text: String,
+    track: String,
     favs: Vec<FavoriteEntry>,
     playback: Playback,
     muted: bool,
@@ -245,7 +143,7 @@ pub(crate) struct Integration {
 
 impl Integration {
     pub fn new(enabled: bool, icon_key: &str) -> Integration {
-        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), favs: Vec::new(), playback: Playback::default(), muted: false }
+        Integration { p: sys::Platform::new(icon_key, enabled), queue: Queue::default(), visible: enabled, icon: icon_key.to_string(), text: String::new(), track: String::new(), favs: Vec::new(), playback: Playback::default(), muted: false }
     }
 
     /// Tell the media-player service and the tray menu what is playing; cheap when nothing changed.
@@ -261,8 +159,14 @@ impl Integration {
         self.p.has_tray() && self.visible
     }
 
-    /// Bring the tray in line with the settings and what is playing; cheap when nothing changed.
-    pub fn sync(&mut self, enabled: bool, icon_key: &str, now_playing: &str, favorites: &[FavoriteEntry], muted: bool) {
+    /// Show a pop-up; it never disturbs playback.
+    pub fn notify(&self, title: &str, body: &str) {
+        self.p.notify(title, body);
+    }
+
+    /// Bring the tray in line with the settings and what is playing; cheap when nothing changed. `now_playing` is the
+    /// menu's first line, `track` the announced song the tooltip shows (empty when there is none).
+    pub fn sync(&mut self, enabled: bool, icon_key: &str, now_playing: &str, track: &str, favorites: &[FavoriteEntry], muted: bool) {
         if enabled != self.visible {
             self.visible = enabled;
             self.p.set_visible(enabled);
@@ -278,6 +182,10 @@ impl Integration {
         if now_playing != self.text {
             self.text = now_playing.to_string();
             self.p.set_now_playing(now_playing);
+        }
+        if track != self.track {
+            self.track = track.to_string();
+            self.p.set_tooltip(track);
         }
         if favorites != self.favs.as_slice() {
             self.favs = favorites.to_vec();
@@ -325,17 +233,21 @@ pub(crate) fn click_hides_window(window_hidden: bool, presented: bool) -> bool {
 #[cfg(windows)]
 pub(crate) fn set_window_visible(window: &gpui_kit::Window, visible: bool) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE};
     // the trait method: the window also has an inherent `window_handle` of its own kind
     let Ok(h) = HasWindowHandle::window_handle(window) else { return };
     let RawWindowHandle::Win32(w) = h.as_raw() else { return };
-    let hwnd = w.hwnd.get() as windows_sys::Win32::Foundation::HWND;
     // SAFETY: the handle belongs to this live window
-    unsafe {
-        ShowWindow(hwnd, if visible { SW_RESTORE } else { SW_HIDE });
-        if visible {
-            SetForegroundWindow(hwnd);
-        }
+    unsafe { windows::show_window(w.hwnd.get() as windows_sys::Win32::Foundation::HWND, visible) }
+}
+
+/// The monitor a physical screen point is on (its number and scale); `None` where the toolkit's own scale serves.
+pub(crate) fn monitor_at(x: i32, y: i32) -> Option<(u64, f32)> {
+    #[cfg(windows)]
+    return windows::monitor_at(x, y);
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        None
     }
 }
 

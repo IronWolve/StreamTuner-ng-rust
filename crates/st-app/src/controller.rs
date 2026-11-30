@@ -1236,6 +1236,11 @@ impl Controller {
         &self.last_np
     }
 
+    /// `track_title` as it may be shown outside the window: with any credential in it hidden.
+    pub fn shown_track_title(&self) -> String {
+        self.redact(&self.last_np)
+    }
+
     pub fn set_visualization(&mut self, mode: &str) {
         self.view.visualization = mode.to_string();
         let _ = self.d.settings.set("visualization", Value::String(mode.to_string()));

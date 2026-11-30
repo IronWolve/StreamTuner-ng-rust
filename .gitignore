@@ -68,6 +68,8 @@
 !/crates/st-app/src/desktop/integration.rs
 !/crates/st-app/src/desktop/integration/linux.rs
 !/crates/st-app/src/desktop/integration/mpris.rs
+!/crates/st-app/src/desktop/integration/rules.rs
+!/crates/st-app/src/desktop/integration/windows.rs
 !/crates/st-app/src/desktop/options/data.rs
 !/crates/st-app/src/desktop/options/general.rs
 !/crates/st-app/src/desktop/options/plugins.rs

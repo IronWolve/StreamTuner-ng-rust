@@ -5,7 +5,8 @@
 //! none) or no session bus the window works without one, close-to-tray is unavailable, and the worker tries again now
 //! and then, so a host that starts later is picked up.
 
-use super::{clip60, mpris, FavoriteEntry, Playback, UiEvent};
+use super::rules::{markup_safe, tooltip};
+use super::{clip60, mpris, system_pop_up, FavoriteEntry, Playback, UiEvent};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, OfflineReason, Status, ToolTip, Tray};
@@ -34,6 +35,11 @@ fn plain(s: &str) -> String {
     s.replace('_', "__")
 }
 
+/// The text of a pop-up as this desktop's service should be given it.
+fn pop_up_body(body: &str, reads_markup: bool) -> String {
+    if reads_markup { markup_safe(body) } else { body.to_string() }
+}
+
 fn pixmaps(key: &str, muted: bool) -> Vec<Icon> {
     ICON_SIZES
         .iter()
@@ -50,6 +56,8 @@ struct StTray {
     up: Arc<AtomicBool>,
     pixmaps: Vec<Icon>,
     text: String,
+    /// The announced song, for the tooltip.
+    track: String,
     favs: Vec<FavoriteEntry>,
     muted: bool,
 }
@@ -78,10 +86,7 @@ impl Tray for StTray {
     }
 
     fn tool_tip(&self) -> ToolTip {
-        let t = clip60(&self.text);
-        let title = if t.is_empty() { APP_NAME.to_string() } else { t };
-        let title = if self.muted { format!("{title} (muted)") } else { title };
-        ToolTip { title, ..Default::default() }
+        ToolTip { title: tooltip(&self.track, self.muted), ..Default::default() }
     }
 
     /// A click toggles the window; other clicks are ignored.
@@ -126,6 +131,7 @@ enum Cmd {
     Visible(bool),
     Icon(String),
     Text(String),
+    Tooltip(String),
     Favorites(Vec<FavoriteEntry>),
     Playback(Playback),
     Muted(bool),
@@ -135,6 +141,7 @@ struct Wanted {
     visible: bool,
     icon: String,
     text: String,
+    track: String,
     favs: Vec<FavoriteEntry>,
     muted: bool,
 }
@@ -150,7 +157,7 @@ impl Platform {
         let (tx, rx) = channel();
         let inbox = Inbox::default();
         let up = Arc::new(AtomicBool::new(false));
-        let wanted = Wanted { visible, icon: icon_key.to_string(), text: String::new(), favs: Vec::new(), muted: false };
+        let wanted = Wanted { visible, icon: icon_key.to_string(), text: String::new(), track: String::new(), favs: Vec::new(), muted: false };
         let (i2, u2) = (inbox.clone(), up.clone());
         let _ = std::thread::Builder::new().name("desktop-bus".into()).spawn(move || run(rx, wanted, i2, u2));
         Platform { tx, inbox, up }
@@ -171,6 +178,19 @@ impl Platform {
 
     pub fn set_now_playing(&self, text: &str) {
         let _ = self.tx.send(Cmd::Text(text.to_string()));
+    }
+
+    pub fn set_tooltip(&self, track: &str) {
+        let _ = self.tx.send(Cmd::Tooltip(track.to_string()));
+    }
+
+    /// A pop-up. A service that reads markup in the text gets the station's text with the markup signs escaped.
+    pub fn notify(&self, title: &str, body: &str) {
+        let (title, body) = (title.to_string(), body.to_string());
+        let _ = std::thread::Builder::new().name("notify-ask".into()).spawn(move || {
+            let reads_markup = notify_rust::get_capabilities().map_or(true, |all| all.iter().any(|c| c == "body-markup"));
+            system_pop_up(title, pop_up_body(&body, reads_markup));
+        });
     }
 
     pub fn set_favorites(&self, titles: &[FavoriteEntry]) {
@@ -221,6 +241,13 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                         h.update(|t| t.text = s);
                     }
                 }
+                Cmd::Tooltip(s) => {
+                    want.track = s;
+                    if let Some(h) = &tray {
+                        let s = want.track.clone();
+                        h.update(|t| t.track = s);
+                    }
+                }
                 Cmd::Favorites(f) => {
                     want.favs = f;
                     if let Some(h) = &tray {
@@ -268,7 +295,7 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                 up.store(false, Ordering::Relaxed);
             }
         } else if tray.is_none() && Instant::now() >= retry_at {
-            let t = StTray { inbox: inbox.clone(), up: up.clone(), pixmaps: pixmaps(&want.icon, want.muted), text: want.text.clone(), favs: want.favs.clone(), muted: want.muted };
+            let t = StTray { inbox: inbox.clone(), up: up.clone(), pixmaps: pixmaps(&want.icon, want.muted), text: want.text.clone(), track: want.track.clone(), favs: want.favs.clone(), muted: want.muted };
             match t.spawn() {
                 Ok(h) => {
                     tray = Some(h);

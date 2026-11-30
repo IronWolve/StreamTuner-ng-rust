@@ -1,6 +1,6 @@
 //! The 40 ms tick: finished background work is applied and the parts of the window that follow it are told.
 
-use super::{integration, MatchReport, RootView};
+use super::{MatchReport, RootView};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use std::sync::Arc;
@@ -25,7 +25,7 @@ impl RootView {
         changed |= self.follow_icons(window, cx);
         self.update_viz(window, cx);
         for (title, body) in self.app.controller.take_notifications() {
-            integration::notify(&title, &body);
+            self.integration.notify(&title, &body);
         }
         if self.ticks % 25 == 2 {
             self.sync_integration();

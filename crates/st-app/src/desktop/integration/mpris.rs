@@ -6,6 +6,7 @@
 //! No stream address is ever published: only the station name and the announced track.
 
 use super::linux::{push, Inbox};
+use super::rules::volume_percent;
 use super::{MediaKey, Playback, UiEvent};
 use st_core::identity::{APP_ID, APP_NAME};
 use std::collections::HashMap;
@@ -183,6 +184,19 @@ impl Player {
         false
     }
 
+    // the volume setting; muting is the app's own switch and leaves it as it is
+    #[zbus(property)]
+    fn volume(&self) -> f64 {
+        f64::from(lock(&self.state).pb.volume) / 100.0
+    }
+
+    #[zbus(property)]
+    fn set_volume(&mut self, level: f64) {
+        let Some(percent) = volume_percent(level) else { return };
+        lock(&self.state).pb.volume = percent;
+        push(&self.inbox, UiEvent::SetVolume(percent));
+    }
+
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedVariant> {
         metadata(&lock(&self.state))
@@ -242,7 +256,8 @@ pub(super) struct Service {
 
 impl Service {
     /// Claim the player name. A second copy of the app (another data folder) gets a name of its own, as the
-    /// specification asks: a name that is taken is neither taken over nor given up when someone else asks. `None` when there is no session bus: the media keys are then simply absent.
+    /// specification asks: a name that is taken is neither taken over nor given up when someone else asks. `None` when
+    /// there is no session bus: the media keys are then simply absent.
     pub fn start(inbox: Inbox) -> Option<Service> {
         let state = State::default();
         for name in [format!("org.mpris.MediaPlayer2.{APP_ID}"), format!("org.mpris.MediaPlayer2.{APP_ID}.instance{}", std::process::id())] {
@@ -267,21 +282,29 @@ impl Service {
         self.conn.is_closed()
     }
 
-    /// Record what plays now and tell listeners that the status and the metadata changed.
+    /// Record what plays now and tell listeners what changed: the status and the metadata, or the volume.
     pub fn set_playback(&self, pb: &Playback) {
-        {
+        let (track_changed, volume_changed) = {
             let mut s = lock(&self.state);
-            if s.pb.track != pb.track || s.pb.station != pb.station || s.pb.playing != pb.playing {
+            let track_changed = s.pb.track != pb.track || s.pb.station != pb.station || s.pb.playing != pb.playing;
+            let volume_changed = s.pb.volume != pb.volume;
+            if track_changed {
                 s.serial += 1;
             }
             s.pb = pb.clone();
-        }
+            (track_changed, volume_changed)
+        };
         zbus::block_on(async {
             let Ok(iface) = self.conn.object_server().interface::<_, Player>(PATH).await else { return };
             let guard = iface.get().await;
             let emitter = iface.signal_emitter();
-            let _ = guard.playback_status_changed(emitter).await;
-            let _ = guard.metadata_changed(emitter).await;
+            if track_changed {
+                let _ = guard.playback_status_changed(emitter).await;
+                let _ = guard.metadata_changed(emitter).await;
+            }
+            if volume_changed {
+                let _ = guard.volume_changed(emitter).await;
+            }
         });
     }
 }

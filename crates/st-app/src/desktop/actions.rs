@@ -38,6 +38,11 @@ impl RootView {
                 None => {}
             },
             UiEvent::ToggleMute => self.set_mute_from_ui(cx),
+            UiEvent::SetVolume(percent) => {
+                self.app.controller.set_volume(i32::from(percent));
+                self.volume.update(cx, |s, cx| s.set_value(f32::from(percent), window, cx));
+                self.sync_integration();
+            }
             UiEvent::Stop | UiEvent::Media(MediaKey::Stop) => self.app.controller.stop(),
             UiEvent::FavoritePlaying => {
                 if let Some(p) = self.app.controller.view.playing.clone() {
@@ -199,12 +204,15 @@ impl RootView {
         let s = self.app.controller.deps().settings.clone();
         let favs = self.tray_favorites();
         let np = if self.app.controller.view.playing.is_some() { self.app.controller.view.player_text.clone() } else { "Stopped".to_string() };
-        self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &favs, self.app.controller.view.muted);
+        // the tooltip names the announced song only, with any credential in it hidden
+        let song = if self.app.controller.view.playing.is_some() { self.app.controller.shown_track_title() } else { String::new() };
+        self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &song, &favs, self.app.controller.view.muted);
         let playing = self.app.controller.view.playing.as_ref();
         self.integration.set_playback(integration::Playback {
             playing: playing.is_some(),
             station: playing.map(|p| p.row.title.clone()).unwrap_or_default(),
             track: if playing.is_some() { self.app.controller.track_title().to_string() } else { String::new() },
+            volume: self.app.controller.view.volume,
         });
     }
 }
