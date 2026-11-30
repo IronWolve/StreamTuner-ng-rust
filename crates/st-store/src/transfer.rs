@@ -207,7 +207,9 @@ enum CsvStop {
     CellTooLong,
 }
 
-/// Reads CSV one record at a time (RFC 4180: quotes, doubled quotes, embedded newlines).
+/// Reads CSV one record at a time (RFC 4180: quotes, doubled quotes, embedded newlines). A quote opens a quoted
+/// section only as the first character of a field; anywhere else it is text, so a stray one (an inch mark) cannot
+/// swallow the lines after it.
 struct CsvReader<'a> {
     it: std::iter::Peekable<std::str::Chars<'a>>,
 }
@@ -224,8 +226,10 @@ impl<'a> CsvReader<'a> {
         let mut row: Vec<String> = Vec::new();
         let mut cell = String::new();
         let (mut done, mut in_q, mut any) = (0usize, false, false);
+        let mut field_start = true;
         while let Some(c) = self.it.next() {
             any = true;
+            let first = std::mem::replace(&mut field_start, false);
             let mut text = None;
             if in_q {
                 if c != '"' {
@@ -238,8 +242,9 @@ impl<'a> CsvReader<'a> {
                 }
             } else {
                 match c {
-                    '"' => in_q = true,
+                    '"' if first => in_q = true,
                     ',' => {
+                        field_start = true;
                         if done < keep {
                             row.push(std::mem::take(&mut cell));
                         }
