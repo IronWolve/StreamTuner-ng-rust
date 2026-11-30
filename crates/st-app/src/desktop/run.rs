@@ -1,6 +1,6 @@
 //! Starting the program: the window, `--selftest` and the window check.
 
-use super::{keys, shutdown, traymenu, dialogwin, RootView};
+use super::{keys, shutdown, traymenu, RootView};
 use crate::bootstrap::{self, App};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -58,15 +58,21 @@ pub fn run(data: DataDir) -> ExitCode {
             // development: both tray cards, playing and stopped-and-muted, held open for a capture
             let _ = handle.update(cx, |_, window, cx| root.update(cx, |this, cx| this.open_tray_samples(window, cx)));
         }
-        cx.on_window_closed(|cx, _id| {
-            // the app ends with its main window: dialog windows alone do not keep it running
-            if cx.windows().iter().all(|w| dialogwin::is_dialog(cx, w.window_id())) {
+        let main_id = handle.window_id();
+        cx.on_window_closed(move |cx, id| {
+            // the app ends with its main window: dialog windows and tray popups alone do not keep it running
+            if should_quit_on_close(id, main_id) {
                 cx.quit();
             }
         })
         .detach();
     });
     ExitCode::SUCCESS
+}
+
+/// Whether closing `closed_id` ends the application: only the main window owns the process lifetime.
+fn should_quit_on_close(closed_id: WindowId, main_id: WindowId) -> bool {
+    closed_id == main_id
 }
 
 /// `--tray-menu-demo` (development): the tray menu opens once at start.

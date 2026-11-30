@@ -11,7 +11,7 @@ use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, OfflineReason, Status, ToolTip, Tray};
 use st_core::identity::{APP_ID, APP_NAME};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -27,8 +27,13 @@ pub(super) fn push(inbox: &Inbox, ev: UiEvent) {
 const ICON_SIZES: [u32; 5] = [16, 22, 24, 32, 48];
 /// How long to wait before looking for a tray host again after a failure.
 const RETRY_EVERY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// Backoff before respawning a tray handle after a disconnect or registration failure.
+const RESPAWN_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// The favourites submenu lists this many stations.
 const FAVORITES_SHOWN: usize = 25;
+
+/// Cached capability of the session's notification service: 0 unknown, 1 plain text, 2 body-markup.
+static MARKUP_CAP: AtomicU8 = AtomicU8::new(0);
 
 /// Menu text: an underscore would mark an access key, so a literal one is doubled.
 fn plain(s: &str) -> String {
@@ -40,19 +45,38 @@ fn pop_up_body(body: &str, reads_markup: bool) -> String {
     if reads_markup { markup_safe(body) } else { body.to_string() }
 }
 
+/// Whether the session's notification service interprets markup; cached after the first successful query.
+fn reads_markup() -> bool {
+    match MARKUP_CAP.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => match notify_rust::get_capabilities() {
+            Ok(all) => {
+                let supports = all.iter().any(|c| c == "body-markup");
+                MARKUP_CAP.store(if supports { 2 } else { 1 }, Ordering::Relaxed);
+                supports
+            }
+            Err(_) => true,
+        },
+    }
+}
+
 /// A pop-up on the calling thread. A service that reads markup in the text gets the text with the markup signs escaped.
 pub(super) fn pop_up_now(title: &str, body: &str) {
-    let reads_markup = notify_rust::get_capabilities().map_or(true, |all| all.iter().any(|c| c == "body-markup"));
-    show_pop_up(title, &pop_up_body(body, reads_markup));
+    let markup = reads_markup();
+    if !show_pop_up(title, &pop_up_body(body, markup)) {
+        // notification daemon may have gone away or restarted; re-check capabilities next time
+        MARKUP_CAP.store(0, Ordering::Relaxed);
+    }
 }
 
 fn pixmaps(key: &str, muted: bool) -> Vec<Icon> {
-    ICON_SIZES
-        .iter()
-        .map(|&px| {
-            let img = st_ui::trayicon::glyph_muted(key, px, muted);
+    st_ui::trayicon::glyph_muted_sizes(key, &ICON_SIZES, muted)
+        .into_iter()
+        .map(|img| {
+            let (width, height) = (img.width() as i32, img.height() as i32);
             // the protocol wants ARGB32, network byte order
-            Icon { width: px as i32, height: px as i32, data: img.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect() }
+            Icon { width, height, data: img.pixels().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect() }
         })
         .collect()
 }
@@ -122,10 +146,11 @@ impl Tray for StTray {
         ]
     }
 
-    // the host went away: nothing can bring the window back from the tray until it returns
-    fn watcher_offline(&self, _reason: OfflineReason) -> bool {
+    // the host went away: nothing can bring the window back from the tray until it returns.
+    // On a registration or bus error, stop the task so the worker respawns a clean connection after backoff.
+    fn watcher_offline(&self, reason: OfflineReason) -> bool {
         self.up.store(false, Ordering::Relaxed);
-        true
+        matches!(reason, OfflineReason::No)
     }
 
     fn watcher_online(&self) {
@@ -190,10 +215,10 @@ impl Platform {
         let _ = self.tx.send(Cmd::Tooltip(track.to_string()));
     }
 
-    /// A pop-up, off the calling thread.
+    /// A pop-up, on the bounded notification worker thread.
     pub fn notify(&self, title: &str, body: &str) {
         let (title, body) = (title.to_string(), body.to_string());
-        let _ = std::thread::Builder::new().name("notify".into()).spawn(move || pop_up_now(&title, &body));
+        let _ = super::dispatch_notify(Box::new(move || pop_up_now(&title, &body)));
     }
 
     pub fn set_favorites(&self, titles: &[FavoriteEntry]) {
@@ -221,64 +246,91 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
     let mut playback = Playback::default();
     let mut tray: Option<Handle<StTray>> = None;
     let mut retry_at = Instant::now();
+    let mut offline_since: Option<Instant> = None;
     loop {
         let first = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(c) => Some(c),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        let (mut icon_dirty, mut text_dirty, mut track_dirty, mut favs_dirty, mut muted_dirty, mut pb_dirty) = (false, false, false, false, false, false);
         for cmd in first.into_iter().chain(rx.try_iter()) {
             match cmd {
                 Cmd::Visible(v) => want.visible = v,
                 Cmd::Icon(k) => {
                     want.icon = k;
-                    let px = pixmaps(&want.icon, want.muted);
-                    if let Some(h) = &tray {
-                        h.update(|t| t.pixmaps = px);
-                    }
+                    icon_dirty = true;
                 }
                 Cmd::Text(s) => {
                     want.text = s;
-                    if let Some(h) = &tray {
-                        let s = want.text.clone();
-                        h.update(|t| t.text = s);
-                    }
+                    text_dirty = true;
                 }
                 Cmd::Tooltip(s) => {
                     want.track = s;
-                    if let Some(h) = &tray {
-                        let s = want.track.clone();
-                        h.update(|t| t.track = s);
-                    }
+                    track_dirty = true;
                 }
                 Cmd::Favorites(f) => {
                     want.favs = f;
-                    if let Some(h) = &tray {
-                        let f = want.favs.clone();
-                        h.update(|t| t.favs = f);
-                    }
+                    favs_dirty = true;
                 }
                 Cmd::Playback(pb) => {
-                    if let Some(m) = &media {
-                        m.set_playback(&pb);
-                    }
                     playback = pb;
+                    pb_dirty = true;
                 }
                 Cmd::Muted(on) => {
                     want.muted = on;
-                    let px = pixmaps(&want.icon, on);
-                    if let Some(h) = &tray {
-                        h.update(|t| {
-                            t.muted = on;
-                            t.pixmaps = px;
-                        });
-                    }
+                    icon_dirty = true;
+                    muted_dirty = true;
                 }
+            }
+        }
+        let mut update_failed = false;
+        let tray_dirty = icon_dirty || text_dirty || track_dirty || favs_dirty || muted_dirty;
+        if tray_dirty && want.visible {
+            if let Some(h) = &tray {
+                let px = icon_dirty.then(|| pixmaps(&want.icon, want.muted));
+                let text = text_dirty.then(|| want.text.clone());
+                let track = track_dirty.then(|| want.track.clone());
+                let favs = favs_dirty.then(|| want.favs.clone());
+                let muted = muted_dirty.then_some(want.muted);
+                if h.update(move |t| {
+                    if let Some(px) = px {
+                        t.pixmaps = px;
+                    }
+                    if let Some(text) = text {
+                        t.text = text;
+                    }
+                    if let Some(track) = track {
+                        t.track = track;
+                    }
+                    if let Some(favs) = favs {
+                        t.favs = favs;
+                    }
+                    if let Some(muted) = muted {
+                        t.muted = muted;
+                    }
+                })
+                .is_none()
+                {
+                    update_failed = true;
+                }
+            }
+        }
+        if pb_dirty {
+            if let Some(m) = &media {
+                m.set_playback(&playback);
             }
         }
         if media.as_ref().is_some_and(|m| m.is_closed()) {
             media = None;
             media_retry_at = Instant::now() + RETRY_EVERY;
+            // the session bus disconnected: tear down the tray handle too so it reconnects with the media service
+            if let Some(h) = tray.take() {
+                h.shutdown().wait();
+            }
+            up.store(false, Ordering::Relaxed);
+            offline_since = None;
+            retry_at = Instant::now() + RESPAWN_AFTER;
         }
         if media.is_none() && Instant::now() >= media_retry_at {
             media = mpris::Service::start(inbox.clone());
@@ -287,15 +339,26 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                 None => media_retry_at = Instant::now() + RETRY_EVERY,
             }
         }
-        if tray.as_ref().is_some_and(|h| h.is_closed()) {
-            tray = None;
+        let stuck_offline = if tray.is_some() && !up.load(Ordering::Relaxed) {
+            let since = *offline_since.get_or_insert_with(Instant::now);
+            since.elapsed() >= RETRY_EVERY
+        } else {
+            offline_since = None;
+            false
+        };
+        if update_failed || stuck_offline || tray.as_ref().is_some_and(|h| h.is_closed()) {
+            if let Some(h) = tray.take() {
+                h.shutdown().wait();
+            }
             up.store(false, Ordering::Relaxed);
-            retry_at = Instant::now() + Duration::from_secs(5);
+            offline_since = None;
+            retry_at = Instant::now() + RESPAWN_AFTER;
         }
         if !want.visible {
             if let Some(h) = tray.take() {
                 h.shutdown().wait();
                 up.store(false, Ordering::Relaxed);
+                offline_since = None;
             }
         } else if tray.is_none() && Instant::now() >= retry_at {
             let t = StTray { inbox: inbox.clone(), up: up.clone(), pixmaps: pixmaps(&want.icon, want.muted), text: want.text.clone(), track: want.track.clone(), favs: want.favs.clone(), muted: want.muted };
@@ -303,6 +366,7 @@ fn run(rx: Receiver<Cmd>, mut want: Wanted, inbox: Inbox, up: Arc<AtomicBool>) {
                 Ok(h) => {
                     tray = Some(h);
                     up.store(true, Ordering::Relaxed);
+                    offline_since = None;
                 }
                 Err(_) => retry_at = Instant::now() + RETRY_EVERY,
             }

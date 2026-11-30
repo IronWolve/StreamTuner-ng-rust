@@ -9,7 +9,7 @@ use image::RgbaImage;
 use st_core::Row;
 use st_net::CancelToken;
 use st_store::settings::Settings;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +20,10 @@ const ICON_BYTES_CAP: usize = 64 << 20;
 /// Longest side of a station icon kept for the table. Its cells paint it at 16 px, so this stays sharp on a dense
 /// screen without holding a 1024 px picture per row.
 const CELL_PX: u32 = 128;
+/// Longest side of a decoded sidebar service logo texture.
+const SERVICE_PX: u32 = 128;
+/// Longest side of a decoded art-box texture (2x dense-screen cap for the 140 px box).
+const ART_PX: u32 = 280;
 
 #[derive(Clone)]
 enum Slot {
@@ -27,6 +31,13 @@ enum Slot {
     InFlight,
     Retry(Instant),
     Miss,
+}
+
+#[derive(Clone, Copy)]
+enum ServiceSlot {
+    InFlight,
+    Ready,
+    Retry(Instant),
 }
 
 enum Done {
@@ -41,14 +52,14 @@ struct State {
     slots: HashMap<String, Slot>,
     order: VecDeque<String>,
     service: HashMap<String, Arc<RenderImage>>,
-    service_asked: HashSet<String>,
+    service_slots: HashMap<String, ServiceSlot>,
     current_service: String,
     mode: IconMode,
     cancel: CancelToken,
     /// Station-icon generation: advances when the feed changes or the cache is cleared, and drops station replies from before.
     epoch: u64,
     /// Service-logo generation: advances only when the cache is cleared. A feed switch must not drop a sidebar logo,
-    /// because its id stays in `service_asked` and is never requested again.
+    /// because its slot stays in `service_slots`.
     svc_epoch: u64,
     dirty: bool,
     clearing: usize,
@@ -87,21 +98,33 @@ fn image_bytes(i: &RenderImage) -> usize {
     i32::from(s.width).max(0) as usize * i32::from(s.height).max(0) as usize * 4
 }
 
-/// Shrink a picture so its longer side is at most `CELL_PX`, keeping the aspect ratio; a smaller one is left alone.
-fn fit_cell(img: RgbaImage) -> RgbaImage {
+/// Shrink a picture so its longer side is at most `max_side`, keeping the aspect ratio; a smaller one is left alone.
+fn fit_side(img: RgbaImage, max_side: u32) -> RgbaImage {
     let (w, h) = img.dimensions();
     let long = u64::from(w.max(h));
-    if long <= u64::from(CELL_PX) {
+    if long <= u64::from(max_side) {
         return img;
     }
-    let side = |v: u32| ((u64::from(v) * u64::from(CELL_PX) / long) as u32).max(1);
+    let side = |v: u32| ((u64::from(v) * u64::from(max_side) / long) as u32).max(1);
     image::imageops::resize(&img, side(w), side(h), FilterType::Triangle)
 }
 
+fn capped_image(bytes: &[u8], max_side: u32) -> Option<Arc<RenderImage>> {
+    st_ui::wallpaper::decode(bytes).map(|i| st_ui::wallpaper::to_render_image(fit_side(i, max_side)))
+}
+
 /// A station icon as a texture for the table cells: decoded, then shrunk to `CELL_PX`. The icon files on disk keep
-/// their size, and the art box and the service logos decode on their own paths.
+/// their size, and the art box and the service logos cap to their own display bounds.
 fn cell_image(bytes: &[u8]) -> Option<Arc<RenderImage>> {
-    st_ui::wallpaper::decode(bytes).map(|i| st_ui::wallpaper::to_render_image(fit_cell(i)))
+    capped_image(bytes, CELL_PX)
+}
+
+fn service_texture(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    capped_image(bytes, SERVICE_PX)
+}
+
+fn art_texture(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    capped_image(bytes, ART_PX)
 }
 
 /// A re-fetched icon: the table picture, and the stored file's own size as its header gives it.
@@ -132,7 +155,7 @@ impl IconManager {
                 slots: HashMap::new(),
                 order: VecDeque::new(),
                 service: HashMap::new(),
-                service_asked: HashSet::new(),
+                service_slots: HashMap::new(),
                 current_service: String::new(),
                 mode,
                 cancel: CancelToken::new(),
@@ -158,9 +181,40 @@ impl IconManager {
         self.pool.set_max_threads(n);
     }
 
-    pub fn refresh_mode(&self) {
+    /// Re-read the station icon mode setting; returns true only when the mode changed.
+    pub fn refresh_mode(&self) -> bool {
         let m = IconMode::from_setting(&self.settings.get_str("station_icon_mode", "small"));
-        self.st.lock().unwrap().mode = m;
+        let mut st = self.st.lock().unwrap();
+        if st.mode == m {
+            return false;
+        }
+        st.mode = m;
+        true
+    }
+
+    /// Whether any station icon or service logo has a pending retry deadline.
+    pub fn has_pending_retries(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.slots.values().any(|s| matches!(s, Slot::Retry(_)))
+            || st.service_slots.values().any(|s| matches!(s, ServiceSlot::Retry(_)))
+    }
+
+    /// Cancel in-flight icon work, drop queued jobs, and stop both worker pools.
+    pub fn shutdown(&self) {
+        if let Ok(mut st) = self.st.lock() {
+            st.cancel.cancel();
+            st.art_cancel.cancel();
+            st.cache_cancel.cancel();
+            st.art_wanted = None;
+            st.art_requested = false;
+            st.epoch += 1;
+            st.svc_epoch += 1;
+            st.art_revision += 1;
+        }
+        self.pool.discard_pending();
+        self.important.discard_pending();
+        self.pool.shutdown();
+        self.important.shutdown();
     }
 
     fn small(st: &State) -> bool {
@@ -294,12 +348,20 @@ impl IconManager {
         if st.clearing != 0 {
             return;
         }
+        let now = Instant::now();
         for (cid, home) in services {
-            if home.is_empty() || st.service_asked.contains(cid) {
+            if home.is_empty() {
                 continue;
             }
+            match st.service_slots.get(cid) {
+                Some(ServiceSlot::InFlight | ServiceSlot::Ready) => continue,
+                Some(ServiceSlot::Retry(at)) if now < *at => continue,
+                _ => {}
+            }
             if self.submit_service(&st, cid, home, false) {
-                st.service_asked.insert(cid.clone());
+                st.service_slots.insert(cid.clone(), ServiceSlot::InFlight);
+            } else {
+                st.service_slots.insert(cid.clone(), ServiceSlot::Retry(now + Duration::from_secs(2)));
             }
         }
     }
@@ -314,7 +376,7 @@ impl IconManager {
             if refresh {
                 store.forget_service_icon(&cid, &cancel);
             }
-            let img = store.service_icon(&cid, &home, small, Some(&cancel)).and_then(|p| std::fs::read(p).ok()).and_then(|b| st_ui::render_image_from_bytes(&b));
+            let img = store.service_icon(&cid, &home, small, Some(&cancel)).and_then(|p| std::fs::read(p).ok()).and_then(|b| service_texture(&b));
             let _ = tx.send(Done::Service { cid, epoch, img });
         }).is_ok()
     }
@@ -323,7 +385,7 @@ impl IconManager {
     pub fn refresh_service(&self, cid: &str, home: &str) {
         let mut st = self.st.lock().unwrap();
         if st.clearing == 0 && self.submit_service(&st, cid, home, true) {
-            st.service_asked.insert(cid.to_string());
+            st.service_slots.insert(cid.to_string(), ServiceSlot::InFlight);
         }
     }
 
@@ -365,7 +427,7 @@ impl IconManager {
             if cancel.is_cancelled() {
                 return;
             }
-            let img = store.best_station_icon(&row, small, false, Some(&cancel)).and_then(|p| std::fs::read(p).ok()).and_then(|b| st_ui::render_image_from_bytes(&b));
+            let img = store.best_station_icon(&row, small, false, Some(&cancel)).and_then(|p| std::fs::read(p).ok()).and_then(|b| art_texture(&b));
             let _ = tx.send(Done::Art { revision, token: row.url, img });
         }).is_ok();
     }
@@ -400,10 +462,16 @@ impl IconManager {
 
     /// A newly favourited station without an icon: stamp the derived icon's URL onto the saved favourite.
     pub fn derive_for_favorite(&self, row: &Row, bookmarks: st_store::lists::Bookmarks) {
+        let cancel = self.st.lock().unwrap().cache_cancel.clone();
         let (store, row) = (self.store.clone(), row.clone());
         let _ = self.important.submit(3, move || {
-            if let Some(url) = store.derive_favicon_url(&row, None) {
-                let _ = bookmarks.set_favicon(&row.url, &url);
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Some(url) = store.derive_favicon_url(&row, Some(&cancel)) {
+                if !cancel.is_cancelled() {
+                    let _ = bookmarks.set_favicon(&row.url, &url);
+                }
             }
         });
     }
@@ -425,11 +493,15 @@ impl IconManager {
         st.release.extend(service.into_values());
         st.bytes = 0;
         st.order.clear();
-        st.service_asked.clear();
+        st.service_slots.clear();
         st.dirty = true;
         drop(st);
         let n = self.store.clear();
-        self.st.lock().unwrap().clearing -= 1;
+        let mut st = self.st.lock().unwrap();
+        st.clearing -= 1;
+        if st.clearing == 0 {
+            st.dirty = true;
+        }
         n
     }
 
@@ -465,11 +537,17 @@ impl IconManager {
                 }
                 Done::Service { cid, epoch, img } => {
                     if epoch == st.svc_epoch {
-                        if let Some(i) = img {
-                            if let Some(old) = st.service.insert(cid, i) {
-                                st.release.push(old);
+                        match img {
+                            Some(i) => {
+                                st.service_slots.insert(cid.clone(), ServiceSlot::Ready);
+                                if let Some(old) = st.service.insert(cid, i) {
+                                    st.release.push(old);
+                                }
+                                out.repaint = true;
                             }
-                            out.repaint = true;
+                            None => {
+                                st.service_slots.insert(cid, ServiceSlot::Retry(Instant::now() + Duration::from_secs(60)));
+                            }
                         }
                     }
                 }
@@ -501,6 +579,12 @@ impl IconManager {
         }
         out.release = std::mem::take(&mut st.release);
         out
+    }
+}
+
+impl Drop for IconManager {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

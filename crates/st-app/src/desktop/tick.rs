@@ -9,7 +9,7 @@ use std::time::Duration;
 impl RootView {
     pub(super) fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.shut { return; }
-        self.ticks += 1;
+        self.ticks = self.ticks.wrapping_add(1);
         // hidden in the tray, or not presented: the 20-minute refresh waits until the window is back
         let shown = !self.window_hidden && window.is_visible();
         self.app.controller.set_window_visible(shown);
@@ -21,7 +21,7 @@ impl RootView {
             }
         }
         changed |= self.follow_settings(window, cx);
-        changed |= self.follow_list(window, cx);
+        changed |= self.follow_list(shown, window, cx);
         changed |= self.follow_icons(window, cx);
         self.update_viz(window, cx);
         for (title, body) in self.app.controller.take_notifications() {
@@ -52,8 +52,7 @@ impl RootView {
             self.reapply_appearance(cx);
             changed = true;
         }
-        if self.ticks % 25 == 0 {
-            self.app.controller.tick_1s();
+        if self.ticks % 25 == 0 && self.app.controller.tick_1s() {
             changed = true;
         }
         if self.app.controller.data_rev != self.data_rev_seen {
@@ -73,24 +72,26 @@ impl RootView {
     }
 
     /// Favorites, and the service and category on screen: the search box, the lists and the columns.
-    fn follow_list(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn follow_list(&mut self, shown: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
         // the table is drawn from a saved paint: it repaints only when told, and it paints its stars from the store. A change
         // made on a worker thread (an import) reaches no caller here, so the list the stars came from is compared
         let favs = self.app.controller.deps().bookmarks.favorites();
         if !Arc::ptr_eq(&favs, &self.favs_seen) {
+            self.tray_favs_cache = Self::favorites_for_tray(&favs);
             self.favs_seen = favs;
             self.table.update(cx, |_, cx| cx.notify());
         }
         // another service or category: the search box and its filter belonged to the list that was left
         let view = &self.app.controller.view;
         let moved = view.current_service != self.list_seen.0 || view.current_category != self.list_seen.1;
-        let replaced = view.categories != self.cats_seen;
+        let replaced = view.categories_rev != self.cats_rev_seen;
         if moved || replaced {
             let now = (view.current_service.clone(), view.current_category.clone());
             let was = std::mem::replace(&mut self.list_seen, now);
             if replaced {
-                self.cats_seen = view.categories.clone();
+                self.cats_rev_seen = view.categories_rev;
+                self.widest_category = widest_category_index(&view.categories);
             }
             self.show_selection(was.0 != self.list_seen.0, replaced);
             if left_the_list(&was, &self.list_seen) {
@@ -106,19 +107,27 @@ impl RootView {
             self.give_field_filters(cx);
             self.icons.set_current_service(self.extra_cid.as_deref().unwrap_or(""));
         }
-        let category = self.app.controller.view.current_category.clone();
-        if category != self.icon_category {
-            self.icon_category = category;
+        if self.app.controller.view.current_category.as_deref() != self.icon_category.as_deref() {
+            self.icon_category = self.app.controller.view.current_category.clone();
             self.icons.drop_pending();
         }
         if self.ticks % 25 == 1 {
-            self.icons.refresh_mode();
-            // a row's icon depends on the icon mode, the feed's icon switch and a retry time, all read as the row is painted
-            // and none of them an event: draw the table again once a second, as the status tick used to do for it
-            self.table.update(cx, |_, cx| cx.notify());
-            let host = self.app.controller.deps().host.clone();
-            let wanted: Vec<(String, String)> = self.app.controller.view.services.iter().filter(|s| s.id != "bookmarks" && s.id != "local").filter_map(|s| host.meta(&s.id).map(|m| (s.id.clone(), m.homepage))).collect();
-            if !self.app.isolated {
+            let mode_changed = self.icons.refresh_mode();
+            let pending_retries = self.icons.has_pending_retries();
+            if should_repaint_table_on_icon_tick(shown, mode_changed, pending_retries) {
+                self.table.update(cx, |_, cx| cx.notify());
+            }
+            if should_request_services_on_icon_tick(self.app.isolated, self.ticks, pending_retries) {
+                let host = self.app.controller.deps().host.clone();
+                let wanted: Vec<(String, String)> = self
+                    .app
+                    .controller
+                    .view
+                    .services
+                    .iter()
+                    .filter(|s| s.id != "bookmarks" && s.id != "local")
+                    .filter_map(|s| host.meta(&s.id).map(|m| (s.id.clone(), m.homepage)))
+                    .collect();
                 self.icons.request_services(&wanted);
             }
         }
@@ -128,9 +137,9 @@ impl RootView {
     /// The artwork, and the icons that arrived or were dropped.
     fn follow_icons(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        let playing_url = self.app.controller.view.playing.as_ref().map(|p| p.row.url.clone()).unwrap_or_default();
+        let playing_url = self.app.controller.view.playing.as_ref().map(|p| p.row.url.as_str()).unwrap_or("");
         if playing_url != self.art_url {
-            self.art_url = playing_url;
+            self.art_url = playing_url.to_string();
             match self.app.controller.view.playing.as_ref() {
                 Some(p) => self.icons.request_art(&p.row),
                 None => self.icons.clear_art(),
@@ -214,6 +223,21 @@ pub(super) type Shown = (Option<String>, Option<String>);
 /// the categories loaded stays.
 fn left_the_list(was: &Shown, now: &Shown) -> bool {
     was.0 != now.0 || (was.1.is_some() && was.1 != now.1)
+}
+
+/// Index of the longest category name by character count, cached whenever the category list changes.
+fn widest_category_index(categories: &[String]) -> Option<usize> {
+    categories.iter().enumerate().max_by_key(|(_, c)| c.chars().count()).map(|(i, _)| i)
+}
+
+/// The 1 s icon tick only repaints the table when the window is visible and icon state actually needs it.
+fn should_repaint_table_on_icon_tick(shown: bool, mode_changed: bool, has_pending_retries: bool) -> bool {
+    shown && (mode_changed || has_pending_retries)
+}
+
+/// Service logos are requested at start, during active retries, and periodically rather than every second forever.
+fn should_request_services_on_icon_tick(isolated: bool, ticks: u32, has_pending_retries: bool) -> bool {
+    !isolated && (ticks == 1 || ticks % 1500 == 1 || has_pending_retries)
 }
 
 #[cfg(test)]

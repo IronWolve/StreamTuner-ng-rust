@@ -87,7 +87,7 @@ pub(crate) fn menu_defs(me: &Me) -> Vec<(&'static str, char, MenuBuilder)> {
                 let ids: Vec<String> = theme_rows.iter().map(|(id, _)| id.clone()).collect();
                 let cur = mt.read(cx).theme_id.clone();
                 let cursor = ids.iter().position(|id| id == &cur).unwrap_or(0);
-                let menu_ent = cx.entity();
+                let menu_ent = cx.entity().downgrade();
                 mt.update(cx, |t, _| {
                     t.theme_ids = ids;
                     t.theme_cursor = cursor;

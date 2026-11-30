@@ -50,8 +50,9 @@ pub struct RootView {
     pub(super) data_rev_seen: u64,
     /// The service and category the search box belongs to; leaving them empties it.
     pub(super) list_seen: Shown,
-    /// The categories the list was last drawn with: a new set opens at the top, with the current one in view.
-    pub(super) cats_seen: Vec<String>,
+    /// The revision of the category list last drawn: a new set opens at the top, with the current one in view.
+    pub(super) cats_rev_seen: u64,
+    pub(super) widest_category: Option<usize>,
     pub(super) extra_cid: Option<String>,
     /// Whether the columns now applied are those of a list that mixes services.
     pub(super) mixed_seen: bool,
@@ -76,6 +77,7 @@ pub struct RootView {
     /// The window's own focus: shortcuts work from the first frame and after a menu or dialog closes.
     pub(crate) focus: FocusHandle,
     pub(crate) window_hidden: bool,
+    pub(super) was_maximized: bool,
     /// The rows revision of the last frame drawn (none before the first), and whether Options has drawn one: what the
     /// window check waits for.
     pub(crate) drawn: Option<u64>,
@@ -87,8 +89,14 @@ pub struct RootView {
     pub(super) art_url: String,
     /// The favourites list the table last drew its stars from (the store makes a new list for every change).
     pub(super) favs_seen: Arc<Vec<Row>>,
+    pub(super) tray_favs_cache: Vec<integration::FavoriteEntry>,
+    pub(super) theme_text_rgb: [u8; 3],
+    pub(super) show_album_art: bool,
+    pub(super) wallpaper_dim: i64,
+    pub(super) cached_fonts: Option<Vec<String>>,
+    pub(super) icons_clearing: bool,
     /// The open Theme submenu, the ids in its order, and the row the arrow keys are on.
-    pub(super) theme_menu: Option<Entity<PopupMenu>>,
+    pub(super) theme_menu: Option<WeakEntity<PopupMenu>>,
     pub(super) theme_ids: Vec<String>,
     pub(super) theme_cursor: usize,
     /// Owns the key hook. Dropping it would unregister the hook, so the field is kept and not read.
@@ -109,12 +117,25 @@ impl RootView {
         let table = Self::station_table(&app, &icons, cx);
         let search = Self::search_input(window, cx);
         let volume = Self::volume_slider(&app, cx);
-        // the poll loop: drains finished background work every 40 ms and runs the 1 s status tick
+        // the poll loop: drains finished background work every 40 ms and runs the 1 s status tick.
+        // bound directly to the main window handle so closing a dialog or a transient re-entrancy error never ends it.
+        let main_id = window.window_handle().window_id();
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_flag = closed.clone();
+        cx.on_window_closed(move |_, id| {
+            if id == main_id {
+                closed_flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+        })
+        .detach();
         cx.spawn_in(window, async move |this, cx| loop {
             cx.background_executor().timer(Duration::from_millis(40)).await;
-            if this.update_in(cx, |this, window, cx| this.tick(window, cx)).is_err() {
+            if closed.load(std::sync::atomic::Ordering::Acquire) || this.upgrade().is_none() {
                 break;
             }
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |this, cx| this.tick(window, cx));
+            });
         })
         .detach();
         let me = cx.entity();
@@ -129,6 +150,7 @@ impl RootView {
         };
         let font_px = app.controller.deps().settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
         let favs_seen = app.controller.deps().bookmarks.favorites();
+        let tray_favs_cache = Self::favorites_for_tray(&favs_seen);
         let theme_hook = me.clone();
         let theme_keys = cx.intercept_keystrokes(move |ev, window, cx| menus::on_theme_key(&theme_hook, ev, window, cx));
         let mut view = RootView {
@@ -159,7 +181,8 @@ impl RootView {
             win_bounds: Bounds::default(),
             data_rev_seen: 0,
             list_seen: (None, None),
-            cats_seen: Vec::new(),
+            cats_rev_seen: 0,
+            widest_category: None,
             extra_cid: None,
             mixed_seen: false,
             icon_category: None,
@@ -178,6 +201,7 @@ impl RootView {
             menu_focus: (0..6).map(|_| Default::default()).collect(),
             focus,
             window_hidden: false,
+            was_maximized: false,
             drawn: None,
             options_drawn: Default::default(),
             tray_menu: None,
@@ -185,6 +209,12 @@ impl RootView {
             sort_seen: 0,
             art_url: String::new(),
             favs_seen,
+            tray_favs_cache,
+            theme_text_rgb: [230, 230, 230],
+            show_album_art: true,
+            wallpaper_dim: 45,
+            cached_fonts: None,
+            icons_clearing: false,
             theme_menu: None,
             theme_ids: Vec::new(),
             theme_cursor: 0,

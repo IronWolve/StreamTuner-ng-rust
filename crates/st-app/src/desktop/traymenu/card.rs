@@ -15,6 +15,7 @@ pub(crate) struct TrayMenu {
     favs: Vec<FavoriteEntry>,
     origin: Point<Pixels>,
     sub: Option<AnyWindowHandle>,
+    hover_seq: u64,
     header: Header,
     scroll: ScrollHandle,
     /// The screen is too small for the rows: they scroll.
@@ -32,7 +33,7 @@ pub(crate) struct TrayMenu {
 
 impl TrayMenu {
     fn new(rows: Vec<Row>, favs: Vec<FavoriteEntry>, item_w: f32, window_w: f32, header: Header, origin: Point<Pixels>, look: Look, session: Rc<Session>, hold: bool, cx: &mut Context<Self>) -> TrayMenu {
-        let (panel, text) = (rgb_of(look.t.panel), rgb_of(look.t.text));
+        let (panel, text) = (rgb_of(look.t.panel_solid), rgb_of(look.t.text));
         let (title_px, row_px) = sizes(&look);
         let icons = rows
             .iter()
@@ -58,6 +59,7 @@ impl TrayMenu {
             favs,
             origin,
             sub: None,
+            hover_seq: 0,
             header,
             scroll: ScrollHandle::new(),
             scrolls: false,
@@ -77,10 +79,45 @@ impl TrayMenu {
         cx.defer(move |cx| session.close_all(cx));
     }
 
-    fn close_sub(&mut self, cx: &mut Context<Self>) {
+    fn cancel_sub_hover(&mut self) {
+        self.hover_seq = self.hover_seq.wrapping_add(1);
+    }
+
+    /// Delay opening the Favorites submenu briefly on hover so sweeping past it to Show or Quit never flashes it open.
+    fn schedule_sub(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sub.is_some() {
+            return;
+        }
+        self.hover_seq = self.hover_seq.wrapping_add(1);
+        let seq = self.hover_seq;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(120)).await;
+            let _ = cx.update(|window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.hover_seq == seq {
+                        this.open_sub(row, window, cx);
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn close_sub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(h) = self.sub.take() {
             self.session.windows.borrow_mut().retain(|w| *w != h);
-            let _ = h.update(cx, |_, window, _| window.remove_window());
+            let sub_active = h
+                .update(cx, |_, w, _| {
+                    let active = w.is_window_active();
+                    w.remove_window();
+                    active
+                })
+                .unwrap_or(false);
+            // if the submenu held activation (for example after scrolling it), hand activation cleanly back to this card
+            if sub_active && !window.is_window_active() {
+                window.activate_window();
+                window.focus(&self.focus, cx);
+            }
         }
     }
 
@@ -90,21 +127,19 @@ impl TrayMenu {
         }
         let rows = favorite_rows(&self.favs);
         let row_px = sizes(&self.look).1;
-        let item_w = submenu_width(&rows, window, &self.look, row_px);
-        let window_w = item_w + 2.0 * PAD_X + 2.0 * BORDER_W;
+        let want_item_w = submenu_width(&rows, window, &self.look, row_px);
+        let want_w = want_item_w + 2.0 * PAD_X + 2.0 * BORDER_W;
         let height = 2.0 * BORDER_W + 2.0 * PAD_Y + rows_h(&rows);
-        let size = size(px(window_w), px(height));
+        let size = size(px(want_w), px(height));
         let top = BORDER_W + PAD_Y + self.header.height + self.rows[..row].iter().map(row_h).sum::<f32>();
-        let want = point(self.origin.x + px(self.window_w - 1.0), self.origin.y + px(top));
-        let mut at = place(want, size, self.look.screen, cx);
-        // no room on the right: it goes to the left of the card
-        if at.origin.x < want.x {
-            at.origin.x = self.origin.x - at.size.width + px(1.0);
-        }
+        let at = place_submenu(self.origin, px(self.window_w), px(top), size, self.look.screen, cx);
+        let window_w = f32::from(at.size.width);
+        let item_w = (window_w - 2.0 * PAD_X - 2.0 * BORDER_W).max(0.0);
         let header = Header { lines: Vec::new(), subtitle: String::new(), info: String::new(), height: 0.0 };
         let (look, session, hold) = (self.look.clone(), self.session.clone(), self.hold);
         let scrolls = at.size.height < size.height;
-        let handle = open_popup(at, self.look.screen, cx, move |cx2| cx2.new(|cx| TrayMenu { scrolls, ..TrayMenu::new(rows, Vec::new(), item_w, window_w, header, at.origin, look, session, hold, cx) }));
+        // opened without taking activation so hovering Favorites never triggers the main card's focus-loss timer
+        let handle = open_popup(at, self.look.screen, false, cx, move |cx2| cx2.new(|cx| TrayMenu { scrolls, ..TrayMenu::new(rows, Vec::new(), item_w, window_w, header, at.origin, look, session, hold, cx) }));
         if let Some(h) = handle {
             self.sub = Some(h);
             self.session.add(h);
@@ -116,7 +151,10 @@ impl TrayMenu {
         let Row::Item { action, .. } = self.rows[i].clone() else { return };
         match action {
             Action::Disabled => {}
-            Action::Favorites => self.open_sub(i, window, cx),
+            Action::Favorites => {
+                self.cancel_sub_hover();
+                self.open_sub(i, window, cx);
+            }
             Action::Event(ev) => {
                 self.look.queue.lock().unwrap().push(ev);
                 self.close_all(cx);
@@ -126,7 +164,11 @@ impl TrayMenu {
 
     /// Focus left this window: when it has not gone to the other window of the menu a moment later, close the menu.
     fn on_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hold || window.is_window_active() {
+        if window.is_window_active() {
+            window.focus(&self.focus, cx);
+            return;
+        }
+        if self.hold {
             return;
         }
         let session = self.session.clone();
@@ -150,12 +192,12 @@ fn submenu_width(rows: &[Row], window: &Window, look: &Look, row_px: f32) -> f32
 }
 
 /// Open one borderless popup above the other windows. The window behind the rounded corners is clear.
-fn open_popup(bounds: Bounds<Pixels>, screen: Option<DisplayId>, cx: &mut App, build: impl FnOnce(&mut App) -> Entity<TrayMenu> + 'static) -> Option<AnyWindowHandle> {
+fn open_popup(bounds: Bounds<Pixels>, screen: Option<DisplayId>, activate: bool, cx: &mut App, build: impl FnOnce(&mut App) -> Entity<TrayMenu> + 'static) -> Option<AnyWindowHandle> {
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         display_id: screen,
         titlebar: None,
-        focus: true,
+        focus: activate,
         show: true,
         kind: WindowKind::PopUp,
         is_movable: false,
@@ -171,7 +213,10 @@ fn open_popup(bounds: Bounds<Pixels>, screen: Option<DisplayId>, cx: &mut App, b
             view.update(cx, |_, cx| {
                 cx.observe_window_activation(window, |this, window, cx| this.on_activation(window, cx)).detach();
             });
-            window.focus(&focus, cx);
+            if activate {
+                window.focus(&focus, cx);
+                window.activate_window();
+            }
             view
         })
         .ok()?;
@@ -204,7 +249,7 @@ pub(crate) fn open_main(window: &mut Window, cx: &mut App, facts: &TrayFacts, fa
     let session = Rc::new(Session::default());
     let (favs, s2, screen) = (favorites.to_vec(), session.clone(), look.screen);
     let scrolls = at.size.height < size.height;
-    if let Some(h) = open_popup(at, screen, cx, move |cx2| cx2.new(|cx| TrayMenu { scrolls, ..TrayMenu::new(rows, favs, item_w, window_w, header, at.origin, look, s2, hold, cx) })) {
+    if let Some(h) = open_popup(at, screen, true, cx, move |cx2| cx2.new(|cx| TrayMenu { scrolls, ..TrayMenu::new(rows, favs, item_w, window_w, header, at.origin, look, s2, hold, cx) })) {
         session.add(h);
     }
     session
@@ -275,10 +320,13 @@ impl Render for TrayMenu {
                         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                             if *hovered {
                                 if is_fav {
-                                    this.open_sub(i, window, cx);
+                                    this.schedule_sub(i, window, cx);
                                 } else {
-                                    this.close_sub(cx);
+                                    this.cancel_sub_hover();
+                                    this.close_sub(window, cx);
                                 }
+                            } else if is_fav {
+                                this.cancel_sub_hover();
                             }
                         }))
                         .on_click(cx.listener(move |this, _e, window, cx| this.activate(i, window, cx)))
@@ -296,7 +344,7 @@ impl Render for TrayMenu {
                 }
             }))
             .size_full()
-            .bg(t.panel)
+            .bg(t.panel_solid)
             .border_1()
             .border_color(self.edge)
             .rounded(px(RADIUS))

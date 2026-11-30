@@ -31,8 +31,8 @@ impl OptionsView {
         let r = self.root.read(cx);
         let mode = r.app.controller.deps().settings.get_str("station_icon_mode", "small");
         let mode = if ["off", "full", "small"].contains(&mode.as_str()) { mode } else { "small".to_string() };
-        let threads = r.app.controller.deps().settings.get_int("io_threads", 4).clamp(4, 20);
-        let buffer_secs = r.app.controller.deps().settings.get_int("stream_preroll_secs", st_player::DEFAULT_BUFFER_SECS as i64).clamp(0, st_player::MAX_BUFFER_SECS as i64);
+        let threads = self.threads_track.preview;
+        let buffer_secs = self.buffer_track.preview;
         let seg = |id: &'static str, label: &'static str, value: &'static str, cur: &str, cx: &mut Context<Self>| {
             Button::new(id).label(label).when(cur == value, |b| b.primary()).on_click(cx.listener(move |this, _e, _w, cx| {
                 this.root.update(cx, |r, _| r.put("station_icon_mode", Value::String(value.to_string())));
@@ -55,7 +55,9 @@ impl OptionsView {
     }
 
     fn maintenance(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let clearing = self.root.read(cx).app.controller.cache_clearing;
+        let r = self.root.read(cx);
+        let clearing = r.app.controller.cache_clearing;
+        let icons_clearing = r.icons_clearing;
         let (r1, r2) = (self.root.clone(), self.root.clone());
         div()
             .flex()
@@ -75,15 +77,33 @@ impl OptionsView {
                         });
                         cx.notify();
                     })))
-                    .child(Button::new("clr-icons").label("Clear icon cache").on_click(cx.listener(move |_this, _e, _w, cx| {
-                        let icons = r2.read(cx).icons.clone();
+                    .child(Button::new("clr-icons").label(if icons_clearing { "Clearing icon cache\u{2026}" } else { "Clear icon cache" }).disabled(icons_clearing).on_click(cx.listener(move |_this, _e, _w, cx| {
+                        let started = r2.update(cx, |r, cx| {
+                            if r.icons_clearing {
+                                return None;
+                            }
+                            r.icons_clearing = true;
+                            r.app.controller.data_msg = "Clearing icon cache\u{2026}".into();
+                            cx.notify();
+                            Some(r.icons.clone())
+                        });
+                        let Some(icons) = started else { return };
+                        let root_weak = r2.downgrade();
+                        cx.notify();
                         cx.spawn(async move |this, cx| {
                             let n = cx.background_executor().spawn(async move { icons.clear_all() }).await;
-                            let _ = this.update(cx, |this, cx| {
-                                this.set_data_msg(format!("Cleared {} icon-cache file(s).", st_core::compat::thousands(n as u64)), cx);
-                                this.refresh_usage(cx);
+                            let msg = format!("Cleared {} icon-cache file(s).", st_core::compat::thousands(n as u64));
+                            let _ = root_weak.update(cx, |r, cx| {
+                                r.icons_clearing = false;
+                                r.app.controller.data_msg = msg;
+                                cx.notify();
                             });
-                        }).detach();
+                            let _ = this.update(cx, |this, cx| {
+                                this.refresh_usage(cx);
+                                cx.notify();
+                            });
+                        })
+                        .detach();
                     }))),
             )
             .child(hint(t, "Cached station lists make relaunch instant; clearing just re-fetches them."))
@@ -122,13 +142,5 @@ impl OptionsView {
             )
             .child(hint(t, "Export saves your settings, favorites, history and local stations to one JSON file (listen keys excluded). Import merges a backup back in: your lists are kept and only new stations are added; the saved appearance, volume and column settings in the backup replace the current ones. A backup file made by the original app can be imported too, and a station list (CSV) is added to Favorites."))
             .child(div().text_color(t.dim).child(msg))
-    }
-
-    fn set_data_msg(&mut self, msg: String, cx: &mut Context<Self>) {
-        self.root.update(cx, |r, cx| {
-            r.app.controller.data_msg = msg;
-            cx.notify();
-        });
-        cx.notify();
     }
 }

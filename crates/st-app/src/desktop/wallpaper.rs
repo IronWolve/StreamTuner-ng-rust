@@ -45,16 +45,20 @@ impl WallpaperState {
             return;
         }
         let Some((key, spec, file)) = self.pending.take() else { return };
+        self.spawn_decode(key, move || match (file, spec.as_str()) {
+            (Some(p), _) => read_custom(&p),
+            (None, "synthwave") => Some(to_render_image(synthwave())),
+            (None, "vaporwave-1") => render_image_from_bytes(VAPORWAVE_1),
+            (None, "vaporwave-2") => render_image_from_bytes(VAPORWAVE_2),
+            _ => None,
+        });
+    }
+
+    fn spawn_decode(&mut self, key: String, decode_job: impl FnOnce() -> Option<Arc<RenderImage>> + Send + 'static) {
         self.loading = Some(key.clone());
         let tx = self.tx.clone();
         let job = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
-            let img = match (file, spec.as_str()) {
-                (Some(p), _) => read_custom(&p),
-                (None, "synthwave") => Some(to_render_image(synthwave())),
-                (None, "vaporwave-1") => render_image_from_bytes(VAPORWAVE_1),
-                (None, "vaporwave-2") => render_image_from_bytes(VAPORWAVE_2),
-                _ => None,
-            };
+            let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode_job)).ok().flatten();
             let _ = tx.send((key, img));
         });
         if job.is_err() {
@@ -66,10 +70,10 @@ impl WallpaperState {
 
 }
 
-/// A bare file name inside `themes/wallpapers/` or `themes/`; never an absolute path or one with a directory part, and
-/// never a link (a link dropped into the folder could lead anywhere).
+/// A bare file name inside `themes/wallpapers/` or `themes/`; never an absolute path, drive-relative path, or one with
+/// a directory part, and never a link (a link dropped into the folder could lead anywhere).
 fn resolve_file(themes: &std::path::Path, name: &str) -> Option<PathBuf> {
-    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." || std::path::Path::new(name).is_absolute() {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." || name.as_bytes().get(1) == Some(&b':') || std::path::Path::new(name).is_absolute() {
         return None;
     }
     [themes.join("wallpapers").join(name), themes.join(name)].into_iter().find(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
@@ -311,7 +315,7 @@ impl RootView {
     /// The picture and its dim overlay, drawn behind the central area. Dim alpha is `dim / 90 * 235`.
     pub(crate) fn wallpaper_layer(&self) -> Option<AnyElement> {
         let img = self.wp.image.clone()?;
-        let dim = self.app.controller.deps().settings.get_int("wallpaper_dim", 35).clamp(0, 90) as f32;
+        let dim = self.wallpaper_dim.clamp(0, 90) as f32;
         let alpha = ((dim / 90.0 * 235.0) as u32) as f32 / 255.0;
         Some(
             div()

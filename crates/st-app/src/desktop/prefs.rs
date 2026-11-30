@@ -61,7 +61,20 @@ fn source_title(row: &st_core::Row, titles: &std::collections::HashMap<String, S
 }
 
 impl RootView {
-    pub(crate) fn put(&self, key: &str, v: Value) {
+    pub(crate) fn put(&mut self, key: &str, v: Value) {
+        match key {
+            "show_album_art" => {
+                if let Some(on) = v.as_bool() {
+                    self.show_album_art = on;
+                }
+            }
+            "wallpaper_dim" => {
+                if let Some(dim) = v.as_i64() {
+                    self.wallpaper_dim = dim.clamp(0, 90);
+                }
+            }
+            _ => {}
+        }
         let _ = self.app.controller.deps().settings.set(key, v);
     }
 
@@ -78,6 +91,9 @@ impl RootView {
         let s = self.app.controller.deps().settings.clone();
         let t = st_theme::find(&self.themes, &s.get_str("theme", "dark"));
         self.theme_id = t.id.clone();
+        self.theme_text_rgb = t.text;
+        self.show_album_art = s.get_bool("show_album_art", true);
+        self.wallpaper_dim = s.get_int("wallpaper_dim", 35).clamp(0, 90);
         let fam = s.get_str("app_font_family", "");
         // with no configured family Windows uses its own interface font; elsewhere `apply_theme` puts back the toolkit's own family
         let fam = if fam.is_empty() || !st_theme::valid_font_family(&fam) { cfg!(windows).then(|| "Segoe UI".to_string()) } else { Some(fam) };
@@ -316,9 +332,7 @@ impl RootView {
             }
             Some(spec) => {
                 self.put("wallpaper_image", Value::String(spec.to_string()));
-                if !spec.is_empty() {
-                    self.put("wallpaper_enabled", Value::Bool(true));
-                }
+                self.put("wallpaper_enabled", Value::Bool(true));
                 let label = if spec.is_empty() { "Theme default".to_string() } else { Self::wallpaper_label(spec) };
                 self.app.controller.set_status(&format!("Wallpaper: {label}"), false, None);
             }
@@ -337,13 +351,17 @@ impl RootView {
                 return;
             }
             let dir: PathBuf = this.app.themes_dir.join("wallpapers");
-            match super::wallpaper::import_wallpaper(&path, &dir) {
-                Ok(name) => this.set_wallpaper(Some(&name), cx),
-                Err(e) => {
-                    this.app.controller.set_status(&format!("\u{26a0} {e}"), true, Some(6));
-                    cx.notify();
-                }
-            }
+            cx.spawn(async move |this, cx| {
+                let res = cx.background_executor().spawn(async move { super::wallpaper::import_wallpaper(&path, &dir) }).await;
+                let _ = this.update(cx, |this, cx| match res {
+                    Ok(name) => this.set_wallpaper(Some(&name), cx),
+                    Err(e) => {
+                        this.app.controller.set_status(&format!("\u{26a0} {e}"), true, Some(6));
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         });
     }
 }

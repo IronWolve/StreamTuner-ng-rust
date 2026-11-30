@@ -9,7 +9,8 @@ use super::{FavoriteEntry, MediaKey, Playback, UiEvent};
 use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use windows_sys::Win32::Foundation::{HWND, POINT};
@@ -30,8 +31,16 @@ pub struct Platform {
     tray: Option<TrayIcon>,
     look: Mutex<Look>,
     clicks: Mutex<ClickGate>,
+    tray_uid: Arc<AtomicU32>,
+    alive: Arc<AtomicBool>,
     _hotkeys: Option<GlobalHotKeyManager>,
     keys: HashMap<u32, MediaKey>,
+}
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+    }
 }
 
 fn icon(key: &str, muted: bool) -> Option<Icon> {
@@ -62,20 +71,35 @@ impl Platform {
                 }
             }
         }
-        Platform { tray, look: Mutex::new(look), clicks: Mutex::default(), _hotkeys: hotkeys, keys }
+        Platform {
+            tray,
+            look: Mutex::new(look),
+            clicks: Mutex::default(),
+            tray_uid: Arc::new(AtomicU32::new(0)),
+            alive: Arc::new(AtomicBool::new(true)),
+            _hotkeys: hotkeys,
+            keys,
+        }
     }
 
     fn look(&self) -> std::sync::MutexGuard<'_, Look> {
         self.look.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn repaint(&self) {
-        let look = self.look();
+    fn apply_icon(&self, key: &str, muted: bool) {
         let Some(t) = &self.tray else { return };
-        if let Some(i) = icon(&look.key, look.muted) {
-            let _ = t.set_icon(Some(i));
+        if let Some(i) = icon(key, muted) {
+            if t.set_icon(Some(i)).is_err() {
+                self.tray_uid.store(0, Ordering::Relaxed);
+            }
         }
-        let _ = t.set_tooltip(Some(tooltip(&look.track, look.muted)));
+    }
+
+    fn apply_tooltip(&self, track: &str, muted: bool) {
+        let Some(t) = &self.tray else { return };
+        if t.set_tooltip(Some(tooltip(track, muted))).is_err() {
+            self.tray_uid.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn has_tray(&self) -> bool {
@@ -90,18 +114,31 @@ impl Platform {
     }
 
     pub fn set_icon(&self, key: &str) {
-        self.look().key = key.to_string();
-        self.repaint();
+        let muted = {
+            let mut look = self.look();
+            look.key = key.to_string();
+            look.muted
+        };
+        self.apply_icon(key, muted);
     }
 
     pub fn set_muted(&self, on: bool) {
-        self.look().muted = on;
-        self.repaint();
+        let (key, track) = {
+            let mut look = self.look();
+            look.muted = on;
+            (look.key.clone(), look.track.clone())
+        };
+        self.apply_icon(&key, on);
+        self.apply_tooltip(&track, on);
     }
 
     pub fn set_tooltip(&self, track: &str) {
-        self.look().track = track.to_string();
-        self.repaint();
+        let muted = {
+            let mut look = self.look();
+            look.track = track.to_string();
+            look.muted
+        };
+        self.apply_tooltip(track, muted);
     }
 
     // the menu is drawn by the app from the window's own copy of these
@@ -109,28 +146,19 @@ impl Platform {
     pub fn set_favorites(&self, _titles: &[FavoriteEntry]) {}
     pub fn set_playback(&self, _pb: &Playback) {}
 
-    /// Show a pop-up: from the tray icon, or through the system's service while there is no icon to show it from.
+    /// Show a pop-up: from the tray icon on the bounded worker thread, or through the system's service while there is no
+    /// icon to show it from.
     pub fn notify(&self, title: &str, body: &str) {
         let from = pop_up_from(self.tray.is_some(), self.look().visible);
         let Some(tray) = self.tray.as_ref().filter(|_| from == PopUpFrom::TrayIcon) else {
             super::system_pop_up(title.to_string(), body.to_string());
             return;
         };
-        let (title, body) = pop_up_fields(title, body);
-        // SAFETY: the structure is plain data, and all zero is a valid value of it
-        let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
-        data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        data.hWnd = tray.window_handle() as HWND;
-        data.uFlags = NIF_INFO;
-        data.dwInfoFlags = NIIF_NONE | NIIF_RESPECT_QUIET_TIME;
-        data.szInfoTitle = title;
-        data.szInfo = body;
-        // The icon's number is not told to us. The window belongs to this one icon, so only its number is accepted.
-        let _ = (1..=32).any(|id| {
-            data.uID = id;
-            // SAFETY: a complete structure that names a window of this process
-            unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 }
-        });
+        let hwnd = tray.window_handle() as usize;
+        let uid = self.tray_uid.clone();
+        let alive = self.alive.clone();
+        let (title, body) = (title.to_string(), body.to_string());
+        let _ = super::dispatch_notify(Box::new(move || notify_tray_icon(hwnd, &uid, &alive, &title, &body)));
     }
 
     pub fn poll(&self) -> Vec<UiEvent> {
@@ -157,6 +185,49 @@ impl Platform {
             }
         }
         out
+    }
+}
+
+/// Show a tray-icon pop-up off the UI thread, caching the discovered icon id and falling back to the system's service
+/// if the shell rejects the request.
+fn notify_tray_icon(hwnd: usize, uid_cache: &AtomicU32, alive: &AtomicBool, title: &str, body: &str) {
+    if !alive.load(Ordering::Acquire) {
+        return;
+    }
+    let (title_w, body_w) = pop_up_fields(title, body);
+    // SAFETY: the structure is plain data, and all zero is a valid value of it
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd as HWND;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_NONE | NIIF_RESPECT_QUIET_TIME;
+    data.szInfoTitle = title_w;
+    data.szInfo = body_w;
+    let cached = uid_cache.load(Ordering::Relaxed);
+    let ok = if cached != 0 {
+        data.uID = cached;
+        // SAFETY: a complete structure that names a window of this process
+        let hit = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 };
+        if !hit {
+            uid_cache.store(0, Ordering::Relaxed);
+        }
+        hit
+    } else {
+        // The icon's number is not told to us; probe a small range once and cache on hit.
+        let mut found = false;
+        for id in 1..=8 {
+            data.uID = id;
+            // SAFETY: a complete structure that names a window of this process
+            if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) != 0 } {
+                uid_cache.store(id, Ordering::Relaxed);
+                found = true;
+                break;
+            }
+        }
+        found
+    };
+    if !ok && alive.load(Ordering::Acquire) {
+        super::pop_up_now(title, body);
     }
 }
 

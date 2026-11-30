@@ -5,6 +5,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 use st_core::Row;
 use st_ui::table::TableEvent;
+use std::sync::Arc;
 use std::time::Duration;
 
 impl RootView {
@@ -24,7 +25,12 @@ impl RootView {
         match ev {
             UiEvent::ToggleWindow => {
                 // the window's own state decides, not only our flag: a minimise from the title bar never touched the flag
-                self.window_hidden = integration::click_hides_window(self.window_hidden, window.is_visible());
+                let hide = integration::click_hides_window(self.window_hidden, window.is_visible());
+                if hide {
+                    self.was_maximized = matches!(window.window_bounds(), WindowBounds::Maximized(_));
+                    self.save_layout(window, cx);
+                }
+                self.window_hidden = hide;
                 integration::set_window_visible(window, !self.window_hidden);
             }
             UiEvent::ShowWindow => {
@@ -32,6 +38,11 @@ impl RootView {
                 integration::set_window_visible(window, true);
             }
             UiEvent::PlayStop | UiEvent::Media(MediaKey::PlayPause) => self.toggle_play(cx),
+            UiEvent::PlayLast => {
+                if self.app.controller.view.playing.is_none() {
+                    self.play_last_or_selected(cx);
+                }
+            }
             intent @ (UiEvent::Play | UiEvent::Pause) => match integration::explicit_act(&intent, self.app.controller.view.playing.is_some()) {
                 Some(integration::Act::Start) => self.play_selected_or_last(cx),
                 Some(integration::Act::Stop) => self.app.controller.stop(),
@@ -131,7 +142,16 @@ impl RootView {
 
     /// Play the selected row, or the last station that played, or say that nothing is selected.
     pub(crate) fn play_selected_or_last(&mut self, cx: &mut Context<Self>) {
-        if let Some(r) = self.table.read(cx).selected_row().or_else(|| self.last_row.clone()) {
+        if let Some(r) = pick_play_target(self.table.read(cx).selected_row(), self.last_row.clone(), false) {
+            self.app.controller.play(&r);
+        } else {
+            self.app.controller.set_status("Select a station to play", false, Some(4));
+        }
+    }
+
+    /// Play the last station that played, falling back to the selected row.
+    pub(crate) fn play_last_or_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(r) = pick_play_target(self.table.read(cx).selected_row(), self.last_row.clone(), true) {
             self.app.controller.play(&r);
         } else {
             self.app.controller.set_status("Select a station to play", false, Some(4));
@@ -190,20 +210,26 @@ impl RootView {
         cx.notify();
     }
 
+    pub(super) fn favorites_for_tray(favs: &[Row]) -> Vec<integration::FavoriteEntry> {
+        favs.iter().take(25).map(|row| integration::FavoriteEntry { title: row.title.clone(), url: row.url.clone() }).collect()
+    }
+
     pub(super) fn tray_favorites(&self) -> Vec<integration::FavoriteEntry> {
-        self.app.controller.deps().bookmarks.favorites().iter().take(25).map(|row| {
-            integration::FavoriteEntry { title: row.title.clone(), url: row.url.clone() }
-        }).collect()
+        let favs = self.app.controller.deps().bookmarks.favorites();
+        if Arc::ptr_eq(&favs, &self.favs_seen) {
+            self.tray_favs_cache.clone()
+        } else {
+            Self::favorites_for_tray(&favs)
+        }
     }
 
     /// The tray icon, its tooltip and the media-player line. Cheap when nothing changed.
     pub(super) fn sync_integration(&mut self) {
         let s = self.app.controller.deps().settings.clone();
-        let favs = self.tray_favorites();
-        let np = if self.app.controller.view.playing.is_some() { self.app.controller.view.player_text.clone() } else { "Stopped".to_string() };
+        let np = if self.app.controller.view.playing.is_some() { self.app.controller.tray_now_playing() } else { "Stopped".to_string() };
         // the tooltip and the media player name the announced song only, with any credential in it hidden
         let song = if self.app.controller.view.playing.is_some() { self.app.controller.shown_track_title() } else { String::new() };
-        self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &song, &favs, self.app.controller.view.muted);
+        self.integration.sync(s.get_bool("tray_enabled", true), &s.get_str("tray_icon", "note"), &np, &song, &self.tray_favs_cache, self.app.controller.view.muted);
         let playing = self.app.controller.view.playing.as_ref();
         self.integration.set_playback(integration::Playback {
             playing: playing.is_some(),
@@ -212,6 +238,12 @@ impl RootView {
             volume: self.app.controller.view.volume,
         });
     }
+}
+
+/// Pick which station to start: `prefer_last` tries `last` first ("Play last station"),
+/// otherwise the table selection first ("Play").
+fn pick_play_target(selected: Option<Row>, last: Option<Row>, prefer_last: bool) -> Option<Row> {
+    if prefer_last { last.or(selected) } else { selected.or(last) }
 }
 
 /// What the status bar says when a station is clicked: `{title}  ·  {bitrate}k {codec}  ·  {url}`, the bitrate part only

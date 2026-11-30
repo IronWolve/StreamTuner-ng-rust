@@ -68,26 +68,44 @@ pub(super) fn text_width(window: &Window, look: &Look, text: &str, size: f32) ->
     f32::from(window.text_system().shape_line(SharedString::from(text.to_string()), px(size), &[run], None).width)
 }
 
-fn fit_ellipsis(window: &Window, look: &Look, text: &str, width: f32, size: f32) -> String {
-    let ell = "\u{2026}";
-    if text_width(window, look, text, size) <= width {
+pub(super) fn fit_ellipsis_by(text: &str, width: f32, force_ellipsis: bool, mut measure: impl FnMut(&str) -> f32) -> String {
+    const ELL: &str = "\u{2026}";
+    if !force_ellipsis && measure(text) <= width {
         return text.to_string();
     }
-    let mut chars: Vec<char> = text.chars().collect();
-    while !chars.is_empty() {
-        chars.pop();
-        let s: String = chars.iter().collect();
-        if text_width(window, look, &format!("{s}{ell}"), size) <= width {
-            return format!("{s}{ell}");
+    // byte offsets at every UTF-8 character boundary plus the end of `text`
+    let bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).chain(std::iter::once(text.len())).collect();
+    let (mut lo, mut hi) = (0usize, if force_ellipsis { bounds.len() - 1 } else { bounds.len().saturating_sub(2) });
+    let mut best: Option<usize> = None;
+    let mut buf = String::with_capacity(text.len() + ELL.len());
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        buf.clear();
+        buf.push_str(&text[..bounds[mid]]);
+        buf.push_str(ELL);
+        if measure(&buf) <= width {
+            best = Some(mid);
+            if mid == hi {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
         }
     }
-    ell.to_string()
+    match best {
+        Some(idx) => format!("{}{ELL}", text[..bounds[idx]].trim_end()),
+        None => ELL.to_string(),
+    }
 }
 
-/// At most `max_lines` lines, broken on words. The last line ends in … when something did not fit.
-pub(super) fn wrap_lines(window: &Window, look: &Look, text: &str, width: f32, size: f32, max_lines: usize) -> Vec<String> {
+/// Word-wrap `text` into at most `max_lines` lines using `measure`; the last line ends in … whenever anything did not fit.
+pub(super) fn wrap_lines_by(text: &str, width: f32, max_lines: usize, mut measure: impl FnMut(&str) -> f32) -> Vec<String> {
     let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
+    if words.is_empty() || max_lines == 0 {
         return Vec::new();
     }
     let mut lines = Vec::new();
@@ -98,7 +116,7 @@ pub(super) fn wrap_lines(window: &Window, look: &Look, text: &str, width: f32, s
         i += 1;
         while i < words.len() {
             let trial = format!("{cur} {}", words[i]);
-            if text_width(window, look, &trial, size) <= width {
+            if measure(&trial) <= width {
                 cur = trial;
                 i += 1;
             } else {
@@ -106,14 +124,19 @@ pub(super) fn wrap_lines(window: &Window, look: &Look, text: &str, width: f32, s
             }
         }
         if last && i < words.len() {
-            cur = fit_ellipsis(window, look, &cur, width, size);
+            cur = fit_ellipsis_by(&cur, width, true, &mut measure);
             i = words.len();
-        } else if text_width(window, look, &cur, size) > width {
-            cur = fit_ellipsis(window, look, &cur, width, size);
+        } else if measure(&cur) > width {
+            cur = fit_ellipsis_by(&cur, width, false, &mut measure);
         }
         lines.push(cur);
     }
     lines
+}
+
+/// At most `max_lines` lines, broken on words. The last line ends in … when something did not fit.
+pub(super) fn wrap_lines(window: &Window, look: &Look, text: &str, width: f32, size: f32, max_lines: usize) -> Vec<String> {
+    wrap_lines_by(text, width, max_lines, |s| text_width(window, look, s, size))
 }
 
 pub(super) fn sizes(look: &Look) -> (f32, f32) {
@@ -153,15 +176,40 @@ pub(super) fn fit_popup(anchor: Point<Pixels>, want: Size<Pixels>, area: Bounds<
     Bounds { origin, size }
 }
 
-/// `fit_popup` on the screen that was clicked.
-pub(super) fn place(anchor: Point<Pixels>, size: Size<Pixels>, screen: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
+/// Where a submenu of `want_size` goes beside a card at `card_origin` (`card_w` wide) on `area`: to the right of the
+/// card when it fits, else to the left, always clamped inside `area`.
+pub(super) fn fit_submenu(card_origin: Point<Pixels>, card_w: Pixels, row_top: Pixels, want_size: Size<Pixels>, area: Bounds<Pixels>) -> Bounds<Pixels> {
+    let want = point(card_origin.x + card_w - px(1.0), card_origin.y + row_top);
+    let mut at = fit_popup(want, want_size, area);
+    // no room on the right: it goes to the left of the card, still clamped to the usable area
+    if at.origin.x < want.x {
+        let right = area.origin.x + area.size.width;
+        at.origin.x = (card_origin.x - at.size.width + px(1.0)).max(area.origin.x).min(right - at.size.width);
+    }
+    at
+}
+
+fn visible_area(anchor: Point<Pixels>, screen: Option<DisplayId>, cx: &App) -> Option<Bounds<Pixels>> {
     let all = cx.displays();
     let found = screen
         .and_then(|id| all.iter().find(|d| d.id() == id).cloned())
         .or_else(|| all.iter().find(|d| d.bounds().contains(&anchor)).cloned())
         .or_else(|| cx.primary_display());
-    match found {
-        Some(d) => fit_popup(anchor, size, d.visible_bounds()),
+    found.map(|d| d.visible_bounds())
+}
+
+/// `fit_popup` on the screen that was clicked.
+pub(super) fn place(anchor: Point<Pixels>, size: Size<Pixels>, screen: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
+    match visible_area(anchor, screen, cx) {
+        Some(area) => fit_popup(anchor, size, area),
         None => Bounds { origin: anchor, size },
+    }
+}
+
+/// `fit_submenu` on the screen that was clicked.
+pub(super) fn place_submenu(card_origin: Point<Pixels>, card_w: Pixels, row_top: Pixels, size: Size<Pixels>, screen: Option<DisplayId>, cx: &App) -> Bounds<Pixels> {
+    match visible_area(card_origin, screen, cx) {
+        Some(area) => fit_submenu(card_origin, card_w, row_top, size, area),
+        None => Bounds { origin: point(card_origin.x + card_w - px(1.0), card_origin.y + row_top), size },
     }
 }

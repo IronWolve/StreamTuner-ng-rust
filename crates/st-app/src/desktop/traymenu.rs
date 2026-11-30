@@ -111,7 +111,7 @@ fn main_rows(facts: &TrayFacts) -> Vec<Row> {
     let transport = if facts.playing {
         item(Some(MenuIcon::Stop), "Stop", Action::Event(UiEvent::Stop), Tone::Text, true)
     } else if facts.can_resume {
-        item(Some(MenuIcon::Play), "Play last station", Action::Event(UiEvent::Play), Tone::Text, false)
+        item(Some(MenuIcon::Play), "Play last station", Action::Event(UiEvent::PlayLast), Tone::Text, false)
     } else {
         item(Some(MenuIcon::Play), "Play", Action::Event(UiEvent::Play), Tone::Text, false)
     };

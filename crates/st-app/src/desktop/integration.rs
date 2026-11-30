@@ -55,6 +55,8 @@ pub(crate) enum UiEvent {
     /// never a toggle, so a second Play (or one that follows a click on the Play button) cannot stop what the first started.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Play,
+    /// The tray card's "Play last station": resume the last played station directly (falling back to the selected row).
+    PlayLast,
     /// A media player's explicit Pause: stop a station that plays or connects, do nothing when stopped.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Pause,
@@ -123,20 +125,58 @@ mod sys {
     }
 }
 
-/// An OS pop-up for five seconds, handed to the system's notification service off the calling thread.
+type NotifyTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Single bounded worker thread for OS pop-ups: a stalled notification daemon drops excess pop-ups
+/// instead of spawning unbounded threads and sockets.
+struct NotifyQueue {
+    tx: Option<std::sync::mpsc::SyncSender<NotifyTask>>,
+}
+
+impl NotifyQueue {
+    fn start(cap: usize) -> NotifyQueue {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<NotifyTask>(cap);
+        let ok = std::thread::Builder::new()
+            .name("notify".into())
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            })
+            .is_ok();
+        NotifyQueue { tx: ok.then_some(tx) }
+    }
+
+    fn send(&self, task: NotifyTask) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.try_send(task).is_ok())
+    }
+}
+
+fn dispatch_notify(job: NotifyTask) -> bool {
+    static WORKER: std::sync::OnceLock<NotifyQueue> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| NotifyQueue::start(4)).send(job)
+}
+
+/// An OS pop-up for five seconds, handed to the system's notification service on the bounded worker thread.
 #[cfg(not(target_os = "linux"))]
 fn system_pop_up(title: String, body: String) {
-    let _ = std::thread::Builder::new().name("notify".into()).spawn(move || pop_up_now(&title, &body));
+    let _ = dispatch_notify(Box::new(move || pop_up_now(&title, &body)));
 }
 
 /// The same pop-up, on the calling thread.
 #[cfg(not(target_os = "linux"))]
 fn pop_up_now(title: &str, body: &str) {
-    show_pop_up(title, body);
+    let _ = show_pop_up(title, body);
 }
 
-fn show_pop_up(title: &str, body: &str) {
-    let _ = notify_rust::Notification::new().appname(st_core::identity::APP_NAME).summary(title).body(body).timeout(notify_rust::Timeout::Milliseconds(5000)).show();
+fn show_pop_up(title: &str, body: &str) -> bool {
+    notify_rust::Notification::new()
+        .appname(st_core::identity::APP_NAME)
+        .summary(title)
+        .body(body)
+        .timeout(notify_rust::Timeout::Milliseconds(5000))
+        .show()
+        .is_ok()
 }
 
 /// A failure to start, shown as a pop-up too when no console reads the message: opened from a menu or a file manager
@@ -282,6 +322,9 @@ pub(crate) fn set_window_visible(window: &gpui_kit::Window, visible: bool) {
     let RawWindowHandle::Win32(w) = h.as_raw() else { return };
     // SAFETY: the handle belongs to this live window
     unsafe { windows::show_window(w.hwnd.get() as windows_sys::Win32::Foundation::HWND, visible) }
+    if visible {
+        window.activate_window();
+    }
 }
 
 /// The monitor a physical screen point is on (its number and scale); `None` where the toolkit's own scale serves.

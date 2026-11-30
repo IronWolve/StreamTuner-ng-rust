@@ -180,6 +180,25 @@ fn palette_item(name: &str, th: &st_theme::Theme, checked: bool, me: &Me, id: St
     })
 }
 
+/// Clear `slot` only if it still holds the entry whose id matches `expected`.
+fn clear_matching_slot<T, K: PartialEq>(slot: &std::cell::RefCell<Option<T>>, expected: K, id_of: impl FnOnce(&T) -> K) -> bool {
+    let mut cur = slot.borrow_mut();
+    if cur.as_ref().is_some_and(|m| id_of(m) == expected) {
+        *cur = None;
+        true
+    } else {
+        false
+    }
+}
+
+/// Whether a menu dismissal should restore focus to the main window (false once focus already moved elsewhere).
+fn should_restore_window_focus<K: PartialEq>(focused: Option<&K>, dismissed: Option<&K>, dismissed_contains_focused: bool) -> bool {
+    match focused {
+        None => true,
+        Some(cur) => dismissed.is_some_and(|fh| fh == cur || dismissed_contains_focused),
+    }
+}
+
 /// Open menu `i` (click, hover while another is open, Alt+letter, F10). Not called from inside an update of the root view:
 /// the menu's builder reads it.
 pub(crate) fn open_menu(me: &Me, i: usize, window: &mut Window, cx: &mut App) {
@@ -193,19 +212,23 @@ pub(crate) fn open_menu(me: &Me, i: usize, window: &mut Window, cx: &mut App) {
                 *s.borrow_mut() = None;
             }
         }
+        t.theme_menu = None;
         t.open_menu = Some(i);
         cx.notify();
     });
     let menu = PopupMenu::build(window, cx, move |m, w, c| builder(m, w, c));
-    menu.focus_handle(cx).focus(window, cx);
+    let menu_id = menu.entity_id();
+    let menu_focus = menu.focus_handle(cx);
+    menu_focus.focus(window, cx);
     let (me2, slot2) = (me.clone(), slot.clone());
     window
         .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
-            focus_window(&me2, window, cx);
-            *slot2.borrow_mut() = None;
+            focus_window(&me2, Some(menu_focus.clone()), window, cx);
+            clear_matching_slot(&slot2, menu_id, |m| m.entity_id());
             me2.update(cx, |t, cx| {
                 if t.open_menu == Some(i) {
                     t.open_menu = None;
+                    t.theme_menu = None;
                 }
                 cx.notify();
             });
@@ -216,21 +239,27 @@ pub(crate) fn open_menu(me: &Me, i: usize, window: &mut Window, cx: &mut App) {
     me.update(cx, |_, cx| cx.notify());
 }
 
-/// Closing a menu gives the keyboard back to the window, after the popover has finished closing.
-fn focus_window(me: &Me, window: &mut Window, cx: &mut App) {
+/// Closing a menu gives the keyboard back to the window, unless focus already moved to another control.
+fn focus_window(me: &Me, dismissed: Option<FocusHandle>, window: &mut Window, cx: &mut App) {
     let me = me.clone();
     window.defer(cx, move |w, cx| {
-        let f = me.read(cx).focus.clone();
-        w.focus(&f, cx);
+        let focused = w.focused(cx);
+        let contains = dismissed.as_ref().is_some_and(|fh| fh.contains_focused(w, cx));
+        if should_restore_window_focus(focused.as_ref(), dismissed.as_ref(), contains) {
+            let f = me.read(cx).focus.clone();
+            w.focus(&f, cx);
+        }
     });
 }
 
 fn close_menu(me: &Me, i: usize, window: &mut Window, cx: &mut App) {
-    focus_window(me, window, cx);
+    let dismissed = me.read(cx).menu_slots[i].borrow().as_ref().map(|m| m.focus_handle(cx));
+    focus_window(me, dismissed, window, cx);
     me.update(cx, |t, cx| {
         *t.menu_slots[i].borrow_mut() = None;
         if t.open_menu == Some(i) {
             t.open_menu = None;
+            t.theme_menu = None;
         }
         cx.notify();
     });
@@ -291,7 +320,10 @@ impl RootView {
 
     /// Up or Down applies the theme the highlight moves onto. Enter closes the menu on the theme already applied.
     fn theme_key(&mut self, dir: isize, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(menu) = self.theme_menu.clone() else { return false };
+        let Some(menu) = self.theme_menu.as_ref().and_then(WeakEntity::upgrade) else {
+            self.theme_menu = None;
+            return false;
+        };
         if !menu.read(cx).focus_handle(cx).is_focused(window) {
             return false;
         }
@@ -318,11 +350,15 @@ impl RootView {
     /// Close one top menu. Used from inside an update of this view, so it does not update the view again.
     fn close_named_menu(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.menu_defs.iter().position(|(label, _, _)| *label == name) else { return };
+        let dismissed = self.menu_slots[i].borrow().as_ref().map(|m| m.focus_handle(cx));
         let me = cx.entity();
-        focus_window(&me, window, cx);
+        focus_window(&me, dismissed, window, cx);
         *self.menu_slots[i].borrow_mut() = None;
         if self.open_menu == Some(i) {
             self.open_menu = None;
+        }
+        if name == "View" || self.open_menu.is_none() {
+            self.theme_menu = None;
         }
         cx.notify();
     }

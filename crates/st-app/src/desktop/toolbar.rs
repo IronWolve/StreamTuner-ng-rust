@@ -42,12 +42,13 @@ impl RootView {
     }
 
     fn favorite_button(&mut self, t: &st_ui::Tokens, window: &mut Window, cx: &mut Context<Self>) -> Button {
-        // asked once: the button needs both whether a row is selected and whether it is a favorite
-        let selected = self.table.read(cx).selected_row();
-        let fav_state = selected.as_ref().is_some_and(|r| self.app.controller.is_favorite(&r.url));
+        // asked once without cloning the row: the button needs whether an acting row is selected and whether it is a favorite
+        let (disabled, fav_state) = match self.table.read(cx).selected_acting_url() {
+            Some(url) => (false, self.app.controller.is_favorite(url)),
+            None => (true, false),
+        };
         // The button stays a normal button. Only the star changes: an outline until the station is a favourite, then a filled gold star.
-        let disabled = selected.is_none();
-        let text_rgb = self.themes.iter().find(|th| th.id == self.theme_id).map(|th| th.text).unwrap_or([0, 0, 0]);
+        let text_rgb = self.theme_text_rgb;
         let (ink, alpha) = if fav_state { (st_ui::menuicons::favourite_gold(t.dark), 255) } else { (text_rgb, if disabled { 80 } else { 190 }) };
         let ratio = window.scale_factor();
         let key = FavoriteStar { filled: fav_state, ink, alpha, pixels: ((16.0 * ratio).round() as u32).max(1) };

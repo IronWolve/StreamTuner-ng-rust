@@ -103,7 +103,21 @@ async fn drive(cx: &mut AsyncApp, window: AnyWindowHandle, view: Entity<RootView
     cx.update(|cx| window.update(cx, |_, window, cx| view.update(cx, |this, cx| this.options_dialog(window, cx))))
         .map_err(|e| format!("Options could not be opened: {e}"))?;
     let v = view.clone();
-    until(cx, "a frame of the Options window", move |cx| v.read(cx).options_drawn.get().then_some(())).await
+    until(cx, "a frame of the Options window", move |cx| v.read(cx).options_drawn.get().then_some(())).await?;
+    // Close Options and confirm the main window's 40 ms poll loop keeps running afterward.
+    cx.update(|cx| {
+        for w in cx.windows() {
+            if w != window {
+                let _ = w.update(cx, |_, w, _| w.remove_window());
+            }
+        }
+    });
+    let after_close = cx.update(|cx| view.read(cx).ticks);
+    let v = view.clone();
+    until(cx, "the poll loop to keep ticking after Options closes", move |cx| {
+        (v.read(cx).ticks >= after_close.saturating_add(3)).then_some(())
+    })
+    .await
 }
 
 /// Build the application on the scratch folder, run the steps above and quit.
@@ -132,9 +146,16 @@ pub(super) fn gui_smoke(scratch: &std::path::Path) -> Result<(), String> {
         *out.lock().unwrap() = Err("the window closed before the check ended".into());
         let out = out.clone();
         cx.spawn(async move |cx| {
-            let done = drive(cx, handle.into(), view).await;
+            let done = drive(cx, handle.into(), view.clone()).await;
             *out.lock().unwrap() = done;
-            cx.update(|cx| cx.quit());
+            cx.update(|cx| {
+                view.update(cx, |this, _| {
+                    this.shut = true;
+                    this.icons.shutdown();
+                    this.app.controller.shutdown();
+                });
+                cx.quit();
+            });
         })
         .detach();
     });
