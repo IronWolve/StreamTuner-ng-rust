@@ -32,7 +32,7 @@ pub struct LocalProvider(pub LocalStations);
 impl Provider for LocalProvider {
     fn meta(&self) -> ProviderMeta {
         let mut m = ProviderMeta::new(LOCAL, "Local");
-        m.description = "Stations you added yourself.".into();
+        m.description = "Your own added streams.".into();
         m.priority = Priority::Core;
         m.icon_emoji = Some("\u{1F4C1}".into());
         m
@@ -44,3 +44,6 @@ impl Provider for LocalProvider {
         Ok(self.0.list(search))
     }
 }
+
+#[cfg(test)]
+include!("list_providers.tests.rs");
