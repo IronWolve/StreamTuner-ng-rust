@@ -1,3 +1,6 @@
+# Pinned on purpose, not the newest release: this is the version the build and the tests are verified with, and the
+# one kept inside the project for offline builds. Move it only after a newer version is installed there and a full
+# release build and the test run pass with it, on every platform that is shipped.
 [toolchain]
 channel = "1.95.0"
 profile = "minimal"
