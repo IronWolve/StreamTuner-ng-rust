@@ -99,6 +99,7 @@
 !/crates/st-host/src/testing.rs
 !/crates/st-host/src/util.rs
 !/crates/st-net/Cargo.toml
+!/crates/st-net/src/dns.rs
 !/crates/st-net/src/gate.rs
 !/crates/st-net/src/lib.rs
 !/crates/st-net/src/prio.rs
