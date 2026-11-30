@@ -37,6 +37,8 @@ mod traymenu;
 mod viz_ui;
 mod wallpaper;
 
+#[cfg(not(windows))]
+pub use integration::show_failed_start;
 pub use root::RootView;
 pub use run::{run, selftest, set_tray_menu_demo};
 pub(crate) use search::MatchReport;

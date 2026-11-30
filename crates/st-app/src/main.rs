@@ -16,6 +16,14 @@ fn fail(text: &str, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// A failure to start once the command line is understood. Outside Windows, where the message box does it, a start
+/// without a terminal also shows a pop-up.
+fn fail_start(text: &str, code: u8) -> ExitCode {
+    #[cfg(not(windows))]
+    st_app::desktop::show_failed_start(text, std::io::IsTerminal::is_terminal(&std::io::stderr()));
+    fail(text, code)
+}
+
 #[cfg(windows)]
 mod winio {
     use std::os::windows::io::AsRawHandle as _;
@@ -79,7 +87,7 @@ fn main() -> ExitCode {
     let exe = std::env::current_exe().and_then(|p| p.canonicalize()).map(paths::plain_path).unwrap_or_else(|_| PathBuf::from("."));
     let loc = match paths::resolve(options.data.as_deref(), &exe, &Env::from_process(), Platform::current()) {
         Ok(l) => l,
-        Err(e) => return fail(&e.to_string(), e.exit_code() as u8),
+        Err(e) => return fail_start(&e.to_string(), e.exit_code() as u8),
     };
     // the self-check only borrows a scratch folder there: it takes no instance lock and writes no panic log, so it
     // runs beside an open program and leaves that program's files alone
@@ -88,7 +96,7 @@ fn main() -> ExitCode {
     }
     let data = match paths::open(&loc) {
         Ok(d) => d,
-        Err(e) => return fail(&e.to_string(), e.exit_code() as u8),
+        Err(e) => return fail_start(&e.to_string(), e.exit_code() as u8),
     };
     install_panic_hook(&data.root);
     st_app::desktop::run(data)

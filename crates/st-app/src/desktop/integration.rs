@@ -122,11 +122,39 @@ mod sys {
 }
 
 /// An OS pop-up for five seconds, handed to the system's notification service off the calling thread.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 fn system_pop_up(title: String, body: String) {
+    let _ = std::thread::Builder::new().name("notify".into()).spawn(move || pop_up_now(&title, &body));
+}
+
+/// The same pop-up, on the calling thread.
+#[cfg(not(any(windows, target_os = "linux")))]
+fn pop_up_now(title: &str, body: &str) {
+    show_pop_up(title, body);
+}
+
+#[cfg(not(windows))]
+fn show_pop_up(title: &str, body: &str) {
+    let _ = notify_rust::Notification::new().appname(st_core::identity::APP_NAME).summary(title).body(body).timeout(notify_rust::Timeout::Milliseconds(5000)).show();
+}
+
+/// A failure to start, shown as a pop-up too when no console reads the message: opened from a menu or a file manager
+/// the program would otherwise end without a word. Waits a moment for the hand-over, since the program ends next.
+#[cfg(not(windows))]
+pub fn show_failed_start(text: &str, console: bool) {
+    if console {
+        return;
+    }
+    let text = text.to_string();
+    let (done, wait) = std::sync::mpsc::channel();
     let _ = std::thread::Builder::new().name("notify".into()).spawn(move || {
-        let _ = notify_rust::Notification::new().appname(st_core::identity::APP_NAME).summary(&title).body(&body).timeout(notify_rust::Timeout::Milliseconds(5000)).show();
+        #[cfg(target_os = "linux")]
+        linux::pop_up_now(st_core::identity::APP_NAME, &text);
+        #[cfg(not(target_os = "linux"))]
+        pop_up_now(st_core::identity::APP_NAME, &text);
+        let _ = done.send(());
     });
+    let _ = wait.recv_timeout(std::time::Duration::from_secs(3));
 }
 
 pub(crate) struct Integration {

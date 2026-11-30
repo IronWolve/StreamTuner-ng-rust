@@ -6,7 +6,7 @@
 //! and then, so a host that starts later is picked up.
 
 use super::rules::{markup_safe, tooltip};
-use super::{clip60, mpris, system_pop_up, FavoriteEntry, Playback, UiEvent};
+use super::{clip60, mpris, show_pop_up, FavoriteEntry, Playback, UiEvent};
 use ksni::blocking::{Handle, TrayMethods};
 use ksni::menu::{MenuItem, StandardItem, SubMenu};
 use ksni::{Icon, OfflineReason, Status, ToolTip, Tray};
@@ -38,6 +38,12 @@ fn plain(s: &str) -> String {
 /// The text of a pop-up as this desktop's service should be given it.
 fn pop_up_body(body: &str, reads_markup: bool) -> String {
     if reads_markup { markup_safe(body) } else { body.to_string() }
+}
+
+/// A pop-up on the calling thread. A service that reads markup in the text gets the text with the markup signs escaped.
+pub(super) fn pop_up_now(title: &str, body: &str) {
+    let reads_markup = notify_rust::get_capabilities().map_or(true, |all| all.iter().any(|c| c == "body-markup"));
+    show_pop_up(title, &pop_up_body(body, reads_markup));
 }
 
 fn pixmaps(key: &str, muted: bool) -> Vec<Icon> {
@@ -184,13 +190,10 @@ impl Platform {
         let _ = self.tx.send(Cmd::Tooltip(track.to_string()));
     }
 
-    /// A pop-up. A service that reads markup in the text gets the station's text with the markup signs escaped.
+    /// A pop-up, off the calling thread.
     pub fn notify(&self, title: &str, body: &str) {
         let (title, body) = (title.to_string(), body.to_string());
-        let _ = std::thread::Builder::new().name("notify-ask".into()).spawn(move || {
-            let reads_markup = notify_rust::get_capabilities().map_or(true, |all| all.iter().any(|c| c == "body-markup"));
-            system_pop_up(title, pop_up_body(&body, reads_markup));
-        });
+        let _ = std::thread::Builder::new().name("notify".into()).spawn(move || pop_up_now(&title, &body));
     }
 
     pub fn set_favorites(&self, titles: &[FavoriteEntry]) {
