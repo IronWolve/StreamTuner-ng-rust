@@ -233,6 +233,11 @@ struct SongHunt {
 const RELOAD_ALL_PARALLEL: usize = 2;
 /// An all-sources search shows results that arrived but were held back by the size rule once this long has passed.
 const ALL_PUBLISH_STALE: Duration = Duration::from_millis(500);
+/// Each publish copies the whole list, so the longer it is the longer small growth may wait: another half second for
+/// every 10,000 stations on screen.
+fn all_publish_stale(published: usize) -> Duration {
+    ALL_PUBLISH_STALE * (1 + (published / 10_000) as u32)
+}
 /// The pause between two lists of a Reload all run while music plays.
 const RELOAD_ALL_PAUSE: Duration = Duration::from_secs(1);
 /// Favorites asked for their song at the same time: three when nothing is playing, two while music plays.
@@ -1405,13 +1410,15 @@ impl Controller {
                     errors.push("Result or paging limit reached; refine the search".into());
                 }
                 let mut rest = rows.into_iter();
+                // what is wrong with the answer travels on its first slice only, beside the errors
+                let mut complete = r.complete && !capped;
                 loop {
                     if cancel.is_cancelled() {
                         return;
                     }
                     let slice = rest.by_ref().take(SLICE).collect();
                     let end = rest.len() == 0;
-                    if tx.send(Event::AllPage { view, cid: cid_s.clone(), rows: slice, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete && !capped, last: end && !more }).is_err() {
+                    if tx.send(Event::AllPage { view, cid: cid_s.clone(), rows: slice, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: std::mem::replace(&mut complete, true), last: end && !more }).is_err() {
                         return;
                     }
                     if end {
@@ -2188,7 +2195,7 @@ impl Controller {
             let published = self.view.rows.len();
             a.rows.len() > published
                 && (published == 0 || a.pending.is_empty() || a.rows.len() - published >= (published / 8).max(1000)
-                    || a.last_publish.elapsed() >= ALL_PUBLISH_STALE)
+                    || a.last_publish.elapsed() >= all_publish_stale(published))
         }) {
             self.publish_all_rows();
             changed = true;
