@@ -181,6 +181,15 @@ impl Drop for Busy<'_> {
     }
 }
 
+/// Empties a session's cookie jar when the request that used it ends, however it ends.
+struct ForgetCookies(ureq::Agent);
+
+impl Drop for ForgetCookies {
+    fn drop(&mut self) {
+        self.0.cookie_jar_lock().clear();
+    }
+}
+
 fn build_agent(allow_all: bool) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .max_redirects(0)
@@ -300,7 +309,13 @@ impl HttpService {
 
     pub fn request(&self, url: &str, opts: &RequestOptions) -> Result<Response, NetError> {
         let _busy = Busy::enter(self);
-        let agent = self.agent(opts.provider.as_deref().unwrap_or("-"));
+        // Requests of no provider (icons, song lookups) use a session of their own thread and keep cookies for this one
+        // request only: a redirect that expects its cookie back works, and no other lookup ever sees it.
+        let agent = match opts.provider.as_deref() {
+            Some(id) => self.agent(id),
+            None => self.agent(&format!("\0{:?}", std::thread::current().id())),
+        };
+        let _forget = opts.provider.is_none().then(|| ForgetCookies(agent.clone()));
         let started = Instant::now();
         // `timeout` limits each wait (connecting, one read); the whole transfer gets twice that, ten seconds at least,
         // and never more than the caller's deadline leaves. A body that keeps arriving is not cut off at `timeout`.
@@ -367,7 +382,7 @@ impl HttpService {
             let mut resp = result.map_err(fail)?;
             {
                 let mut jar = agent.cookie_jar_lock();
-                if opts.provider.is_none() || jar.iter().take(257).count() > 256 {
+                if jar.iter().take(257).count() > 256 {
                     jar.clear();
                 }
             }
