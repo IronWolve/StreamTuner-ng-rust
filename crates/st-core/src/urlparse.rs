@@ -51,6 +51,24 @@ fn check_bracketed_host(host: &str) -> Result<(), UrlError> {
     }
 }
 
+/// A bracketed address is the whole host: nothing in front of `[`, and after `]` nothing but a port. Otherwise another
+/// reader of the same text may see a different host.
+fn check_bracketed_netloc(netloc: &str) -> Result<(), UrlError> {
+    let host_and_port = netloc.rsplit_once('@').map_or(netloc, |(_, h)| h);
+    let host = match host_and_port.split_once('[') {
+        Some((before, bracketed)) => {
+            let (host, port) = bracketed.split_once(']').unwrap_or((bracketed, ""));
+            if !before.is_empty() || !(port.is_empty() || port.starts_with(':')) {
+                return Err(UrlError("Invalid IPv6 URL"));
+            }
+            host
+        }
+        // the brackets are in front of the `@`
+        None => host_and_port.split_once(':').map_or(host_and_port, |(h, _)| h),
+    };
+    check_bracketed_host(host)
+}
+
 fn check_netloc(netloc: &str) -> Result<(), UrlError> {
     if netloc.is_empty() || netloc.is_ascii() {
         return Ok(());
@@ -93,9 +111,7 @@ pub fn urlsplit(input: &str) -> Result<SplitUrl, UrlError> {
             return Err(UrlError("Invalid IPv6 URL"));
         }
         if netloc.contains('[') && netloc.contains(']') {
-            let after = netloc.split_once('[').map_or("", |(_, a)| a);
-            let inner = after.split_once(']').map_or(after, |(a, _)| a);
-            check_bracketed_host(inner)?;
+            check_bracketed_netloc(&netloc)?;
         }
     }
     let mut fragment = String::new();
