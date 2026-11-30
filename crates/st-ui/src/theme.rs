@@ -12,6 +12,8 @@ pub struct Tokens {
     pub dark: bool,
     pub bg: Hsla,
     pub panel: Hsla,
+    /// Always-opaque panel colour so floating popovers, menus, tooltips and the tray card stay solid over wallpapers.
+    pub panel_solid: Hsla,
     pub panel2: Hsla,
     pub text: Hsla,
     pub on: Hsla,
@@ -37,6 +39,8 @@ pub struct Tokens {
     pub focus: Hsla,
     /// Behind a hovered or pressed button, whose label stays in `text`.
     pub hover: Hsla,
+    /// Translucent highlight behind selected text or an active list/table item whose text stays in `text`.
+    pub selection: Hsla,
     pub wallpaper: bool,
 }
 
@@ -124,6 +128,30 @@ fn hover_fill(text: Rgb, surface: Rgb, on: Rgb) -> Rgb {
     if c != surface { c } else { mix(surface, text, 0.1) }
 }
 
+/// A translucent selection highlight painted behind `text` (on `bg` in text fields and `panel` in lists/tables).
+/// Picks the strongest alpha from `[0.35, 0.28, 0.22, 0.16]` that keeps `text` readable and stays visibly distinct
+/// from both surfaces; falls back to shifting away from `text` when `on` pushes the surface too close to `text`.
+fn selection_fill(bg: Rgb, panel: Rgb, on: Rgb, text: Rgb) -> (Rgb, f32) {
+    let floor_bg = ratio(text, bg).min(4.5);
+    let floor_panel = ratio(text, panel).min(4.5);
+    for a in [0.35f32, 0.28, 0.22, 0.16] {
+        let cb = mix(bg, on, a);
+        let cp = mix(panel, on, a);
+        if cb != bg && cp != panel && ratio(text, cb) >= floor_bg && ratio(text, cp) >= floor_panel {
+            return (on, a);
+        }
+    }
+    let away = if luminance(text) > luminance(bg) { BLACK } else { WHITE };
+    for a in [0.28f32, 0.22, 0.16] {
+        let cb = mix(bg, away, a);
+        let cp = mix(panel, away, a);
+        if cb != bg && cp != panel && ratio(text, cb) >= floor_bg && ratio(text, cp) >= floor_panel {
+            return (away, a);
+        }
+    }
+    (on, 0.16)
+}
+
 /// The text drawn on a theme's selection colour. The colour palettes give way to black or white where their own does
 /// not read; the other themes and the user's are shown as written.
 fn on_text_of(t: &Theme) -> [u8; 4] {
@@ -141,11 +169,13 @@ impl Tokens {
         let on_text = on_text_of(t);
         let surfaces = [t.bg, t.panel];
         let lit = t.lit();
+        let (sel_rgb, sel_a) = selection_fill(t.bg, t.panel, t.on, t.text);
         Tokens {
             id: t.id.clone(),
             dark: t.dark,
             bg: color(t.bg),
             panel: with_alpha(color(t.panel), a),
+            panel_solid: color(t.panel),
             panel2: with_alpha(color(t.panel2), a),
             text: color(t.text),
             on: color(t.on),
@@ -165,6 +195,7 @@ impl Tokens {
             control_border: color(readable(t.panel2, t.text, &surfaces, 3.0)),
             focus: color(readable(lit, t.text, &[t.panel], 3.0)),
             hover: color(hover_fill(t.text, t.panel2, t.on)),
+            selection: with_alpha(color(sel_rgb), sel_a),
             wallpaper,
         }
     }
@@ -193,7 +224,7 @@ pub fn apply(t: &Theme, wallpaper: bool, font_family: Option<&str>, font_px: f32
         c.foreground = tk.text.into();
         c.border = tk.border.into();
         c.input = tk.control_border.into();
-        c.popover = tk.panel.into();
+        c.popover = tk.panel_solid.into();
         c.popover_foreground = tk.text.into();
         c.muted = tk.panel2.into();
         // the kit draws switched-off menu items and placeholders in this one
@@ -208,15 +239,15 @@ pub fn apply(t: &Theme, wallpaper: bool, font_family: Option<&str>, font_px: f32
         c.primary_active = tk.lit.into();
         c.accent = tk.on.into();
         c.accent_foreground = tk.on_text.into();
-        c.selection = tk.on.into();
+        c.selection = tk.selection.into();
         c.list = tk.panel.into();
-        c.list_active = tk.on.into();
-        c.list_hover = tk.on.into();
+        c.list_active = tk.selection.into();
+        c.list_hover = tk.hover.into();
         c.table = tk.panel.into();
         c.table_head = tk.panel2.into();
         c.table_head_foreground = tk.text.into();
-        c.table_active = tk.on.into();
-        c.table_hover = tk.on.into();
+        c.table_active = tk.selection.into();
+        c.table_hover = tk.hover.into();
         c.table_row_border = tk.grid.into();
         c.slider_bar = tk.lit.into();
         c.slider_thumb = tk.lit.into();

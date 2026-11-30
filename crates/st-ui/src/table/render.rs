@@ -93,7 +93,11 @@ impl Render for StationTable {
                             let key = col_key(&c.col);
                             move |this, ev: &MouseDownEvent, _w, cx| {
                                 this.suppress_click = false;
-                                this.reorder = Some((key.clone(), ev.position.x.into(), false));
+                                if arrange::can_reorder_column(&key) {
+                                    this.reorder = Some((key.clone(), ev.position.x.into(), false));
+                                } else {
+                                    this.reorder = None;
+                                }
                                 this.drag_x = ev.position.x.into();
                                 cx.notify();
                             }
@@ -152,13 +156,15 @@ impl Render for StationTable {
             count,
             cx.processor(move |this, range: Range<usize>, _window, cx| {
                 let t = tokens(cx).clone();
+                let selected_idx = this.list.selected.index(&this.list.rows);
                 // the list can have been swapped for a shorter one since the count was taken
                 range
                     .filter(|vi| *vi < this.list.order.len())
                     .map(|vi| {
-                        let effective = this.list.index.playing.get(&this.list.rows, this.list.order[vi] as usize);
+                        let row_idx = this.list.order[vi] as usize;
+                        let effective = this.list.index.playing.get(&this.list.rows, row_idx);
                         let r = effective.as_ref();
-                        let selected = this.list.selected.url() == Some(r.url.as_str());
+                        let selected = selected_idx == Some(row_idx);
                         let url = r.url.clone();
                         let row_for_click = r.clone();
                         let row_for_ctx = r.clone();
@@ -213,7 +219,11 @@ impl Render for StationTable {
                             }))
                             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                                 window.focus(&this.focus, cx);
-                                this.select_url(Some(url.clone()), cx);
+                                if this.list.rows.get(row_idx).is_some_and(|r| r.url == url) {
+                                    this.select_row_at(row_idx, cx);
+                                } else {
+                                    this.select_url(Some(url.clone()), cx);
+                                }
                                 if ev.click_count() >= 2 {
                                     cx.emit(TableEvent::Activate(row_for_click.clone()));
                                 } else {
@@ -226,7 +236,11 @@ impl Render for StationTable {
                                     window.focus(&this.focus, cx);
                                     this.menu_row = Some(vi);
                                     cx.notify();
-                                    this.select_url(Some(row_for_ctx.url.clone()), cx);
+                                    if this.list.rows.get(row_idx).is_some_and(|r| r.url == row_for_ctx.url) {
+                                        this.select_row_at(row_idx, cx);
+                                    } else {
+                                        this.select_url(Some(row_for_ctx.url.clone()), cx);
+                                    }
                                     cx.emit(TableEvent::Context(row_for_ctx.clone(), ev.position));
                                 }),
                             )

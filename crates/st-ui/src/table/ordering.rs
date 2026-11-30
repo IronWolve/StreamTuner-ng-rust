@@ -20,6 +20,17 @@ impl Index {
         playing.append(rows, 0);
         Index { haystack: Arc::new(rows.iter().map(StationTable::search_text).collect()), playing, populated: Populated::of(rows) }
     }
+
+    /// Extend an index already covering `0..base` with `rows[base..]`.
+    pub(super) fn extend_from(&mut self, rows: &[Row], base: usize) {
+        if base >= rows.len() {
+            return;
+        }
+        Arc::make_mut(&mut self.haystack).extend(rows[base..].iter().map(StationTable::search_text));
+        self.playing.append(&rows[base..], base);
+        self.populated.add(&rows[base..]);
+        self.populated.playing = self.playing.nonempty != 0;
+    }
 }
 
 /// How the list is narrowed and ordered.
@@ -44,15 +55,19 @@ impl Narrow {
 /// The work a background thread does for a long list.
 pub(super) struct Job {
     pub(super) revision: u64,
+    pub(super) chain: u64,
     pub(super) rows: Arc<Vec<Row>>,
     /// The search text of the rows, when they are already indexed.
     pub(super) text: Option<Arc<Vec<String>>>,
+    /// A partial index of `0..base` to extend on the background thread instead of re-indexing from 0.
+    pub(super) prefix: Option<Index>,
     pub(super) titles: std::collections::HashMap<usize, String>,
     pub(super) narrow: Narrow,
 }
 
 pub(super) struct Done {
     pub(super) revision: u64,
+    pub(super) chain: u64,
     pub(super) rows: Arc<Vec<Row>>,
     pub(super) index: Option<Index>,
     pub(super) order: Vec<u32>,
@@ -60,22 +75,31 @@ pub(super) struct Done {
 
 impl Job {
     pub(super) fn run(self) -> Done {
-        let (index, order) = match &self.text {
-            Some(text) => (None, projected_order(&self.rows, text, &self.narrow.query(), &self.titles)),
-            None => {
+        let (index, order) = match (self.text, self.prefix) {
+            (Some(text), _) => (None, projected_order(&self.rows, &text, &self.narrow.query(), &self.titles)),
+            (None, Some(mut index)) => {
+                let base = index.haystack.len();
+                index.extend_from(&self.rows, base);
+                let order = projected_order(&self.rows, &index.haystack, &self.narrow.query(), &index.playing.titles);
+                (Some(index), order)
+            }
+            (None, None) => {
                 let index = Index::of(&self.rows);
                 let order = projected_order(&self.rows, &index.haystack, &self.narrow.query(), &self.titles);
                 (Some(index), order)
             }
         };
-        Done { revision: self.revision, rows: self.rows, index, order }
+        Done { revision: self.revision, chain: self.chain, rows: self.rows, index, order }
     }
 }
 
 /// A long list that is not on screen yet.
 pub(super) struct Incoming {
     pub(super) rows: Arc<Vec<Row>>,
+    /// Complete or prefix index for `rows`, covering `0..index.haystack.len()`.
     pub(super) index: Option<Index>,
+    /// Lineage id shared across progressive `append_rows` calls on the same list.
+    pub(super) chain: u64,
 }
 
 /// The data of the table, apart from the window. `rows`, `index` and `order` always belong together and are what is on
@@ -91,6 +115,7 @@ pub(super) struct ListModel {
     pub(super) narrow: Narrow,
     pub(super) selected: Selection,
     pub(super) revision: u64,
+    pub(super) chain: u64,
     pub(super) job_active: bool,
     /// `order` or the rows on screen are behind what was last asked for.
     pub(super) waiting: bool,
@@ -101,6 +126,7 @@ pub(super) struct ListModel {
 
 impl ListModel {
     pub(super) fn set_rows(&mut self, rows: Arc<Vec<Row>>) {
+        self.chain += 1;
         self.pending_titles.clear();
         self.select_after = None;
         if rows.len() < BACKGROUND_ROWS {
@@ -108,7 +134,7 @@ impl ListModel {
             let index = Index::of(&rows);
             self.install(rows, index);
         } else {
-            self.incoming = Some(Incoming { rows, index: None });
+            self.incoming = Some(Incoming { rows, index: None, chain: self.chain });
         }
         self.rebuild();
     }
@@ -126,16 +152,56 @@ impl ListModel {
 
     /// Keep the existing index when an addition arrives after it was prepared.
     pub(super) fn append_rows(&mut self, rows: Arc<Vec<Row>>, base: usize) {
-        if self.incoming.is_some() || base != self.rows.len() || self.index.haystack.len() != base || rows.len() < base || self.job_active {
-            return self.set_rows(rows);
+        if self.incoming.is_none()
+            && !self.job_active
+            && base == self.rows.len()
+            && self.index.haystack.len() == base
+            && rows.len() >= base
+            && rows.len().saturating_sub(base) < BACKGROUND_ROWS
+        {
+            self.index.extend_from(&rows, base);
+            self.selected.rows_appended(&rows, base);
+            self.rows = rows;
+            self.rebuild();
+            return;
         }
-        Arc::make_mut(&mut self.index.haystack).extend(rows[base..].iter().map(StationTable::search_text));
-        self.index.playing.append(&rows[base..], base);
-        self.index.populated.add(&rows[base..]);
-        self.index.populated.playing = self.index.playing.nonempty != 0;
-        self.selected.rows_appended(&rows, base);
-        self.rows = rows;
-        self.rebuild();
+        if let Some(next) = self.incoming.as_mut() {
+            if base == next.rows.len() && rows.len() >= base {
+                next.rows = rows;
+                self.select_after = None;
+                self.rebuild();
+                return;
+            }
+        }
+        if self.incoming.is_none()
+            && base == self.rows.len()
+            && self.index.haystack.len() == base
+            && rows.len() >= base
+        {
+            self.select_after = None;
+            let (prefix, chain) = if base > 0 {
+                // While `incoming` is present, `waiting` stays true so `patch_playing` never reads
+                // `self.index.playing.indices` before `install` replaces `self.index`.
+                let playing = PlayingRows {
+                    indices: std::mem::take(&mut self.index.playing.indices),
+                    titles: self.index.playing.titles.clone(),
+                    nonempty: self.index.playing.nonempty,
+                };
+                let idx = Index {
+                    haystack: self.index.haystack.clone(),
+                    playing,
+                    populated: self.index.populated.clone(),
+                };
+                (Some(idx), self.chain)
+            } else {
+                self.chain += 1;
+                (None, self.chain)
+            };
+            self.incoming = Some(Incoming { rows, index: prefix, chain });
+            self.rebuild();
+            return;
+        }
+        self.set_rows(rows);
     }
 
     /// Does this column have a value, as far as the choice of columns goes?
@@ -157,11 +223,20 @@ impl ListModel {
             return None;
         }
         self.job_active = true;
-        let (rows, text, titles) = match &self.incoming {
-            Some(next) => (next.rows.clone(), next.index.as_ref().map(|i| i.haystack.clone()), std::collections::HashMap::new()),
-            None => (self.rows.clone(), Some(self.index.haystack.clone()), self.index.playing.titles.clone()),
+        let (rows, text, prefix, titles, chain) = match self.incoming.as_mut() {
+            Some(next) => match next.index.as_ref() {
+                Some(idx) if idx.haystack.len() == next.rows.len() => {
+                    (next.rows.clone(), Some(idx.haystack.clone()), None, idx.playing.titles.clone(), next.chain)
+                }
+                Some(_) => {
+                    let idx = next.index.take();
+                    (next.rows.clone(), None, idx, std::collections::HashMap::new(), next.chain)
+                }
+                None => (next.rows.clone(), None, None, std::collections::HashMap::new(), next.chain),
+            },
+            None => (self.rows.clone(), Some(self.index.haystack.clone()), None, self.index.playing.titles.clone(), self.chain),
         };
-        Some(Job { revision: self.revision, rows, text, titles, narrow: self.narrow.clone() })
+        Some(Job { revision: self.revision, chain, rows, text, prefix, titles, narrow: self.narrow.clone() })
     }
 
     /// Take a finished job in. True when what was last asked for is now shown.
@@ -169,9 +244,13 @@ impl ListModel {
         self.job_active = false;
         let for_next = self.incoming.as_ref().is_some_and(|n| Arc::ptr_eq(&n.rows, &done.rows));
         if done.revision != self.revision {
-            // only the search or the sort moved on: the index of the same rows is still good
-            if let (true, Some(index), Some(next)) = (for_next, done.index, self.incoming.as_mut()) {
-                next.index = Some(index);
+            // only the search, sort, or an append moved on: keep the index when it is a valid prefix of the incoming rows
+            if let (Some(index), Some(next)) = (done.index, self.incoming.as_mut()) {
+                let same_or_prefix = for_next || (done.chain == next.chain && index.haystack.len() <= next.rows.len());
+                let better = next.index.as_ref().is_none_or(|cur| index.haystack.len() > cur.haystack.len());
+                if same_or_prefix && better {
+                    next.index = Some(index);
+                }
             }
             return false;
         }
@@ -220,15 +299,24 @@ pub(super) fn build_order(rows: &[Row], haystack: &[String], q: &Query) -> Vec<u
 }
 
 pub(super) fn projected_order(rows: &[Row], haystack: &[String], q: &Query, titles: &std::collections::HashMap<usize, String>) -> Vec<u32> {
-    let filter_playing = q.fields.iter().any(|(col, _)| *col == Col::Playing);
-    let order: Vec<u32> = (0..rows.len() as u32).filter(|i| {
-        let i = *i as usize;
-        if let Some(title) = titles.get(&i).filter(|_| filter_playing) {
-            row_shown(&Row { playing: title.clone(), ..rows[i].clone() }, &haystack[i], q)
-        } else {
-            row_shown(&rows[i], &haystack[i], q)
-        }
-    }).collect();
+    let prepared: Vec<(&Col, PreparedFilter)> = q.fields.iter().map(|(c, f)| (c, PreparedFilter::compile(f))).collect();
+    let needs_source = prepared.iter().any(|(c, _)| **c == Col::Source)
+        || q.sort.is_some_and(|(c, _, numeric)| !numeric && *c == Col::Source);
+    let source = if needs_source { crate::address::source_provider() } else { None };
+    let filter_playing = prepared.iter().any(|(c, _)| **c == Col::Playing);
+    let order: Vec<u32> = (0..rows.len() as u32)
+        .filter(|&i| {
+            let i = i as usize;
+            if !q.filter.is_empty() && !haystack[i].contains(q.filter) {
+                return false;
+            }
+            if prepared.is_empty() {
+                return true;
+            }
+            let playing_override = if filter_playing { titles.get(&i).map(String::as_str) } else { None };
+            prepared.iter().all(|(c, f)| passes_compiled(&rows[i], c, f, playing_override, source.as_ref()))
+        })
+        .collect();
     let Some((col, desc, numeric)) = q.sort else { return order };
     // One stable sort over the rows that are shown, each carrying its key (a sort key costs a lowered copy of the text,
     // so none is made for a row the search hides). Descending reverses the comparison, not the result, so rows with
@@ -236,17 +324,24 @@ pub(super) fn projected_order(rows: &[Row], haystack: &[String], q: &Query, titl
     if numeric {
         let mut keyed: Vec<(f64, u32)> = order.iter().map(|&i| (StationTable::key_num(&rows[i as usize], col), i)).collect();
         if desc {
-            keyed.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+            keyed.sort_by(|a, b| b.0.total_cmp(&a.0));
         } else {
-            keyed.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal));
+            keyed.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
         keyed.into_iter().map(|(_, i)| i).collect()
     } else {
-        let mut keyed: Vec<(String, u32)> = order.iter().map(|&i| {
-            let at = i as usize;
-            let key = if *col == Col::Playing { titles.get(&at).unwrap_or(&rows[at].playing).to_lowercase() } else { StationTable::key_text(&rows[at], col) };
-            (key, i)
-        }).collect();
+        let mut keyed: Vec<(String, u32)> = order
+            .iter()
+            .map(|&i| {
+                let at = i as usize;
+                let key = if *col == Col::Playing {
+                    titles.get(&at).unwrap_or(&rows[at].playing).to_lowercase()
+                } else {
+                    StationTable::key_text_with(&rows[at], col, source.as_ref())
+                };
+                (key, i)
+            })
+            .collect();
         if desc {
             keyed.sort_by(|a, b| b.0.cmp(&a.0));
         } else {
@@ -389,15 +484,16 @@ impl StationTable {
     }
 
     pub(super) fn key_num(r: &Row, c: &Col) -> f64 {
+        let clean = |f: f64| if f.is_finite() && f != 0.0 { f } else { 0.0 };
         match c {
             Col::Bitrate => r.bitrate as f64,
             Col::Listeners => r.listeners as f64,
             Col::Votes => r.votes as f64,
             Col::Extra(k) => match r.extra.iter().find(|(x, _)| x == k).map(|(_, v)| v) {
                 Some(ExtraValue::Int(i)) => *i as f64,
-                Some(ExtraValue::Float(f)) => *f,
-                // text such as "nan" or "inf" parses but cannot be ordered: it counts as 0, so a sort never meets a NaN
-                Some(ExtraValue::Text(t)) => t.parse::<f64>().ok().filter(|f| f.is_finite()).unwrap_or(0.0),
+                Some(ExtraValue::Float(f)) => clean(*f),
+                // non-finite values and -0.0 normalise to +0.0 so total_cmp keeps ties and never sees NaN
+                Some(ExtraValue::Text(t)) => t.trim().parse::<f64>().ok().map(clean).unwrap_or(0.0),
                 None => 0.0,
             },
             _ => 0.0,

@@ -96,9 +96,27 @@ pub fn synthwave() -> RgbaImage {
     img
 }
 
-/// Decode PNG, JPEG, WebP, BMP, GIF or ICO bytes.
+const MAX_DECODE_SIDE: u32 = 16_384;
+const MAX_DECODE_PIXELS: u64 = 64_000_000;
+const MAX_DECODE_ALLOC: u64 = 128 << 20;
+
+/// Decode PNG, JPEG, WebP, BMP, GIF or ICO bytes within safe dimension and allocation limits.
 pub fn decode(bytes: &[u8]) -> Option<RgbaImage> {
-    image::load_from_memory(bytes).ok().map(|i| i.to_rgba8())
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_SIDE);
+    limits.max_image_height = Some(MAX_DECODE_SIDE);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+
+    let mut probe = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let format = probe.format()?;
+    probe.limits(limits.clone());
+    let (w, h) = probe.into_dimensions().ok()?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_DECODE_PIXELS {
+        return None;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    reader.limits(limits);
+    reader.decode().ok().map(|i| i.to_rgba8())
 }
 
 /// The longest side a user's wallpaper is kept at. A larger picture is scaled down once, keeping its shape.

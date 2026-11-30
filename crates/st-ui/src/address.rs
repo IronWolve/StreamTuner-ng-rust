@@ -22,10 +22,14 @@ pub fn set_source_provider(f: SourceFn) {
     *SOURCE.write().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
 
+/// Snapshot the installed source-name callback once before scanning many rows.
+pub(crate) fn source_provider() -> Option<SourceFn> {
+    SOURCE.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// The text of the Source column.
 pub fn source_of(row: &st_core::Row) -> String {
-    let provider = SOURCE.read().unwrap_or_else(|e| e.into_inner()).clone();
-    provider.map(|f| f(row)).unwrap_or_default()
+    source_provider().map(|f| f(row)).unwrap_or_default()
 }
 
 /// The address to show for `url`: itself unless it is a token its source can translate.

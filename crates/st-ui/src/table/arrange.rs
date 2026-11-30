@@ -2,6 +2,32 @@
 
 use super::*;
 
+/// Maximum measured text width before `fitted_width` hits its 460 px ceiling (`437 + 23 = 460`).
+const FIT_NEED_CAP: f32 = 437.0;
+
+/// Compute the text width needed for a column from its cell texts, skipping duplicates and stopping once the width
+/// ceiling is reached.
+pub(super) fn fit_column_need<F: FnMut(&str) -> f32>(heading_need: f32, picture: f32, texts: impl IntoIterator<Item = String>, mut measure: F) -> f32 {
+    let mut need = heading_need;
+    let mut seen: HashSet<String> = HashSet::new();
+    for text in texts {
+        if need >= FIT_NEED_CAP {
+            break;
+        }
+        if text.is_empty() || seen.contains(&text) {
+            continue;
+        }
+        need = need.max(measure(&text) + picture);
+        seen.insert(text);
+    }
+    need
+}
+
+/// Station (`"title"`) is pinned first and cannot be dragged to reorder.
+pub(super) fn can_reorder_column(key: &str) -> bool {
+    key != "title"
+}
+
 impl StationTable {
     /// Extra columns the user hid for this service (`hidden_extra_columns[cid]`, bare keys).
     pub fn set_hidden_extra(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
@@ -81,13 +107,19 @@ impl StationTable {
         let mut widths = self.widths();
         for column in self.visible() {
             // the sort mark takes room beside the heading
-            let mut need = measure(&format!("{} \u{25be}", column.label), true);
+            let heading = measure(&format!("{} \u{25be}", column.label), true);
             let picture = if column.col == Col::Title { 22.0 } else { 0.0 };
-            for &i in self.list.order.iter().take(1000) {
-                let row = self.list.index.playing.get(&self.list.rows, i as usize);
-                need = need.max(measure(&self.cell(row.as_ref(), &column.col), false) + picture);
-            }
-            let key = col_key(&column.col);
+            let col = &column.col;
+            let texts = self.list.order.iter().take(1000).map(|&i| {
+                let idx = i as usize;
+                if *col == Col::Playing {
+                    self.list.index.playing.text(&self.list.rows, idx).to_string()
+                } else {
+                    self.cell(&self.list.rows[idx], col)
+                }
+            });
+            let need = fit_column_need(heading, picture, texts, |t| measure(t, false));
+            let key = col_key(col);
             if let Some((_, width)) = widths.iter_mut().find(|(k, _)| *k == key) {
                 *width = fitted_width(need);
             }
@@ -170,7 +202,7 @@ impl StationTable {
     pub(super) fn drop_column(&mut self, key: &str, boundary: usize) -> bool {
         let vis = self.visible();
         let Some(from_v) = vis.iter().position(|c| col_key(&c.col) == key) else { return false };
-        if key == "title" || boundary == from_v || boundary == from_v + 1 {
+        if !can_reorder_column(key) || boundary == from_v || boundary == from_v + 1 {
             return false;
         }
         let before = vis.get(boundary).map(|c| col_key(&c.col));

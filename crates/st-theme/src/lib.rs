@@ -169,6 +169,46 @@ pub fn validate_theme(id: &str, d: &Value) -> Result<Theme, String> {
     })
 }
 
+const MAX_THEME_BYTES: u64 = 65_536;
+
+/// Read a theme JSON file with symlink/type rejection and a bounded 64 KiB read so special files or growing files
+/// cannot hang or allocate unbounded memory.
+fn read_theme_text(path: &Path, with_prefix: bool) -> Result<String, String> {
+    use std::io::Read as _;
+    let io_err = |e: std::io::Error| if with_prefix { format!("OSError: {e}") } else { e.to_string() };
+    let val_err = |msg: &str| if with_prefix { format!("ValueError: {msg}") } else { msg.to_string() };
+    let meta = std::fs::symlink_metadata(path).map_err(io_err)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_THEME_BYTES {
+        return Err(val_err("Theme is too large or is a symbolic link"));
+    }
+    let file = std::fs::File::open(path).map_err(io_err)?;
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_THEME_BYTES as usize));
+    file.take(MAX_THEME_BYTES + 1).read_to_end(&mut bytes).map_err(io_err)?;
+    if bytes.len() as u64 > MAX_THEME_BYTES {
+        return Err(val_err("Theme is too large or is a symbolic link"));
+    }
+    String::from_utf8(bytes).map_err(|e| io_err(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
+}
+
+/// Derive a safe, loadable destination stem for an imported theme: strip leading underscores (which mark templates
+/// skipped at load time and overwritten for `_example.json`), reject unsafe path names, and avoid built-in ids.
+fn import_stem(path: &Path) -> String {
+    let raw = path.file_stem().and_then(|n| n.to_str()).unwrap_or("");
+    let trimmed = raw.trim_start_matches('_');
+    let bad = trimmed.trim().is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0');
+    let mut stem = if bad { "theme".to_string() } else { trimmed.to_string() };
+    if builtin::BUILTIN.iter().any(|p| p.id == stem) {
+        stem.push_str("-custom");
+    }
+    stem
+}
+
 /// Load every `themes/*.json` (templates starting with `_` skipped); a bad file is reported, never fatal.
 /// Returns `(themes, errors as (file name, message))`.
 pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<(String, String)>) {
@@ -185,11 +225,7 @@ pub fn load_user_themes(dir: &Path) -> (Vec<Theme>, Vec<(String, String)>) {
         }
         let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("").to_string();
         let res = (|| -> Result<Theme, String> {
-            let meta = std::fs::symlink_metadata(&path).map_err(|e| format!("OSError: {e}"))?;
-            if meta.file_type().is_symlink() || meta.len() > 65536 {
-                return Err("ValueError: Theme is too large or is a symbolic link".into());
-            }
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("OSError: {e}"))?;
+            let text = read_theme_text(&path, true)?;
             let v: Value = serde_json::from_str(&text).map_err(|e| format!("JSONDecodeError: {e}"))?;
             if builtin_ids.contains(&stem.as_str()) {
                 return Err("ValueError: Built-in themes cannot be replaced".into());
@@ -255,19 +291,13 @@ pub fn write_example_theme(themes_dir: &Path) {
     }
 }
 
-/// Options: Import theme. Reads a theme file (at most 64 KiB, not a symlink), validates it, and writes the normalised
-/// copy into `themes_dir` as `<stem>.json`; a stem that is a built-in id gets `-custom` appended.
+/// Options: Import theme. Reads a theme file (at most 64 KiB, regular file, not a symlink), validates it, and writes
+/// the normalised copy into `themes_dir` as `<stem>.json`; leading underscores are stripped so the imported theme is
+/// always loaded on restart, and a stem that is a built-in id gets `-custom` appended.
 pub fn import_theme_file(path: &Path, themes_dir: &Path) -> Result<Theme, String> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() || meta.len() > 65536 {
-        return Err("Theme is too large or is a symbolic link".into());
-    }
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let text = read_theme_text(path, false)?;
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("JSONDecodeError: {e}"))?;
-    let mut stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("theme").to_string();
-    if builtin::BUILTIN.iter().any(|p| p.id == stem) {
-        stem.push_str("-custom");
-    }
+    let stem = import_stem(path);
     let theme = validate_theme(&stem, &v)?;
     std::fs::create_dir_all(themes_dir).map_err(|e| e.to_string())?;
     let dest = themes_dir.join(format!("{stem}.json"));

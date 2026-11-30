@@ -82,44 +82,196 @@ fn in_polygon(pts: &[P], p: P) -> bool {
     inside
 }
 
-/// Inside the band of half-width `hw` around a segment, with square caps.
-fn near_segment(a: P, b: P, hw: f32, p: P, caps: bool) -> bool {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    let len = (dx * dx + dy * dy).sqrt();
-    if len == 0.0 {
-        return false;
-    }
-    let (ux, uy) = (dx / len, dy / len);
-    let (rx, ry) = (p.0 - a.0, p.1 - a.1);
-    let along = rx * ux + ry * uy;
-    let across = -rx * uy + ry * ux;
-    let cap = if caps { hw } else { 0.0 };
-    along >= -cap && along <= len + cap && across.abs() <= hw
+/// Precomputed segment geometry and AABB for fast subpixel hit-testing without per-subpixel `sqrt`/division.
+struct CompiledSeg {
+    a: P,
+    ux: f32,
+    uy: f32,
+    len: f32,
+    cap: f32,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
 }
 
-/// The outline of a closed polygon: a band along each edge plus a bevel triangle at each corner.
-fn on_polygon_outline(pts: &[P], hw: f32, p: P) -> bool {
-    let n = pts.len();
-    for i in 0..n {
-        let (a, b) = (pts[i], pts[(i + 1) % n]);
-        if near_segment(a, b, hw, p, false) {
-            return true;
+impl CompiledSeg {
+    fn new(a: P, b: P, hw: f32, caps: bool) -> CompiledSeg {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        let (ux, uy) = if len == 0.0 { (0.0, 0.0) } else { (dx / len, dy / len) };
+        let cap = if caps { hw } else { 0.0 };
+        let pad = hw + cap + 1e-4;
+        CompiledSeg {
+            a,
+            ux,
+            uy,
+            len,
+            cap,
+            min_x: a.0.min(b.0) - pad,
+            max_x: a.0.max(b.0) + pad,
+            min_y: a.1.min(b.1) - pad,
+            max_y: a.1.max(b.1) + pad,
         }
-        // the corner at b, between this edge and the next
-        let c = pts[(i + 2) % n];
-        let normal = |from: P, to: P| {
-            let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-            let l = (dx * dx + dy * dy).sqrt().max(1e-6);
-            (-dy / l * hw, dx / l * hw)
-        };
-        let (n1, n2) = (normal(a, b), normal(b, c));
-        for s in [1.0f32, -1.0] {
-            if in_triangle(b, (b.0 + s * n1.0, b.1 + s * n1.1), (b.0 + s * n2.0, b.1 + s * n2.1), p) {
-                return true;
+    }
+
+    fn hit(&self, hw: f32, p: P) -> bool {
+        if self.len == 0.0 || p.0 < self.min_x || p.0 > self.max_x || p.1 < self.min_y || p.1 > self.max_y {
+            return false;
+        }
+        let (rx, ry) = (p.0 - self.a.0, p.1 - self.a.1);
+        let along = rx * self.ux + ry * self.uy;
+        let across = -rx * self.uy + ry * self.ux;
+        along >= -self.cap && along <= self.len + self.cap && across.abs() <= hw
+    }
+}
+
+/// Precomputed bevel triangle at a polygon corner with its AABB.
+struct CompiledTri {
+    a: P,
+    b: P,
+    c: P,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl CompiledTri {
+    fn new(a: P, b: P, c: P) -> CompiledTri {
+        CompiledTri {
+            a,
+            b,
+            c,
+            min_x: a.0.min(b.0).min(c.0) - 1e-4,
+            max_x: a.0.max(b.0).max(c.0) + 1e-4,
+            min_y: a.1.min(b.1).min(c.1) - 1e-4,
+            max_y: a.1.max(b.1).max(c.1) + 1e-4,
+        }
+    }
+
+    fn hit(&self, p: P) -> bool {
+        p.0 >= self.min_x && p.0 <= self.max_x && p.1 >= self.min_y && p.1 <= self.max_y && in_triangle(self.a, self.b, self.c, p)
+    }
+}
+
+enum CompiledShape {
+    Poly {
+        pts: Vec<P>,
+        edges: Vec<CompiledSeg>,
+        corners: Vec<CompiledTri>,
+        fill: bool,
+    },
+    RoundRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        fill: bool,
+    },
+    Ellipse {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill: bool,
+    },
+    Line(CompiledSeg),
+}
+
+struct CompiledStep {
+    shape: CompiledShape,
+    min_x: f32,
+    max_x: f32,
+    min_y: f32,
+    max_y: f32,
+}
+
+impl CompiledStep {
+    fn compile(step: &Step, hw: f32) -> CompiledStep {
+        match &step.shape {
+            Shape::Poly(pts) => {
+                let n = pts.len();
+                let mut edges = Vec::with_capacity(n);
+                let mut corners = Vec::with_capacity(n * 2);
+                let normal = |from: P, to: P| {
+                    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+                    let l = (dx * dx + dy * dy).sqrt().max(1e-6);
+                    (-dy / l * hw, dx / l * hw)
+                };
+                for i in 0..n {
+                    let (a, b, c) = (pts[i], pts[(i + 1) % n], pts[(i + 2) % n]);
+                    edges.push(CompiledSeg::new(a, b, hw, false));
+                    let (n1, n2) = (normal(a, b), normal(b, c));
+                    for s in [1.0f32, -1.0] {
+                        corners.push(CompiledTri::new(b, (b.0 + s * n1.0, b.1 + s * n1.1), (b.0 + s * n2.0, b.1 + s * n2.1)));
+                    }
+                }
+                let pad = hw + 1e-4;
+                let (min_x, max_x, min_y, max_y) = if pts.is_empty() {
+                    (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY)
+                } else {
+                    (
+                        pts.iter().map(|p| p.0).fold(f32::INFINITY, f32::min) - pad,
+                        pts.iter().map(|p| p.0).fold(f32::NEG_INFINITY, f32::max) + pad,
+                        pts.iter().map(|p| p.1).fold(f32::INFINITY, f32::min) - pad,
+                        pts.iter().map(|p| p.1).fold(f32::NEG_INFINITY, f32::max) + pad,
+                    )
+                };
+                CompiledStep { shape: CompiledShape::Poly { pts: pts.clone(), edges, corners, fill: step.fill }, min_x, max_x, min_y, max_y }
+            }
+            Shape::RoundRect { x, y, w, h, r } => {
+                let pad = hw + 1e-4;
+                CompiledStep {
+                    shape: CompiledShape::RoundRect { x: *x, y: *y, w: *w, h: *h, r: *r, fill: step.fill },
+                    min_x: x - pad,
+                    max_x: x + w + pad,
+                    min_y: y - pad,
+                    max_y: y + h + pad,
+                }
+            }
+            Shape::Ellipse { x, y, w, h } => {
+                let pad = hw * 1.5 + 1e-4;
+                CompiledStep {
+                    shape: CompiledShape::Ellipse { x: *x, y: *y, w: *w, h: *h, fill: step.fill },
+                    min_x: x - pad,
+                    max_x: x + w + pad,
+                    min_y: y - pad,
+                    max_y: y + h + pad,
+                }
+            }
+            Shape::Line(a, b) => {
+                let seg = CompiledSeg::new(*a, *b, hw, true);
+                let (min_x, max_x, min_y, max_y) = (seg.min_x, seg.max_x, seg.min_y, seg.max_y);
+                CompiledStep { shape: CompiledShape::Line(seg), min_x, max_x, min_y, max_y }
             }
         }
     }
-    false
+
+    fn overlaps_box(&self, x0: f32, x1: f32, y0: f32, y1: f32) -> bool {
+        x1 >= self.min_x && x0 <= self.max_x && y1 >= self.min_y && y0 <= self.max_y
+    }
+
+    fn covered(&self, hw: f32, p: P) -> bool {
+        if p.0 < self.min_x || p.0 > self.max_x || p.1 < self.min_y || p.1 > self.max_y {
+            return false;
+        }
+        match &self.shape {
+            CompiledShape::Poly { pts, edges, corners, fill } => {
+                (*fill && !pts.is_empty() && in_polygon(pts, p)) || edges.iter().any(|e| e.hit(hw, p)) || corners.iter().any(|t| t.hit(p))
+            }
+            CompiledShape::RoundRect { x, y, w, h, r, fill } => {
+                let d = round_rect_distance(*x, *y, *w, *h, *r, p);
+                (*fill && d <= 0.0) || d.abs() <= hw
+            }
+            CompiledShape::Ellipse { x, y, w, h, fill } => {
+                let d = ellipse_distance(*x, *y, *w, *h, p);
+                (*fill && d <= 0.0) || d.abs() <= hw
+            }
+            CompiledShape::Line(seg) => seg.hit(hw, p),
+        }
+    }
 }
 
 /// Signed distance to a rounded rectangle (negative inside).
@@ -137,22 +289,6 @@ fn ellipse_distance(x: f32, y: f32, w: f32, h: f32, p: P) -> f32 {
     let len = (u * u + v * v).sqrt().max(1e-6);
     let grad = ((u / rx).powi(2) + (v / ry).powi(2)).sqrt() / len;
     (len - 1.0) / grad.max(1e-6)
-}
-
-fn covered(step: &Step, p: P) -> bool {
-    let hw = PEN / 2.0;
-    match &step.shape {
-        Shape::Poly(pts) => (step.fill && in_polygon(pts, p)) || on_polygon_outline(pts, hw, p),
-        Shape::RoundRect { x, y, w, h, r } => {
-            let d = round_rect_distance(*x, *y, *w, *h, *r, p);
-            (step.fill && d <= 0.0) || d.abs() <= hw
-        }
-        Shape::Ellipse { x, y, w, h } => {
-            let d = ellipse_distance(*x, *y, *w, *h, p);
-            (step.fill && d <= 0.0) || d.abs() <= hw
-        }
-        Shape::Line(a, b) => near_segment(*a, *b, hw, p, true),
-    }
 }
 
 /// One icon at `ratio` device pixels per logical pixel, in `ink` (straight alpha; edges antialiased 8x8).
@@ -175,15 +311,28 @@ pub fn favourite_star(filled: bool, ink: [u8; 3], alpha: u8, ratio: f32) -> Rgba
 fn paint(steps: &[Step], ink: [u8; 3], alpha: u8, ratio: f32) -> RgbaImage {
     let size = ((16.0 * ratio).round() as u32).max(1);
     const SUB: u32 = 8;
+    let hw = PEN / 2.0;
+    let compiled: Vec<CompiledStep> = steps.iter().map(|s| CompiledStep::compile(s, hw)).collect();
     let scale = size as f32 / 16.0;
     let mut img = RgbaImage::new(size, size);
     for py in 0..size {
+        let y0 = py as f32 / scale - 1e-4;
+        let y1 = (py + 1) as f32 / scale + 1e-4;
+        if !compiled.iter().any(|s| y1 >= s.min_y && y0 <= s.max_y) {
+            continue;
+        }
         for px in 0..size {
+            let x0 = px as f32 / scale - 1e-4;
+            let x1 = (px + 1) as f32 / scale + 1e-4;
+            if !compiled.iter().any(|s| s.overlaps_box(x0, x1, y0, y1)) {
+                continue;
+            }
             let mut hit = 0u32;
             for sy in 0..SUB {
+                let y = (py as f32 + (sy as f32 + 0.5) / SUB as f32) / scale;
                 for sx in 0..SUB {
-                    let p = ((px as f32 + (sx as f32 + 0.5) / SUB as f32) / scale, (py as f32 + (sy as f32 + 0.5) / SUB as f32) / scale);
-                    if steps.iter().any(|s| covered(s, p)) {
+                    let p = ((px as f32 + (sx as f32 + 0.5) / SUB as f32) / scale, y);
+                    if compiled.iter().any(|s| s.covered(hw, p)) {
                         hit += 1;
                     }
                 }

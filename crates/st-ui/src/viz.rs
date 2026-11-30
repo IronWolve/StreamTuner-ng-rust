@@ -111,6 +111,17 @@ pub fn heat_table() -> [[u8; 3]; 256] {
     t
 }
 
+/// Precomputed `(base_weight, crest_weight)` per vertical bin so `push_db` avoids 80 `powf` calls per column.
+fn row_weights() -> &'static [(f32, f32); HISTORY_ROWS] {
+    static WEIGHTS: std::sync::OnceLock<[(f32, f32); HISTORY_ROWS]> = std::sync::OnceLock::new();
+    WEIGHTS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let f = i as f32 / (HISTORY_ROWS - 1) as f32;
+            ((1.0 - f).powf(1.4), f.powf(0.8))
+        })
+    })
+}
+
 /// The scrolling heat map: one column per 33 ms, newest on the right.
 pub struct LevelHistory {
     cols: VecDeque<[[u8; 3]; HISTORY_ROWS]>,
@@ -138,15 +149,18 @@ impl LevelHistory {
 
     /// One column from a mean RMS level and a crest (peak minus RMS) in dB.
     pub fn push_db(&mut self, rms_db: f32, crest_db: f32) -> f32 {
+        let rms = norm(rms_db);
+        if rms == 0.0 {
+            self.idle();
+            return 0.0;
+        }
         self.t += 1;
         self.idle_cols = 0;
-        let rms = norm(rms_db);
         let crest = (crest_db.max(0.0) / 24.0).clamp(0.0, 1.0);
         let mut col = [[0u8; 3]; HISTORY_ROWS];
         let mut first = 0.0;
-        for i in 0..HISTORY_ROWS {
-            let f = i as f32 / (HISTORY_ROWS - 1) as f32;
-            let base = rms * (1.0 - f).powf(1.4) + crest * rms * f.powf(0.8);
+        for (i, &(w_base, w_crest)) in row_weights().iter().enumerate() {
+            let base = rms * w_base + crest * rms * w_crest;
             let shimmer = 0.12 * rms * (0.5 + 0.5 * (self.t as f32 * 0.3 + i as f32 * 0.7).sin());
             let v = (base + shimmer).clamp(0.0, 1.0);
             if i == 0 {
@@ -170,7 +184,12 @@ impl LevelHistory {
     pub fn step(&mut self, levels: Option<([f32; 2], [f32; 2])>) -> bool {
         match levels {
             Some((rms, peak)) => {
-                self.push_levels(rms, peak);
+                let mean_rms = (rms[0] + rms[1]) / 2.0;
+                if norm(mean_rms) == 0.0 {
+                    return self.idle();
+                }
+                let mean_pk = (peak[0] + peak[1]) / 2.0;
+                self.push_db(mean_rms, mean_pk - mean_rms);
                 true
             }
             None => self.idle(),
@@ -211,13 +230,21 @@ impl LevelHistory {
     pub fn bgra(&self, cols: usize) -> Vec<u8> {
         let cols = cols.clamp(1, HISTORY_COLS);
         let have = self.cols.len();
+        let pad = cols.saturating_sub(have);
+        let start = have.saturating_sub(cols);
         let mut out = vec![0u8; cols * HISTORY_ROWS * 4];
-        for x in 0..cols {
-            let src = (have + x).checked_sub(cols);
-            for y in 0..HISTORY_ROWS {
-                let rgb = src.and_then(|i| self.cols.get(i)).map_or([0, 0, 0], |c| c[y]);
-                let o = (y * cols + x) * 4;
-                out[o..o + 4].copy_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+        for y in 0..HISTORY_ROWS {
+            let row = &mut out[y * cols * 4..(y + 1) * cols * 4];
+            for x in 0..pad {
+                row[x * 4 + 3] = 255;
+            }
+            for x in pad..cols {
+                let rgb = self.cols[start + (x - pad)][y];
+                let o = x * 4;
+                row[o] = rgb[2];
+                row[o + 1] = rgb[1];
+                row[o + 2] = rgb[0];
+                row[o + 3] = 255;
             }
         }
         out

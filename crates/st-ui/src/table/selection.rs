@@ -44,6 +44,12 @@ impl Selection {
         self.url = url;
     }
 
+    /// Select a row whose index in `rows` is already known (O(1) and disambiguates duplicate addresses).
+    pub(super) fn set_at(&mut self, url: String, at: usize) {
+        self.url = Some(url);
+        self.at = Some(at);
+    }
+
     /// `rows` was replaced by another list: look for the selected address in it.
     pub(super) fn rows_replaced(&mut self, rows: &[Row]) {
         self.at = self.url.as_deref().and_then(|u| Self::find(rows, u));
@@ -75,7 +81,8 @@ pub(super) fn place_after_removal(old: usize, shown: usize) -> Option<usize> {
 /// remembered (its highlight comes back with it), but no command may act on a station that is not on screen.
 pub(super) fn shown_selection(sel: &Selection, rows: &[Row], haystack: &[String], playing: &PlayingRows, q: &Query) -> Option<usize> {
     let i = sel.index(rows)?;
-    row_shown(&playing.get(rows, i), haystack.get(i)?, q).then_some(i)
+    let playing_override = playing.titles.get(&i).map(String::as_str);
+    row_shown_with(&rows[i], haystack.get(i)?, q, playing_override).then_some(i)
 }
 
 impl ListModel {
@@ -85,6 +92,21 @@ impl ListModel {
     pub(super) fn acting_selection(&self) -> Option<usize> {
         let at = shown_selection(&self.selected, &self.rows, &self.index.haystack, &self.index.playing, &self.narrow.query())?;
         (!self.waiting || self.order.contains(&(at as u32))).then_some(at)
+    }
+
+    /// Where the selected row is in the list as shown.
+    pub(super) fn selected_place(&self) -> Option<usize> {
+        let idx = self.selected.index(&self.rows)?;
+        self.order.iter().position(|&i| i == idx as u32)
+    }
+
+    pub(super) fn select_row_at(&mut self, row_idx: usize) {
+        self.select_after = None;
+        if let Some(r) = self.rows.get(row_idx) {
+            self.selected.set_at(r.url.clone(), row_idx);
+        } else {
+            self.selected.set(None, &self.rows);
+        }
     }
 }
 
@@ -109,9 +131,21 @@ impl StationTable {
         Some(list.index.playing.get(&list.rows, at).into_owned())
     }
 
+    /// The acting selected station's URL without cloning the row, or None when no shown row is selected.
+    pub fn selected_acting_url(&self) -> Option<&str> {
+        let at = self.list.acting_selection()?;
+        self.list.rows.get(at).map(|r| r.url.as_str())
+    }
+
     pub fn select_url(&mut self, url: Option<String>, cx: &mut Context<Self>) {
         self.list.select_after = None;
         self.list.selected.set(url, &self.list.rows);
+        cx.emit(TableEvent::Selected(self.selected_row()));
+        cx.notify();
+    }
+
+    pub(super) fn select_row_at(&mut self, row_idx: usize, cx: &mut Context<Self>) {
+        self.list.select_row_at(row_idx);
         cx.emit(TableEvent::Selected(self.selected_row()));
         cx.notify();
     }
@@ -136,8 +170,8 @@ impl StationTable {
             self.select_url(None, cx);
             return;
         };
-        let url = self.list.rows.get(self.list.order[i] as usize).map(|r| r.url.clone());
-        self.select_url(url, cx);
+        let row_idx = self.list.order[i] as usize;
+        self.select_row_at(row_idx, cx);
     }
 
     /// Next or previous row of the visible, sorted and filtered list; clamped, no wrap. Returns the row now selected, or
@@ -148,8 +182,7 @@ impl StationTable {
 
     /// Where the selected row is in the list as shown.
     pub(super) fn selected_place(&self) -> Option<usize> {
-        let idx = self.list.selected.index(&self.list.rows)?;
-        self.list.order.iter().position(|&i| i == idx as u32)
+        self.list.selected_place()
     }
 
     pub(super) fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -161,8 +194,8 @@ impl StationTable {
         let Some((next, moved)) = step_index(self.selected_place(), self.list.order.len(), delta) else {
             return false;
         };
-        let url = self.list.rows[self.list.order[next] as usize].url.clone();
-        self.select_url(Some(url), cx);
+        let row_idx = self.list.order[next] as usize;
+        self.select_row_at(row_idx, cx);
         self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
         moved
     }

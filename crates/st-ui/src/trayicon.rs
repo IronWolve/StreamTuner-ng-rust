@@ -46,6 +46,21 @@ impl Canvas {
             }
         }
     }
+    /// Filled trapezoid between vertical edges at `x0` (`y0a..y0b`) and `x1` (`y1a..y1b`).
+    fn trapezoid(&mut self, x0: f32, y0a: f32, y0b: f32, x1: f32, y1a: f32, y1b: f32) {
+        let span = x1 - x0;
+        if span <= 0.0 {
+            return;
+        }
+        for xx in x0.floor() as i32..x1.ceil() as i32 {
+            let t = ((xx as f32 + 0.5 - x0) / span).clamp(0.0, 1.0);
+            let ya = y0a + (y1a - y0a) * t;
+            let yb = y0b + (y1b - y0b) * t;
+            for yy in ya.floor() as i32..yb.ceil() as i32 {
+                self.put(xx, yy);
+            }
+        }
+    }
     fn seg(&mut self, (x0, y0): (f32, f32), (x1, y1): (f32, f32), w: f32) {
         let steps = ((x1 - x0).abs().max((y1 - y0).abs()) * 2.0).ceil().max(1.0) as i32;
         for i in 0..=steps {
@@ -68,8 +83,8 @@ pub fn glyph(key: &str, size: u32) -> RgbaImage {
     glyph_muted(key, size, false)
 }
 
-/// The same picture with a slash across it while the sound is muted.
-pub fn glyph_muted(key: &str, size: u32, muted: bool) -> RgbaImage {
+/// Render the 256x256 master canvas once so callers needing multiple sizes can scale it without re-rasterising.
+fn render_master(key: &str, muted: bool) -> RgbaImage {
     const S: u32 = 256; // drawn large, then reduced for smooth edges
     let k = S as f32 / 64.0;
     let mut bg = Canvas { img: RgbaImage::new(S, S), ink: Rgba([28, 31, 36, 255]) };
@@ -86,12 +101,7 @@ pub fn glyph_muted(key: &str, size: u32, muted: bool) -> RgbaImage {
         }
         "speaker" => {
             c.rect(14.0 * k, 25.0 * k, 9.0 * k, 14.0 * k);
-            for i in 0..=100 {
-                let t = i as f32 / 100.0;
-                c.seg(p(23.0, 25.0 - 11.0 * t), p(23.0, 39.0 + 11.0 * t), 1.5 * k);
-                let x = 23.0 + 12.0 * t;
-                c.seg(p(x, 25.0 - 11.0 * t), p(x, 39.0 + 11.0 * t), 1.5 * k);
-            }
+            c.trapezoid(23.0 * k, 25.0 * k, 39.0 * k, 35.0 * k, 14.0 * k, 50.0 * k);
             c.arc(37.0 * k, 32.0 * k, 9.0 * k, -0.9, 0.9, 3.0 * k);
             c.arc(37.0 * k, 32.0 * k, 15.0 * k, -0.9, 0.9, 3.0 * k);
         }
@@ -129,7 +139,19 @@ pub fn glyph_muted(key: &str, size: u32, muted: bool) -> RgbaImage {
         c.ink = Rgba([239, 119, 113, 255]);
         c.seg(p(14.0, 14.0), p(50.0, 50.0), 4.0 * k);
     }
-    resize(&c.img, size, size, FilterType::Triangle)
+    c.img
+}
+
+/// The same picture with a slash across it while the sound is muted.
+pub fn glyph_muted(key: &str, size: u32, muted: bool) -> RgbaImage {
+    let master = render_master(key, muted);
+    resize(&master, size, size, FilterType::Triangle)
+}
+
+/// Render the master once and scale it to every requested size in order.
+pub fn glyph_muted_sizes(key: &str, sizes: &[u32], muted: bool) -> Vec<RgbaImage> {
+    let master = render_master(key, muted);
+    sizes.iter().map(|&size| resize(&master, size, size, FilterType::Triangle)).collect()
 }
 
 #[cfg(test)]

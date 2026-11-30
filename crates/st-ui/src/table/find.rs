@@ -65,6 +65,7 @@ pub(super) fn find_column(wanted: &Col, shown: &[ColumnDef]) -> Col {
 }
 
 /// What typing is compared with: the text in the cell, without the favourite star and the thousands commas.
+#[cfg(test)]
 pub(super) fn match_text(cell: &str, col: &Col, numeric: bool) -> String {
     let text = match col {
         Col::Title => cell.strip_prefix("\u{2605} ").unwrap_or(cell).to_string(),
@@ -74,13 +75,154 @@ pub(super) fn match_text(cell: &str, col: &Col, numeric: bool) -> String {
     st_core::compat::case_fold(&text)
 }
 
-impl StationTable {
-    /// What a row holds in a column, as typing compares it.
-    pub(super) fn typed_text(&self, r: &Row, c: &Col) -> String {
-        let numeric = self.columns.iter().any(|d| d.col == *c && d.numeric);
-        match_text(&self.cell(r, c), c, numeric)
+/// Small stack buffer for formatting numeric values without heap allocations during type-ahead scans.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
     }
 
+    fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let b = s.as_bytes();
+        if self.len + b.len() > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + b.len()].copy_from_slice(b);
+        self.len += b.len();
+        Ok(())
+    }
+}
+
+/// True when `case_fold(value).starts_with(folded_prefix)`, using a zero-allocation ASCII fast path whenever both
+/// strings are ASCII and falling back to full Unicode case folding otherwise.
+pub(super) fn starts_with_folded(value: &str, folded_prefix: &str, prefix_ascii: bool) -> bool {
+    if folded_prefix.is_empty() {
+        return true;
+    }
+    if prefix_ascii && value.is_ascii() {
+        let vb = value.as_bytes();
+        let pb = folded_prefix.as_bytes();
+        return vb.len() >= pb.len() && vb[..pb.len()].eq_ignore_ascii_case(pb);
+    }
+    st_core::compat::case_fold(value).starts_with(folded_prefix)
+}
+
+/// Direct type-ahead prefix match against raw row data without display formatting, `is_fav` lookups or `Row` cloning.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn row_starts_with_folded(
+    rows: &[Row],
+    playing: &PlayingRows,
+    idx: usize,
+    col: &Col,
+    numeric: bool,
+    extra_kind: Option<st_core::ExtraKind>,
+    source: Option<&crate::address::SourceFn>,
+    prefix: &str,
+    prefix_ascii: bool,
+) -> bool {
+    let r = &rows[idx];
+    match col {
+        Col::Title => starts_with_folded(&r.title, prefix, prefix_ascii),
+        Col::Genre => starts_with_folded(&r.genre, prefix, prefix_ascii),
+        Col::Bitrate => {
+            if r.bitrate == 0 {
+                return prefix.is_empty();
+            }
+            let mut sb = StackBuf::<16>::new();
+            let _ = std::fmt::write(&mut sb, format_args!("{}k", r.bitrate));
+            starts_with_folded(sb.as_str(), prefix, prefix_ascii)
+        }
+        Col::Format => {
+            if let Some(rest) = r.format.strip_prefix("audio/") {
+                if !rest.contains("audio/") {
+                    return starts_with_folded(rest, prefix, prefix_ascii);
+                }
+            } else if !r.format.contains("audio/") {
+                return starts_with_folded(&r.format, prefix, prefix_ascii);
+            }
+            starts_with_folded(&r.format.replace("audio/", ""), prefix, prefix_ascii)
+        }
+        Col::Listeners => {
+            if r.listeners == 0 {
+                return prefix.is_empty();
+            }
+            let mut sb = StackBuf::<16>::new();
+            let _ = std::fmt::write(&mut sb, format_args!("{}", r.listeners));
+            starts_with_folded(sb.as_str(), prefix, prefix_ascii)
+        }
+        Col::Votes => {
+            if r.votes == 0 {
+                return prefix.is_empty();
+            }
+            let mut sb = StackBuf::<16>::new();
+            let _ = std::fmt::write(&mut sb, format_args!("{}", r.votes));
+            starts_with_folded(sb.as_str(), prefix, prefix_ascii)
+        }
+        Col::Country => starts_with_folded(&r.country, prefix, prefix_ascii),
+        Col::Description => starts_with_folded(&r.description, prefix, prefix_ascii),
+        Col::Playing => starts_with_folded(playing.text(rows, idx), prefix, prefix_ascii),
+        Col::Url => {
+            let shown = crate::address::shown(&r.url);
+            let disp = st_core::security::display_url(&shown);
+            starts_with_folded(&disp, prefix, prefix_ascii)
+        }
+        Col::Homepage => {
+            if r.homepage.is_empty() {
+                return prefix.is_empty();
+            }
+            let disp = st_core::security::display_url(&r.homepage);
+            starts_with_folded(&disp, prefix, prefix_ascii)
+        }
+        Col::Listformat => {
+            if prefix_ascii && r.listformat.is_ascii() {
+                starts_with_folded(&r.listformat, prefix, true)
+            } else {
+                starts_with_folded(&r.listformat.to_uppercase(), prefix, prefix_ascii)
+            }
+        }
+        Col::Source => {
+            let s = source.map(|f| f(r)).unwrap_or_default();
+            starts_with_folded(&s, prefix, prefix_ascii)
+        }
+        Col::Extra(k) => match r.extra.iter().find(|(x, _)| x == k).map(|(_, v)| v) {
+            None => prefix.is_empty(),
+            Some(ExtraValue::Int(i)) => {
+                let mut sb = StackBuf::<24>::new();
+                let _ = std::fmt::write(&mut sb, format_args!("{i}"));
+                starts_with_folded(sb.as_str(), prefix, prefix_ascii)
+            }
+            Some(ExtraValue::Float(f)) => {
+                let mut sb = StackBuf::<48>::new();
+                if std::fmt::write(&mut sb, format_args!("{f}")).is_ok() {
+                    starts_with_folded(sb.as_str(), prefix, prefix_ascii)
+                } else {
+                    starts_with_folded(&format!("{f}"), prefix, prefix_ascii)
+                }
+            }
+            Some(ExtraValue::Text(t)) => {
+                if extra_kind == Some(st_core::ExtraKind::Date) {
+                    starts_with_folded(&local_time(t), prefix, prefix_ascii)
+                } else if numeric && t.contains(',') {
+                    starts_with_folded(&t.replace(',', ""), prefix, prefix_ascii)
+                } else {
+                    starts_with_folded(t, prefix, prefix_ascii)
+                }
+            }
+        },
+    }
+}
+
+impl StationTable {
     /// Type-ahead: characters typed within a second pick the first entry of the clicked column that starts with them;
     /// the same letter again steps on to the next entry that starts with it.
     pub(super) fn type_ahead(&mut self, typed: &str, cx: &mut Context<Self>) {
@@ -90,14 +232,21 @@ impl StationTable {
 
     pub(super) fn jump(&mut self, prefix: &str, after: bool, cx: &mut Context<Self>) {
         let col = find_column(&self.find_col, &self.visible());
+        let numeric = self.columns.iter().any(|d| d.col == col && d.numeric);
+        let extra_kind = match &col {
+            Col::Extra(k) => self.extra.iter().find(|e| &e.key == k).map(|e| e.kind),
+            _ => None,
+        };
+        let source = if col == Col::Source { crate::address::source_provider() } else { None };
+        let prefix_ascii = prefix.is_ascii();
         let hit = find_from(self.list.order.len(), self.selected_place(), after, |vi| {
-            let row = self.list.index.playing.get(&self.list.rows, self.list.order[vi] as usize);
-            self.typed_text(&row, &col).starts_with(prefix)
+            let idx = self.list.order[vi] as usize;
+            row_starts_with_folded(&self.list.rows, &self.list.index.playing, idx, &col, numeric, extra_kind, source.as_ref(), prefix, prefix_ascii)
         });
         self.find.missed = hit.is_none();
         if let Some(vi) = hit {
-            let url = self.list.rows[self.list.order[vi] as usize].url.clone();
-            self.select_url(Some(url), cx);
+            let row_idx = self.list.order[vi] as usize;
+            self.select_row_at(row_idx, cx);
             // a row already on screen does not move; a long jump lands in the middle
             self.scroll.scroll_to_item(vi, ScrollStrategy::Center);
         }
