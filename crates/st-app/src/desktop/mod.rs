@@ -170,8 +170,9 @@ impl RootView {
         cx.subscribe(&table, |this, _t, ev: &TableEvent, cx| this.on_table(ev, cx)).detach();
         let me = cx.entity();
         table.update(cx, |t, _| {
-            t.set_context_menu(std::rc::Rc::new(move |menu, row, _w, cx| {
+            t.set_context_menu(std::rc::Rc::new(move |menu, row, window, cx| {
                 let m = me.clone();
+                let mc = me.clone();
                 let r = row.clone();
                 let is_fav = m.read(cx).app.controller.is_favorite(&r.url);
                 let in_local = m.read(cx).app.controller.view.current_service.as_deref() == Some("local");
@@ -254,7 +255,8 @@ impl RootView {
                         })
                     }));
                 }
-                menu
+                // choose the fields for this feed
+                menu.separator().submenu("Columns", window, cx, move |sub, _w, cx| menus::columns_items(sub, &mc, cx))
             }));
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter loaded stations"));
