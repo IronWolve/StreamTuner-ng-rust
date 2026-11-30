@@ -44,12 +44,14 @@ pub struct RadioBrowser {
     discovery_url: String,
     /// `Some(base)` bypasses discovery and uses `{base}/json/{endpoint}` (tests).
     fixed_base: Option<String>,
+    /// A mirror's address, with `{}` standing for its name (tests point it at local stand-ins).
+    mirror_base: String,
     state: Mutex<State>,
 }
 
 impl RadioBrowser {
     pub fn new() -> RadioBrowser {
-        RadioBrowser { discovery_url: "https://all.api.radio-browser.info/json/servers".into(), fixed_base: None, state: Mutex::new(State::default()) }
+        RadioBrowser { discovery_url: "https://all.api.radio-browser.info/json/servers".into(), fixed_base: None, mirror_base: "https://{}.api.radio-browser.info".into(), state: Mutex::new(State::default()) }
     }
 
     /// Tests: talk to one fixed base URL such as `http://127.0.0.1:1234`.
@@ -149,7 +151,7 @@ impl RadioBrowser {
             if ctx.cancel.is_cancelled() {
                 return Err(ProviderError { text: "request cancelled".into(), origin: None });
             }
-            let (url, mut o) = mk(format!("https://{srv}.api.radio-browser.info/json/{endpoint}"));
+            let (url, mut o) = mk(format!("{}/json/{endpoint}", self.mirror_base.replace("{}", srv)));
             let remaining = ctx.deadline.saturating_duration_since(Instant::now());
             o.timeout = Self::attempt_timeout(timeout, remaining, attempts - index, good.as_deref() == Some(srv));
             if o.timeout.is_zero() {
