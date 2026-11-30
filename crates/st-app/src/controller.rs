@@ -152,7 +152,7 @@ enum Event {
     Cats { cgen: u64, svc: u64, cid: String, result: st_core::CallResult<CallData>, fresh: bool },
     RowsDisk { token: Token, cid: String, cat: String, hit: Option<(Vec<Row>, f64, usize)> },
     ListenerRows { token: Token, rows: Vec<Row> },
-    Page { token: Token, cid: String, rows: Vec<Row>, cost: usize, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool },
+    Page { token: Token, cid: String, rows: Vec<Row>, cost: usize, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool },
     Resolved { lookup: u64, row: Row, result: st_core::CallResult<CallData> },
     Transfer(transfer::TransferKind, transfer::TransferDone),
     AllPage { view: u64, cid: String, rows: Vec<Row>, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool },
@@ -240,8 +240,8 @@ struct LoadHandle {
     partial: bool,
     errors: Vec<String>,
     capped: bool,
-    /// Set when a later page listed only stations already collected, so the load ended there.
-    note: String,
+    /// What the sources said about pages that arrived (rejected rows, for one): the first two different ones.
+    notes: Vec<String>,
     cost: usize,
 }
 
@@ -678,7 +678,6 @@ impl Controller {
         self.disk_cancel = CancelToken::new();
         self.view.loading = false;
         self.view.can_cancel = false;
-        self.view.in_search = false;
         self.view.notice_tip.clear();
     }
 
@@ -717,6 +716,7 @@ impl Controller {
         v.row_patch.clear();
         v.rows_rev += 1;
         v.search_text.clear();
+        v.in_search = false;
         v.notice.clear();
         v.can_retry = false;
         v.categories_loading = true;
@@ -925,6 +925,7 @@ impl Controller {
         self.view.current_category = Some(cat.to_string());
         self.record_nav();
         self.view.search_text.clear();
+        self.view.in_search = false;
         self.view.notice.clear();
         self.view.can_retry = false;
         self.view.rows = Arc::new(Vec::new());
@@ -1028,7 +1029,7 @@ impl Controller {
         let meta = self.meta(cid);
         let stop_on_repeat = search.is_none() && !meta.as_ref().is_some_and(|m| m.overlapping_pages);
         let (ps, pb) = meta.as_ref().map_or((None, None), |m| (m.page_size, m.page_batch_size));
-        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), partial: false, errors: Vec::new(), capped: false, note: String::new(), cost: 0 });
+        self.load = Some(LoadHandle { token, cancel: cancel.clone(), cid: cid.into(), category: cat.into(), search: search.map(str::to_string), retain, cacheable: cacheable && search.is_none(), partial: false, errors: Vec::new(), capped: false, notes: Vec::new(), cost: 0 });
         self.view.loading = true;
         self.view.can_cancel = true;
         self.view.can_retry = false;
@@ -1041,6 +1042,10 @@ impl Controller {
                 Some(q) => format!("Searching {} for \u{201c}{q}\u{201d}\u{2026}", self.title_of(cid)),
                 None => format!("Loading {cat}\u{2026}"),
             };
+        } else if !self.view.rows.is_empty() {
+            self.view.notice = format!("Refreshing {cat} \u{2014} showing saved stations");
+        } else if self.view.notice.is_empty() {
+            self.view.notice = format!("Loading {cat}\u{2026}");
         }
         self.retain_buf.clear();
         self.live_buf.clear();
@@ -1075,7 +1080,7 @@ impl Controller {
                     // a failed continuation page is retried once after a second
                     if sent_any && !failed_once {
                         failed_once = true;
-                        let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), cost: 0, status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: false, retrying: true, repeated: false });
+                        let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), cost: 0, status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: false, retrying: true });
                         for _ in 0..20 {
                             if cancel.is_cancelled() {
                                 return;
@@ -1085,10 +1090,12 @@ impl Controller {
                         limit = pb.or(Some(inf)).filter(|l| *l != inf);
                         continue;
                     }
-                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), cost: 0, status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true, retrying: false, repeated: false });
+                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: Vec::new(), cost: 0, status: r.status, message: r.message.clone(), errors: Vec::new(), complete: false, last: true, retrying: false });
                     return;
                 }
                 sent_any = true;
+                // every page has its own retry
+                failed_once = false;
                 let mut rows = match r.data {
                     Some(CallData::Rows(rows)) => rows,
                     _ => Vec::new(),
@@ -1118,7 +1125,7 @@ impl Controller {
                     let slice: Vec<Row> = rest.by_ref().take(SLICE).collect();
                     let end = rest.len() == 0;
                     let cost = slice.iter().map(row_cost).sum();
-                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: slice, cost, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete && !capped && !repeated, last: end && !more, retrying: false, repeated: end && repeated });
+                    let _ = tx.send(Event::Page { token, cid: cid_s.clone(), rows: slice, cost, status: r.status, message: r.message.clone(), errors: std::mem::take(&mut errors), complete: r.complete && !capped && !repeated, last: end && !more, retrying: false });
                     if end {
                         break;
                     }
@@ -1180,6 +1187,12 @@ impl Controller {
             }
             return;
         }
+        // results are never shown as the category: Reload on a search view goes back to the category first
+        if self.view.in_search {
+            self.leave_search_for_reload(&cid, cat.as_deref());
+        }
+        self.view.notice.clear();
+        self.view.can_retry = false;
         self.set_status(&format!("Refreshing {title} \u{2014} saved stations remain available"), false, None);
         // the provider's snapshot goes stale before either job starts: whichever runs first must fetch, not be handed
         // the old list (which would then be saved as fresh)
@@ -1190,11 +1203,24 @@ impl Controller {
             let derived = self.meta(&cid).and_then(|m| m.listeners_category) == Some(c.clone());
             if !derived {
                 self.view_gen += 1;
-                self.start_load(&cid, &c, None, true, true);
+                // old rows are kept only when there are some: after a failed first load the pages show as they come
+                let retain = !self.view.rows.is_empty();
+                self.start_load(&cid, &c, None, retain, true);
             } else if let Some(all) = self.meta(&cid).and_then(|m| m.all_category) {
                 self.start_load(&cid, &all, None, true, true);
             }
         }
+    }
+
+    /// The search view gives way to what is saved of its category (nothing for the derived view).
+    fn leave_search_for_reload(&mut self, cid: &str, cat: Option<&str>) {
+        self.cancel_load();
+        self.view.in_search = false;
+        self.view.search_text.clear();
+        self.view.rows = cat.and_then(|c| self.mem.peek_rows(cid, c)).unwrap_or_default();
+        self.view.live_titles.clear();
+        self.view.row_patch.clear();
+        self.view.rows_rev += 1;
     }
 
     pub fn retry(&mut self) {
@@ -1241,6 +1267,7 @@ impl Controller {
         }
         self.cancel_load();
         self.view.search_text.clear();
+        self.view.in_search = false;
         match self.view.current_category.clone() {
             Some(c) => self.select_category(&c),
             None => {
@@ -2217,14 +2244,8 @@ impl Controller {
                         // a failed list must not keep a Back or Forward aimed at it
                         self.nav_target = None;
                         self.want_category = None;
-                        if self.view.categories.is_empty() {
-                            self.view.categories_loading = false;
-                            let msg = if result.message.is_empty() { "No categories returned".to_string() } else { result.message.clone() };
-                            self.view.notice = format!("Unable to load {cid}: {}", self.redact(&msg));
-                            self.view.can_retry = true;
-                            let text = self.view.notice.clone();
-                            self.set_status(&text, false, None);
-                        }
+                        self.view.categories_loading = false;
+                        self.categories_failed(&cid, &result.message);
                     }
                 }
             }
@@ -2263,9 +2284,9 @@ impl Controller {
                 self.view.notice.clear();
                 self.set_status(&format!("{} stations with listeners", n(count)), false, None);
             }
-            Event::Page { token, cid, rows, cost, status, message, errors, complete, last, retrying, repeated } => {
+            Event::Page { token, cid, rows, cost, status, message, errors, complete, last, retrying } => {
                 self.pages_applied += 1;
-                self.on_page(token, cid, rows, cost, status, message, errors, complete, last, retrying, repeated);
+                self.on_page(token, cid, rows, cost, status, message, errors, complete, last, retrying);
                 if self.ra.is_some() && last {
                     // the open list is loaded: its feed's other lists may go now, and a run that has nothing left
                     // ends here, so its summary is the last word
@@ -2291,6 +2312,22 @@ impl Controller {
         }
     }
 
+    /// A category list could not be fetched: said whether or not an older one is listed (plan 5.2 item 6).
+    fn categories_failed(&mut self, cid: &str, message: &str) {
+        let msg = self.redact(if message.is_empty() { "No categories returned" } else { message });
+        let text = if self.view.rows.is_empty() {
+            format!("Unable to load {cid}: {msg}")
+        } else {
+            format!("Showing saved stations \u{2014} {cid}: {msg}")
+        };
+        // a search view keeps its own notice and Retry
+        if !self.view.in_search {
+            self.view.notice = text.clone();
+            self.view.can_retry = true;
+        }
+        self.set_status(&text, false, None);
+    }
+
     fn publish_foreground(&mut self, last: bool) {
         let base = self.view.rows.len();
         self.view.rows = Arc::new(if last { std::mem::take(&mut self.live_buf) } else { self.live_buf.clone() });
@@ -2301,17 +2338,12 @@ impl Controller {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn on_page(&mut self, token: Token, cid: String, mut rows: Vec<Row>, cost: usize, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool, repeated: bool) {
+    fn on_page(&mut self, token: Token, cid: String, mut rows: Vec<Row>, cost: usize, status: Status, message: String, errors: Vec<String>, complete: bool, last: bool, retrying: bool) {
         let Some(l) = &self.load else { return };
         if l.token.job != token.job || token.svc != self.svc_gen || token.view != self.view_gen {
             return;
         }
         let (retain, cacheable, category, search) = (l.retain, l.cacheable, l.category.clone(), l.search.clone());
-        if let Some(l) = self.load.as_mut() {
-            if repeated {
-                l.note = "Paging stopped: a page repeated stations already listed".into();
-            }
-        }
         if cid == FAVORITES {
             self.overlay_songs(&mut rows);
         }
@@ -2327,6 +2359,10 @@ impl Controller {
             l.partial |= !complete || !errors.is_empty();
             let room = 3usize.saturating_sub(l.errors.len());
             l.errors.extend(errors.iter().take(room).cloned());
+            let said = matches!(status, Status::Ok | Status::Empty | Status::Partial) && !message.is_empty() && message != "no results";
+            if said && l.notes.len() < 2 && !l.notes.contains(&message) {
+                l.notes.push(message.clone());
+            }
         }
         let mut capped = false;
         // the last page may hold only stations already listed: the list collected so far still has to be shown
@@ -2382,11 +2418,11 @@ impl Controller {
         };
         if !ok {
             let m = self.redact(&message);
-            if !self.view.rows.is_empty() {
-                self.view.notice = format!("Showing saved stations \u{2014} {cid}: {m}");
+            self.view.notice = if retain && !self.view.rows.is_empty() {
+                format!("Refresh failed; saved stations retained. {m}")
             } else {
-                self.view.notice = format!("Unable to load {cid}: {m}");
-            }
+                format!("Incomplete list: {m}")
+            };
             self.view.can_retry = true;
             self.set_status(&format!("\u{26a0} {}", self.view.notice.clone()), true, None);
             return;
@@ -2395,7 +2431,9 @@ impl Controller {
             let first: Vec<String> = errors.iter().take(3).cloned().collect();
             let listeners = self.meta(&cid).and_then(|m| m.listeners_category);
             let derived = search.is_none() && listeners.is_some() && self.view.current_category == listeners;
-            let txt = if derived && final_rows.is_empty() {
+            let txt = if let Some(q) = &search {
+                format!("{} results \u{2014} {title}: \u{201c}{q}\u{201d} (partial; retry available)", n(final_rows.len()))
+            } else if derived && final_rows.is_empty() {
                 // nothing is on screen: the listeners view cannot be made from a part of the list
                 format!("Partial list: {} stations loaded, so the stations with listeners cannot be listed. {}", n(self.retain_buf.len()), first.join(" "))
             } else {
@@ -2406,19 +2444,19 @@ impl Controller {
             self.set_status(&txt, false, None);
             return;
         }
-        if final_rows.is_empty() {
-            self.view.notice = if message.is_empty() || message == "no results" { self.empty_message() } else { message.clone() };
-        }
+        // a whole load: what an earlier failure or the refresh said no longer applies
+        self.view.notice = match final_rows.is_empty() {
+            false => String::new(),
+            true if message.is_empty() || message == "no results" => self.empty_message(),
+            true => message.clone(),
+        };
         let status_text = match &search {
             Some(q) => format!("{} results \u{2014} {title}: \u{201c}{q}\u{201d}", n(final_rows.len())),
             None => {
                 let mut t = format!("Loaded {} stations from {title}", n(final_rows.len()));
-                if !message.is_empty() && message != "no results" {
-                    t.push_str(&format!(" ({message})"));
-                }
-                if !done.note.is_empty() {
+                for note in &done.notes {
                     t.push(' ');
-                    t.push_str(&done.note);
+                    t.push_str(note);
                 }
                 t
             }
