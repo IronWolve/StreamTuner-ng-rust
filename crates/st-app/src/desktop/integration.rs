@@ -122,18 +122,17 @@ mod sys {
 }
 
 /// An OS pop-up for five seconds, handed to the system's notification service off the calling thread.
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn system_pop_up(title: String, body: String) {
     let _ = std::thread::Builder::new().name("notify".into()).spawn(move || pop_up_now(&title, &body));
 }
 
 /// The same pop-up, on the calling thread.
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn pop_up_now(title: &str, body: &str) {
     show_pop_up(title, body);
 }
 
-#[cfg(not(windows))]
 fn show_pop_up(title: &str, body: &str) {
     let _ = notify_rust::Notification::new().appname(st_core::identity::APP_NAME).summary(title).body(body).timeout(notify_rust::Timeout::Milliseconds(5000)).show();
 }

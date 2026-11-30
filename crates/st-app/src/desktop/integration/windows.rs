@@ -1,9 +1,10 @@
 //! Windows desktop integration: the tray icon (its menu is drawn by the app), the media keys as global hotkeys, the
 //! pop-ups, showing and hiding the window, and where a point of the screen is. A pop-up is the tray icon's own, so the
 //! system shows it under the program's name and icon (the executable's version information, written from the identity
-//! file) and nothing has to be installed or registered; while the tray icon is off there is none, as before the port.
+//! file) and nothing has to be installed or registered; while the tray icon is off it goes to the system's notification
+//! service instead.
 
-use super::rules::{pop_up_fields, show_step, tooltip, ClickGate, ShowStep};
+use super::rules::{pop_up_fields, pop_up_from, show_step, tooltip, ClickGate, PopUpFrom, ShowStep};
 use super::{FavoriteEntry, MediaKey, Playback, UiEvent};
 use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -108,12 +109,13 @@ impl Platform {
     pub fn set_favorites(&self, _titles: &[FavoriteEntry]) {}
     pub fn set_playback(&self, _pb: &Playback) {}
 
-    /// Show a pop-up from the tray icon; nothing while there is no icon to show it from.
+    /// Show a pop-up: from the tray icon, or through the system's service while there is no icon to show it from.
     pub fn notify(&self, title: &str, body: &str) {
-        let Some(tray) = &self.tray else { return };
-        if !self.look().visible {
+        let from = pop_up_from(self.tray.is_some(), self.look().visible);
+        let Some(tray) = self.tray.as_ref().filter(|_| from == PopUpFrom::TrayIcon) else {
+            super::system_pop_up(title.to_string(), body.to_string());
             return;
-        }
+        };
         let (title, body) = pop_up_fields(title, body);
         // SAFETY: the structure is plain data, and all zero is a valid value of it
         let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };

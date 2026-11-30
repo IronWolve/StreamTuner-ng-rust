@@ -42,6 +42,20 @@ pub(crate) fn show_step(visible: bool, minimised: bool) -> ShowStep {
     }
 }
 
+/// Where a pop-up of the tray platform comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PopUpFrom {
+    TrayIcon,
+    /// The system's notification service.
+    System,
+}
+
+/// The tray icon when there is one on screen, so the pop-up carries the program's own name; otherwise the system's
+/// service, since switching the icon off must not switch the pop-ups off.
+pub(crate) fn pop_up_from(icon_made: bool, icon_shown: bool) -> PopUpFrom {
+    if icon_made && icon_shown { PopUpFrom::TrayIcon } else { PopUpFrom::System }
+}
+
 /// Text for a fixed field of `N` UTF-16 units: ended by a zero, cut with an ellipsis, never through a pair of units.
 pub(crate) fn wide_field<const N: usize>(text: &str) -> [u16; N] {
     let mut field = [0u16; N];
