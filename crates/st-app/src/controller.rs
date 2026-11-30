@@ -760,12 +760,12 @@ impl Controller {
         let cached = self.cat_mem.get(cid).cloned();
         let direct = cid == FAVORITES || cid == LOCAL;
         if direct {
-            self.spawn_categories(svc, cid, Method::UpdateCategories);
+            self.spawn_categories(svc, cid, false);
         } else if let Some((names, stamp)) = cached {
             self.show_categories(cid, &names);
             self.ensure_category();
             if !stamp.is_fresh() {
-                self.spawn_categories(svc, cid, Method::UpdateCategories);
+                self.spawn_categories(svc, cid, false);
             }
         } else {
             let tx = self.tx.clone();
@@ -785,16 +785,16 @@ impl Controller {
                 }
                 let _ = tx.send(Event::CatsDisk { cgen, svc, cid: cid_s, hit });
             }).is_err() {
-                self.spawn_categories(svc, cid, Method::UpdateCategories);
+                self.spawn_categories(svc, cid, false);
             }
         }
     }
 
-    fn spawn_categories(&mut self, svc: u64, cid: &str, method: Method) {
+    /// `fresh`: a Reload asked, so the answer refills the list even when it is the same.
+    fn spawn_categories(&mut self, svc: u64, cid: &str, fresh: bool) {
         let host = self.d.host.clone();
         let tx = self.tx.clone();
         let cid_s = cid.to_string();
-        let fresh = method == Method::RefreshCategories;
         let cancel = self.cat_cancel.clone();
         let cgen = self.cache_gen;
         let job = move || {
@@ -1257,7 +1257,7 @@ impl Controller {
         // the old list (which would then be saved as fresh)
         self.d.host.invalidate_cache(&cid);
         let svc = self.svc_gen;
-        self.spawn_categories(svc, &cid, Method::RefreshCategories);
+        self.spawn_categories(svc, &cid, true);
         if let Some(c) = cat {
             let derived = self.meta(&cid).and_then(|m| m.listeners_category) == Some(c.clone());
             if !derived {
@@ -2024,7 +2024,6 @@ impl Controller {
             if error == st_host::messages::BACKGROUND_ALREADY {
                 return;
             }
-            let _ = error;
             if quiet {
                 self.view.notice = "Showing saved stations \u{2014} refresh incomplete; use Retry".into();
                 self.view.can_retry = true;
@@ -2130,21 +2129,6 @@ impl Controller {
             let saved = disk.save_rows_at(&cid, &cat, &rows, revision);
             note_cache_save(&files, &cid, saved);
         });
-    }
-
-    /// Options: Clear icon cache. Every regular file directly inside `icons/` goes except `.nobackup`.
-    pub fn clear_icon_cache(&mut self) -> usize {
-        let dir = self.d.files.root().join("icons");
-        let mut count = 0;
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.filter_map(Result::ok) {
-                let is_file = e.file_type().is_ok_and(|t| t.is_file());
-                if is_file && e.file_name() != ".nobackup" && std::fs::remove_file(e.path()).is_ok() {
-                    count += 1;
-                }
-            }
-        }
-        count
     }
 
     /// Options: Clear station cache. Memory snapshots go and running background refreshes are discarded at once; the
@@ -2312,10 +2296,10 @@ impl Controller {
                         self.show_categories(&cid, &arc);
                         self.ensure_category();
                         if !stamp.is_fresh() {
-                            self.spawn_categories(svc, &cid, Method::UpdateCategories);
+                            self.spawn_categories(svc, &cid, false);
                         }
                     }
-                    None => self.spawn_categories(svc, &cid, Method::UpdateCategories),
+                    None => self.spawn_categories(svc, &cid, false),
                 }
             }
             Event::Cats { cgen, svc, cid, result, fresh } => {
@@ -3063,6 +3047,3 @@ fn note_cache_save(files: &st_store::files::Files, cid: &str, saved: st_store::R
         }
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: &Bookmarks) {}

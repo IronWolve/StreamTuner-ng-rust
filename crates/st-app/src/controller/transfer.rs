@@ -434,13 +434,4 @@ impl Controller {
             self.hold_notice(&d.text);
         }
     }
-
-    /// Bytes under `cache/` and `icons/` of the data folder (Options: Disk usage).
-    pub fn disk_usage(&self) -> (u64, u64) {
-        fn dir_bytes(p: &Path) -> u64 {
-            std::fs::read_dir(p).map(|rd| rd.filter_map(Result::ok).filter_map(|e| e.metadata().ok()).filter(|m| m.is_file()).map(|m| m.len()).sum()).unwrap_or(0)
-        }
-        let root = self.d.files.root();
-        (dir_bytes(&root.join("cache")), dir_bytes(&root.join("icons")))
-    }
 }
