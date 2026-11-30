@@ -9,6 +9,7 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::prelude::*;
@@ -35,7 +36,8 @@ pub struct OptionsView {
     dim: Entity<SliderState>,
     threads: Entity<SliderState>,
     buffer: Entity<SliderState>,
-    scroll: ScrollHandle,
+    /// One per tab, so a tab scrolled down does not move the others.
+    scroll: [ScrollHandle; TABS.len()],
     /// What the Cache & Data tab shows: measured off the UI thread when the tab opens and after a clear or an import, never
     /// while painting. `None` until the first measurement is back.
     usage: Option<Usage>,
@@ -95,6 +97,27 @@ fn hint(t: &Tokens, text: &str) -> Div {
 
 fn mb(n: u64) -> String {
     format!("{:.1} MB", n as f64 / 1_048_576.0)
+}
+
+/// What the status dot says when the mouse rests on it.
+fn health_tip(health: &st_host::Health) -> String {
+    let reason = if health.auto_disabled { "Switched off after repeated errors; Reload (F5) on this service switches it back on. " } else { "" };
+    // a service that was never asked is grey, like one switched off
+    let status = health.status.unwrap_or(st_core::Status::Disabled);
+    let message = if health.message.is_empty() { String::new() } else { format!(" \u{2014} {}", health.message) };
+    let grey = if status == st_core::Status::Disabled && !health.auto_disabled { "\nGrey = not asked yet since the app started (or switched off)." } else { "" };
+    format!("{reason}Last result: {}{message}{grey}\nView Log shows the details.", status.as_str())
+}
+
+/// A tooltip that wraps its text, so a long one stays inside a narrow window.
+fn wrapped_tip(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) -> AnyView {
+    let text: SharedString = text.into();
+    Tooltip::element(move |_w, _cx| div().max_w(px(340.0)).child(text.clone())).build(window, cx)
+}
+
+/// The file a theme export writes: the chosen one, with `.json` added to a name that lacks it.
+fn export_path(path: std::path::PathBuf) -> std::path::PathBuf {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { path } else { st_store::files::append_extension(path, "json") }
 }
 
 fn theme_label(t: &Theme) -> String {
@@ -189,7 +212,7 @@ impl OptionsView {
         .detach();
         // the listen key is saved when the window goes, however it is closed
         cx.on_release(|this, cx| this.flush_key(cx)).detach();
-        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, buffer, scroll: ScrollHandle::new(), usage: None, usage_seq: 0 }
+        OptionsView { root, tab: 0, key, key_shown: shown, key_dirty: false, key_msg: String::new(), fonts, dim, threads, buffer, scroll: Default::default(), usage: None, usage_seq: 0 }
     }
 
     /// Measure the data folder on a background thread and show the result when it is back. A newer request supersedes an
@@ -277,7 +300,9 @@ impl OptionsView {
             let Some(m) = host.meta(&id) else { continue };
             let (enabled, visible) = (host.is_enabled(&id), host.is_visible(&id));
             let icons = settings.get_bool(&format!("stream_icons_{id}"), true);
-            let dot = super::dot(host.health(&id).status);
+            let dot = super::dot(host.status(&id));
+            let tip_host = host.clone();
+            let tip_id = id.clone();
             let (h1, h2, h3, r1, r2, r3) = (host.clone(), host.clone(), settings.clone(), self.root.clone(), self.root.clone(), self.root.clone());
             let (i1, i2, i3, i4) = (id.clone(), id.clone(), id.clone(), id.clone());
             let title = m.title.clone();
@@ -291,7 +316,8 @@ impl OptionsView {
                             .flex_row()
                             .items_center()
                             .gap_3()
-                            .child(div().size(px(9.0)).rounded_full().bg(dot))
+                            // the log and the counts are copied only when the tip is asked for
+                            .child(div().id(SharedString::from(format!("dot-{id}"))).p(px(3.0)).child(div().size(px(9.0)).rounded_full().bg(dot)).tooltip(move |window, cx| wrapped_tip(health_tip(&tip_host.health(&tip_id)), window, cx)))
                             .child(div().flex_1().child(Checkbox::new(SharedString::from(format!("en-{id}"))).label(m.title.clone()).checked(enabled).on_click(cx.listener(move |_this, on: &bool, _w, cx| {
                                 // the box is drawn from the last render: store the state it asks for and redraw this window
                                 h1.set_enabled(&i1, *on);
@@ -301,10 +327,10 @@ impl OptionsView {
                                 });
                                 cx.notify();
                             }))))
-                            .child(Checkbox::new(SharedString::from(format!("ic-{id}"))).label("icons").checked(icons).tooltip("Load each station's icon from its stream when available (if possible). Off = just this service's logo for every station \u{2014} handy on huge directories.").on_click(cx.listener(move |_this, on: &bool, _w, cx| {
+                            .child(div().id(SharedString::from(format!("ic-tip-{id}"))).tooltip(|window, cx| wrapped_tip("Load each station's icon from its stream when available (if possible). Off = just this service's logo for every station \u{2014} handy on huge directories.", window, cx)).child(Checkbox::new(SharedString::from(format!("ic-{id}"))).label("icons").checked(icons).on_click(cx.listener(move |_this, on: &bool, _w, cx| {
                                 let _ = h3.set(&format!("stream_icons_{i2}"), Value::Bool(*on));
                                 cx.notify();
-                            })))
+                            }))))
                             .child(Checkbox::new(SharedString::from(format!("sb-{id}"))).label("Show in sidebar").checked(visible).disabled(!enabled).on_click(cx.listener(move |_this, on: &bool, _w, cx| {
                                 h2.set_visible(&i3, *on);
                                 r2.update(cx, |r, cx| {
@@ -370,7 +396,7 @@ impl OptionsView {
                 r2.update(cx, |r, cx| {
                     let Some(theme) = r.themes.iter().find(|x| x.id == id).cloned() else { return };
                     r.pick_save(&format!("{id}.json"), cx, move |this, path, cx| {
-                        let path = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json")) { path } else { st_store::files::append_extension(path, "json") };
+                        let path = export_path(path);
                         if let Err(e) = st_store::files::atomic_export(&path, st_theme::theme_file_text(&theme).as_bytes()) {
                             this.info_dialog("Export failed", &e.to_string(), cx);
                         }
@@ -647,6 +673,7 @@ fn dir_total(p: &std::path::Path) -> u64 {
 impl Render for OptionsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx).clone();
+        let scroll = self.scroll[self.tab].clone();
         // the card grows with the tab's contents; it scrolls only when the window is too short to show them all
         // (title bar, tab bar, footer and the card's top margin take about 215 px)
         let window_h: f32 = window.viewport_size().height.into();
@@ -673,8 +700,8 @@ impl Render for OptionsView {
             .child(
                 div()
                     .relative()
-                    .child(div().id("opt-scroll").max_h(px(body_max)).overflow_y_scroll().track_scroll(&self.scroll).pr_4().child(body))
-                    .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always))),
+                    .child(div().id(("opt-scroll", self.tab)).max_h(px(body_max)).overflow_y_scroll().track_scroll(&scroll).pr_4().child(body))
+                    .child(div().absolute().top_0().bottom_0().right_0().w(Scrollbar::width()).child(Scrollbar::vertical(&scroll).mode(ScrollbarMode::Always))),
             )
     }
 }
