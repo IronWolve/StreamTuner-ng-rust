@@ -11,3 +11,10 @@ st-theme = { path = "../st-theme" }
 gpui-kit = { version = "0.11", default-features = false, features = ["component", "assets"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "ico"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+
+# The toolkit's own feature for the older display protocol cannot be switched on here: it also names an optional
+# package this workspace does not use, which the lock file would then have to carry. Its platform layer takes the
+# same switch directly, at the exact version the toolkit pins. Without it the program starts with no window on a
+# desktop that offers only that protocol.
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+gpui-pre-platform = { version = "=0.3.14", default-features = false, features = ["x11"] }
