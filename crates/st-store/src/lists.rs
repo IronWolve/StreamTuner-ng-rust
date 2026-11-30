@@ -418,10 +418,15 @@ impl LocalStations {
         self.state.lock().unwrap().rows.clone()
     }
 
-    fn save(&self, rows: &Arc<Vec<Row>>, budget: u64) -> Result<()> {
+    fn check_size(budget: u64) -> Result<()> {
         if 4096 + budget > MAX_STORE_BYTES {
             return Err(StoreError::msg("Local stations would exceed the supported storage limit"));
         }
+        Ok(())
+    }
+
+    fn save(&self, rows: &Arc<Vec<Row>>, budget: u64) -> Result<()> {
+        Self::check_size(budget)?;
         let rows = rows.clone();
         self.files.save_deferred("local", move || with_schema(vec![("stations", values(&rows))]), Layout::Pretty, MAX_STORE_BYTES)
     }
@@ -480,6 +485,10 @@ impl LocalStations {
         }
         let budget = budget + budget_of(&additions);
         let added = additions.len();
+        // refused while planning: a backup import must not save Favorites and then find that Local cannot take its part
+        if added > 0 {
+            Self::check_size(budget)?;
+        }
         let cand = baseline.iter().cloned().chain(additions).collect();
         Ok(LocalPlan { added, cand: Arc::new(cand), baseline, budget })
     }
