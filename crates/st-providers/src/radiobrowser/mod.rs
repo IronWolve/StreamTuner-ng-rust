@@ -27,6 +27,8 @@ const MIN_COUNTRY_STATIONS: i64 = 10;
 const MAX_MIRRORS_PER_CALL: usize = 3;
 const ALL_LIMIT: usize = 100_000;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
+/// Left over for the call to hand back the genres when the optional country list takes all the rest.
+const CATEGORY_MARGIN: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 struct State {
@@ -134,12 +136,13 @@ impl RadioBrowser {
                 Ok(_) => {}
             }
         }
-        let order: Vec<String> = {
+        let (order, good): (Vec<String>, Option<String>) = {
             let s = self.state.lock().unwrap();
-            match &s.good {
+            let order = match &s.good {
                 Some(g) => std::iter::once(g.clone()).chain(s.order.iter().filter(|x| *x != g).cloned()).collect(),
                 None => s.order.clone(),
-            }
+            };
+            (order, s.good.clone())
         };
         let mut last: Option<ProviderError> = None;
         let attempts = order.len().min(MAX_MIRRORS_PER_CALL);
@@ -148,7 +151,8 @@ impl RadioBrowser {
                 return Err(ProviderError { text: "request cancelled".into(), origin: None });
             }
             let (url, mut o) = mk(format!("https://{srv}.api.radio-browser.info/json/{endpoint}"));
-            o.timeout = timeout.min(ctx.deadline.saturating_duration_since(Instant::now()) / (attempts - index) as u32);
+            let remaining = ctx.deadline.saturating_duration_since(Instant::now());
+            o.timeout = Self::attempt_timeout(timeout, remaining, attempts - index, good.as_deref() == Some(srv));
             if o.timeout.is_zero() {
                 break;
             }
@@ -165,6 +169,13 @@ impl RadioBrowser {
             }
         }
         Err(last.unwrap_or_else(|| ProviderError::new("RuntimeError", "no radio-browser mirror reachable", origin)))
+    }
+
+    /// The wait allowed on one mirror: an equal share of what the call has left, so a dead one leaves time for the next;
+    /// the mirror that has just been answering gets all of its time.
+    fn attempt_timeout(timeout: Duration, remaining: Duration, attempts_left: usize, proven: bool) -> Duration {
+        let share = if proven { remaining } else { remaining / attempts_left as u32 };
+        timeout.min(share)
     }
 
     fn validate_reply(endpoint: &str, value: Value) -> ProviderResult<Value> {
@@ -342,11 +353,12 @@ impl Provider for RadioBrowser {
         names.sort();
         names.dedup();
         let mut optional = ctx.clone();
-        optional.deadline = ctx.deadline.min(Instant::now() + Duration::from_secs(5));
+        optional.deadline = ctx.deadline.checked_sub(CATEGORY_MARGIN).unwrap_or(ctx.deadline);
         let mut countries: Vec<String> = match self.country_map(&optional, true) {
             Ok(m) => m.into_keys().collect(),
             Err(e) if ctx.cancel.is_cancelled() => return Err(e),
-            Err(_) => Vec::new(),
+            // the countries seen last time stay: a slow reply must not take them out of the saved category list
+            Err(_) => self.state.lock().unwrap().countries.iter().flat_map(|m| m.keys().cloned()).collect(),
         };
         countries.sort();
         names.extend(countries);
