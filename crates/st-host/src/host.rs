@@ -556,12 +556,16 @@ impl PluginHost {
                     _ => unreachable!(),
                 };
                 let columns = self.columns_for(cid);
-                let Checked { rows: data, rejected, ignored } = check_rows(rows, local, &columns);
+                let checked = check_rows(rows, local, &columns);
+                let mut notes = checked.notes();
+                let Checked { rows: data, rejected, ignored, .. } = checked;
                 if !ignored.is_empty() {
-                    let mut g = self.inner.lock().unwrap();
-                    if let Some(h) = g.health.get_mut(cid) {
-                        let names: Vec<_> = ignored.iter().take(8).cloned().collect();
-                        Self::log(h, &format!("row extra value(s) ignored, not declared in extra_columns: {}", names.join(", ")));
+                    let names: Vec<_> = ignored.iter().take(8).cloned().collect();
+                    notes.push(format!("row extra value(s) ignored, not declared in extra_columns: {}", names.join(", ")));
+                }
+                if let Some(h) = self.inner.lock().unwrap().health.get_mut(cid) {
+                    for note in &notes {
+                        Self::log(h, note);
                     }
                 }
                 let note: String = if rejected.is_empty() {

@@ -14,6 +14,26 @@ pub struct Checked {
     pub rejected: Vec<String>,
     /// Extra keys the provider did not declare.
     pub ignored: BTreeSet<String>,
+    /// A homepage, or a picture address, was given but was not a web address and was left empty on some rows.
+    pub blank_homepage: bool,
+    pub blank_favicon: bool,
+    /// Rows that repeated an address already listed.
+    pub duplicates: usize,
+}
+
+impl Checked {
+    /// Lines for the provider's log about what a list lost without being rejected.
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let blanked: Vec<&str> = [(self.blank_favicon, "favicon"), (self.blank_homepage, "homepage")].iter().filter(|(lost, _)| *lost).map(|(_, name)| *name).collect();
+        if !blanked.is_empty() {
+            notes.push(format!("{} given as something other than an http or https address was left empty on some rows", blanked.join(" and ")));
+        }
+        if self.duplicates > 0 {
+            notes.push(format!("{} row(s) repeated a station address already listed and were dropped", self.duplicates));
+        }
+        notes
+    }
 }
 
 /// Check a provider's rows: the first row of an address wins, at most `MAX_ROWS` are looked at.
@@ -26,10 +46,15 @@ pub fn check_rows(rows: Vec<Row>, local: bool, columns: &[ExtraColumn]) -> Check
                 out.ignored.insert(cut(key, 24));
             }
         }
+        let given = (!candidate.homepage.is_empty(), !candidate.favicon.is_empty());
         match check_row(candidate, local, Some(columns)) {
             Ok(row) => {
+                out.blank_homepage |= given.0 && row.homepage.is_empty();
+                out.blank_favicon |= given.1 && row.favicon.is_empty();
                 if seen.insert(row.url.clone()) {
                     out.rows.push(row);
+                } else {
+                    out.duplicates += 1;
                 }
             }
             Err(refused) => out.rejected.push(reject_reason(&refused.to_value())),
