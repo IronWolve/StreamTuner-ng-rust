@@ -258,7 +258,7 @@ impl RootView {
             let cols: Vec<st_core::ExtraColumn> = host.ids().iter().filter_map(|id| host.meta(id)).flat_map(|m| m.extra_columns).collect();
             (cols.iter().map(|c| (c.key.clone(), c.label.clone())).collect(), cols.iter().filter(|c| c.kind == st_core::ExtraKind::Date).map(|c| c.key.clone()).collect())
         };
-        let font_px = self.font_px;
+        let settings = self.app.controller.deps().settings.clone();
         let title = if row.title.is_empty() { "Station".to_string() } else { row.title.clone() };
         let mut spec = self.dialog_spec("station-info", title, (620.0, 480.0), (380.0, 260.0));
         spec.reuse = Reuse::Replace;
@@ -304,6 +304,7 @@ impl RootView {
             let station = row.title.clone();
             Box::new(move |_w, _cx| {
                 let (all, url) = (all.clone(), url.clone());
+                let font_px = dialogwin::chosen_font(&settings).0;
                 let grid = div().flex().flex_col().gap_1().children(fields.iter().map(|(k, state)| {
                     div()
                         .flex()

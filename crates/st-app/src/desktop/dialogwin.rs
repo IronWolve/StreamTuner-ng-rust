@@ -43,8 +43,6 @@ pub(crate) struct Spec {
     /// Keep this kind's size and place for the next time.
     pub remember: bool,
     pub settings: Settings,
-    pub font_px: f32,
-    pub family: String,
     /// The main window's bounds, to open centred over it.
     pub parent: Bounds<Pixels>,
 }
@@ -142,8 +140,6 @@ struct DialogWindow {
     build: Builder,
     key: String,
     settings: Settings,
-    font_px: f32,
-    family: String,
     scroll: bool,
     remember: bool,
     focus: FocusHandle,
@@ -155,9 +151,16 @@ struct DialogWindow {
 impl DialogWindow {
     fn new(build: Builder, spec: Spec, window: &mut Window, cx: &mut Context<Self>) -> DialogWindow {
         cx.observe_window_bounds(window, |this, window, cx| this.moved(window, cx)).detach();
+        // closing the window (or the program) must not lose a size or place changed a moment before
+        cx.on_release(|this, _| this.persist()).detach();
+        cx.on_app_quit(|this, _| {
+            this.persist();
+            async {}
+        })
+        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        DialogWindow { build, key: spec.key, settings: spec.settings, font_px: spec.font_px, family: spec.family, scroll: spec.scroll, remember: spec.remember, focus, scroll_handle: ScrollHandle::new(), last: None, save_seq: 0 }
+        DialogWindow { build, key: spec.key, settings: spec.settings, scroll: spec.scroll, remember: spec.remember, focus, scroll_handle: ScrollHandle::new(), last: None, save_seq: 0 }
     }
 
     /// The window was moved or resized: save its place once it stops changing.
@@ -165,7 +168,8 @@ impl DialogWindow {
         if !self.remember {
             return;
         }
-        self.last = Some(window.bounds());
+        // the size and place to come back to: for a maximized window, the ones it had before
+        self.last = Some(window.window_bounds().get_bounds());
         self.save_seq += 1;
         let seq = self.save_seq;
         cx.spawn(async move |this, cx| {
@@ -191,6 +195,8 @@ impl DialogWindow {
 impl Render for DialogWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx).clone();
+        // read at each paint: a font changed in Options shows at once in every open dialog
+        let (font_px, family) = chosen_font(&self.settings);
         let Parts { body, footer } = (self.build)(window, cx);
         let body = if self.scroll {
             div()
@@ -216,8 +222,8 @@ impl Render for DialogWindow {
             .flex_col()
             .bg(t.bg)
             .text_color(t.text)
-            .text_size(px(self.font_px))
-            .when(!self.family.is_empty(), |d| d.font_family(self.family.clone()))
+            .text_size(px(font_px))
+            .when_some(family, |d, family| d.font_family(family))
             .child(body)
             .children(footer.map(|f| div().flex_none().px(px(16.0)).py(px(12.0)).flex().flex_row().justify_end().border_t_1().border_color(t.panel2).child(f)))
     }
@@ -227,11 +233,21 @@ impl RootView {
     /// A dialog window's settings for this app: its look, the saved place and the main window to centre over.
     pub(crate) fn dialog_spec(&self, key: &str, title: impl Into<String>, size: (f32, f32), min: (f32, f32)) -> Spec {
         let settings = self.app.controller.deps().settings.clone();
-        Spec { key: key.to_string(), title: title.into(), size, min, reuse: Reuse::Focus, scroll: true, remember: true, family: settings.get_str("app_font_family", ""), font_px: self.font_px, settings, parent: self.win_bounds }
+        Spec { key: key.to_string(), title: title.into(), size, min, reuse: Reuse::Focus, scroll: true, remember: true, settings, parent: self.win_bounds }
     }
+}
+
+/// The font size and family chosen in Options; no family means the one the program's own look uses.
+pub(crate) fn chosen_font(settings: &Settings) -> (f32, Option<String>) {
+    let size = settings.get_int("app_font_size", 14).clamp(8, 28) as f32;
+    let family = Some(settings.get_str("app_font_family", "")).filter(|f| !f.is_empty() && st_theme::valid_font_family(f));
+    (size, family)
 }
 
 /// A row of buttons for the footer.
 pub(crate) fn buttons(items: Vec<AnyElement>) -> AnyElement {
     div().flex().flex_row().gap_2().children(items).into_any_element()
 }
+
+#[cfg(test)]
+include!("dialogwin.tests.rs");
