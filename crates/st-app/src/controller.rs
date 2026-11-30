@@ -281,6 +281,7 @@ pub struct Controller {
     /// Rows the last `pump` applied, and the page messages applied so far (test hooks).
     last_pump_rows: usize,
     pages_applied: u64,
+    pages_dropped: u64,
     /// Where the user has been: (service, category). Back and Forward move along it.
     nav: Vec<(String, String)>,
     nav_pos: usize,
@@ -513,6 +514,7 @@ impl Controller {
             pump_rows_rev: 0,
             last_pump_rows: 0,
             pages_applied: 0,
+            pages_dropped: 0,
             nav: Vec::new(),
             nav_pos: 0,
             nav_target: None,
@@ -2104,6 +2106,7 @@ impl Controller {
         let (started, mut rows_done) = (Instant::now(), 0usize);
         while let Ok(ev) = self.rx.try_recv() {
             if self.stale_event(&ev) {
+                self.pages_dropped += u64::from(matches!(ev, Event::Page { .. }));
                 if started.elapsed() >= PUMP_BUDGET {
                     break;
                 }
@@ -3253,6 +3256,18 @@ impl Controller {
     #[doc(hidden)]
     pub fn pages_applied(&self) -> u64 {
         self.pages_applied
+    }
+
+    /// Test hook: the page messages taken off the queue and thrown away because their load is no longer wanted.
+    #[doc(hidden)]
+    pub fn pages_dropped(&self) -> u64 {
+        self.pages_dropped
+    }
+
+    /// Test hook: wait until no directory job is queued or running, so all it had to send is in the result queue.
+    #[doc(hidden)]
+    pub fn work_pool_wait_idle(&self, limit: Duration) -> bool {
+        self.work.wait_idle(limit)
     }
 
     #[doc(hidden)]
